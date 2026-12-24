@@ -1,0 +1,54 @@
+[package]
+name = "getcomics-tui"
+version = "0.1.0"
+edition = "2021"
+description = "A TUI-based CLI tool to search for and download comics from getcomics.org"
+authors = ["Rewritten in Rust"]
+
+[dependencies]
+# TUI framework
+ratatui = "0.28"
+crossterm = "0.28"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# HTTP client
+reqwest = { version = "0.12", features = ["stream"] }
+
+# HTML parsing
+scraper = "0.21"
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive"] }
+
+# Serialization (for config)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# URL encoding
+urlencoding = "2"
+
+# File path handling
+dirs = "5"
+
+# Async futures
+futures-util = "0.3"
+
+# Error handling
+anyhow = "1"
+thiserror = "1"
+
+# Logging
+log = "0.4"
+
+# Regex for filename sanitization
+regex = "1"
+
+# Time handling
+chrono = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
