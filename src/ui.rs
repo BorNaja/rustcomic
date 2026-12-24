@@ -5,7 +5,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Tabs, Wrap,
+        Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap,
     },
     Frame,
 };

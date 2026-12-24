@@ -1,7 +1,7 @@
 use crate::download::{self, DownloadTask};
 use crate::scraper::{self, ComicResult};
-use crate::ui;
 use crate::Args;
+use crate::ui;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -121,6 +121,12 @@ impl App {
                         continue;
                     }
 
+                    // Dismiss error popup on any key
+                    if self.error_message.is_some() {
+                        self.error_message = None;
+                        continue;
+                    }
+
                     match self.screen {
                         Screen::MainMenu => self.handle_main_menu(key).await?,
                         Screen::Search => self.handle_search(key).await?,
@@ -170,13 +176,13 @@ impl App {
                     }
                     3 => {
                         // Quit
-                        return Err(anyhow::anyhow!("Quit"));
+                        return Ok(());
                     }
                     _ => {}
                 }
             }
             KeyCode::Char('q') => {
-                return Err(anyhow::anyhow!("Quit"));
+                return Ok(());
             }
             _ => {}
         }

@@ -7,7 +7,7 @@ authors = ["Rewritten in Rust"]
 
 [dependencies]
 # TUI framework
-ratatui = "0.28"
+ratatui = "0.29"
 crossterm = "0.28"
 
 # Async runtime
@@ -16,8 +16,8 @@ tokio = { version = "1", features = ["full"] }
 # HTTP client
 reqwest = { version = "0.12", features = ["stream"] }
 
-# HTML parsing
-scraper = "0.21"
+# HTML parsing (CSS selectors, like BeautifulSoup)
+scraper = "0.22"
 
 # CLI argument parsing
 clap = { version = "4", features = ["derive"] }
@@ -30,23 +30,17 @@ serde_json = "1"
 urlencoding = "2"
 
 # File path handling
-dirs = "5"
+dirs = "6"
 
 # Async futures
 futures-util = "0.3"
 
 # Error handling
 anyhow = "1"
-thiserror = "1"
-
-# Logging
-log = "0.4"
+thiserror = "2"
 
 # Regex for filename sanitization
 regex = "1"
-
-# Time handling
-chrono = "0.4"
 
 [profile.release]
 opt-level = 3

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use reqwest::Client;
-use scraper::{Html, Selector};
+// Use ::scraper to reference the external crate (not our local module)
+use ::scraper::{Html, Selector};
 use urlencoding::encode;
 
 const BASE_URL: &str = "https://getcomics.org";
