@@ -56,12 +56,13 @@ const terminalScreens = {
   downloads: {
     title: "Downloads",
     lines: [
-      { text: "┌─ Downloads (c:cancel d:clear Esc:back) ─────────────────────┐", color: "text-cyan-400" },
+      { text: "┌─ Downloads (c:cancel d:clear v:view URL Esc:back) ──────────┐", color: "text-cyan-400" },
       { text: "│ ▶ Batman #138 (2024).cbz  [Completed] 100%  45.2MB         │", color: "text-green-400" },
+      { text: "│   [MF] Batman: CoB TPB    [Completed] link saved           │", color: "text-yellow-400" },
       { text: "│   Batman #137 (2024).cbz  [Downloading] 67%  30.1/45.0MB   │", color: "text-cyan-400" },
       { text: "│   Batman vs Robin #5.cbz  [Pending]                        │", color: "text-gray-400" },
       { text: "├─────────────────────────────────────────────────────────────┤", color: "text-cyan-400" },
-      { text: "│  Total: 3   Active: 1   Done: 1   Failed: 0               │", color: "text-white" },
+      { text: "│  Total: 4   Active: 1   Done: 2   Failed: 0               │", color: "text-white" },
       { text: "└─────────────────────────────────────────────────────────────┘", color: "text-cyan-400" },
     ],
   },

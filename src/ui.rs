@@ -418,20 +418,33 @@ fn draw_downloads(f: &mut Frame, app: &App, area: Rect) {
                 task.title.clone()
             };
 
-            let error_info = if let Some(ref err) = task.error {
-                format!(" - {}", err)
+            // Source type indicator
+            let source_indicator = if task.is_mediafire() {
+                Span::styled(" [MF] ", Style::default().fg(Color::Yellow))
             } else {
-                String::new()
+                Span::raw("")
+            };
+
+            let error_info = if let Some(ref err) = task.error {
+                if task.is_mediafire() && task.status == DownloadStatus::Completed {
+                    // For Mediafire, show as info not error
+                    Span::styled(format!(" - {}", err), Style::default().fg(Color::Yellow))
+                } else {
+                    Span::styled(format!(" - {}", err), Style::default().fg(Color::Red))
+                }
+            } else {
+                Span::raw("")
             };
 
             ListItem::new(Line::from(vec![
                 Span::styled(format!(" {} ", marker), Style::default().fg(Color::Yellow)),
+                source_indicator,
                 Span::styled(title, Style::default().fg(Color::White)),
                 Span::raw("  "),
                 Span::styled(format!("[{}]", task.status), status_style),
                 Span::styled(progress, Style::default().fg(Color::Cyan)),
                 Span::styled(size_info, Style::default().fg(Color::DarkGray)),
-                Span::styled(error_info, Style::default().fg(Color::Red)),
+                error_info,
             ]))
         })
         .collect();
@@ -440,7 +453,7 @@ fn draw_downloads(f: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Downloads (c:cancel  d:clear completed  Esc:back) ")
+                .title(" Downloads (c:cancel  d:clear  v:view URL  Esc:back) ")
                 .border_style(Style::default().fg(Color::Cyan)),
         );
 
@@ -535,6 +548,7 @@ fn draw_help_overlay(f: &mut Frame, area: Rect) {
         Line::from("  Downloads Screen:"),
         Line::from("    c            Cancel selected download"),
         Line::from("    d            Clear completed/failed"),
+        Line::from("    v            View download URL"),
         Line::from(""),
         Line::from("  Options Screen:"),
         Line::from("    d            Cycle date filter"),

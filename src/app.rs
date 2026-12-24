@@ -416,10 +416,16 @@ impl App {
 
                 for idx in indices {
                     if let Some(comic) = self.comics.get(idx) {
+                        let source_type = match comic.source_type {
+                            crate::scraper::SourceType::Direct => download::SourceType::Direct,
+                            crate::scraper::SourceType::Mediafire => download::SourceType::Mediafire,
+                            crate::scraper::SourceType::Unknown => download::SourceType::Unknown,
+                        };
                         let task = DownloadTask::new(
                             comic.title.clone(),
                             comic.download_url.clone(),
                             self.download_path.clone(),
+                            source_type,
                         );
                         self.downloads.push(task);
                     }
@@ -463,19 +469,57 @@ impl App {
                     self.downloads_cursor = self.downloads.len() - 1;
                 }
             }
+            KeyCode::Char('v') => {
+                // View URL for selected download
+                if let Some(task) = self.downloads.get(self.downloads_cursor) {
+                    self.status_message = format!("URL: {}", task.url);
+                }
+            }
             _ => {}
         }
     }
 
     async fn start_downloads(&mut self) {
+        let use_aria2c = self.use_aria2c && download::is_aria2c_available();
+
         for task in &mut self.downloads {
             if task.status == download::DownloadStatus::Pending {
+                // Handle Mediafire links - save URL to text file for manual download
+                if task.is_mediafire() {
+                    let link_content = format!(
+                        "Title: {}\nDownload URL: {}\n\nPlease open this URL in your browser to download the comic.",
+                        task.title, task.url
+                    );
+                    match tokio::fs::write(&task.file_path, link_content).await {
+                        Ok(_) => {
+                            task.status = download::DownloadStatus::Completed;
+                            task.error = Some("Mediafire link saved - open in browser".to_string());
+                        }
+                        Err(e) => {
+                            task.status = download::DownloadStatus::Failed;
+                            task.error = Some(format!("Failed to save link: {}", e));
+                        }
+                    }
+                    continue;
+                }
+
                 task.status = download::DownloadStatus::Downloading;
                 let url = task.url.clone();
                 let path = task.file_path.clone();
 
-                // Start download
-                let result = download::download_file(&url, &path).await;
+                // Try aria2c first if enabled
+                let result = if use_aria2c {
+                    match download::download_with_aria2c(&url, &path).await {
+                        Ok(size) => Ok(size),
+                        Err(_) => {
+                            // Fall back to reqwest if aria2c fails
+                            download::download_file(&url, &path).await
+                        }
+                    }
+                } else {
+                    download::download_file(&url, &path).await
+                };
+
                 match result {
                     Ok(size) => {
                         task.status = download::DownloadStatus::Completed;
@@ -492,7 +536,7 @@ impl App {
     }
 
     async fn update_downloads(&mut self) {
-        // This would be used for async download progress tracking
+        // Future: implement background download progress tracking
         // For now, downloads are handled synchronously in start_downloads
     }
 }
