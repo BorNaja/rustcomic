@@ -47,11 +47,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     ]);
 
     let tabs = match app.screen {
-        Screen::MainMenu => 0u16,
-        Screen::Search => 0u16,
-        Screen::Options => 1u16,
-        Screen::Results => 2u16,
-        Screen::Downloads => 3u16,
+        Screen::MainMenu => 0usize,
+        Screen::Search => 0usize,
+        Screen::Options => 1usize,
+        Screen::Results => 2usize,
+        Screen::Downloads => 3usize,
     };
 
     let tabs_widget = Tabs::new(vec!["Main", "Options", "Results", "Downloads"])

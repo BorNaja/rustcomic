@@ -106,7 +106,7 @@ pub async fn download_file(url: &str, dest: &Path) -> Result<u64> {
         anyhow::bail!("HTTP {} for {}", response.status(), url);
     }
 
-    let total_size = response.content_length().unwrap_or(0);
+    let _total_size = response.content_length().unwrap_or(0);
 
     // Create temp file for atomic download
     let temp_path = dest.with_extension("part");
