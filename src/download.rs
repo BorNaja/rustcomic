@@ -53,7 +53,9 @@ impl DownloadTask {
         let filename = if source_type == SourceType::Mediafire {
             format!("mediafire_link_{}.txt", title.chars().filter(|c| c.is_alphanumeric()).collect::<String>())
         } else {
-            safe_filename(&extract_filename(&url))
+            // For direct downloads, we'll resolve the filename during download
+            // after following redirects. Use title as temporary filename.
+            format!("{}.download", safe_filename(&title))
         };
         let file_path = download_dir.join(&filename);
 
@@ -83,7 +85,8 @@ impl DownloadTask {
 }
 
 /// Download a file from a URL to the given path with streaming
-pub async fn download_file(url: &str, dest: &Path) -> Result<u64> {
+/// Returns (bytes_downloaded, actual_file_path)
+pub async fn download_file(url: &str, dest: &Path, title: &str) -> Result<(u64, PathBuf)> {
     // Ensure parent directory exists
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
@@ -96,20 +99,53 @@ pub async fn download_file(url: &str, dest: &Path) -> Result<u64> {
         .timeout(Duration::from_secs(300))
         .build()?;
 
+    // First, do a HEAD request to resolve redirects and get final URL
+    let head_response = client
+        .head(url)
+        .send()
+        .await
+        .context("Failed to resolve download URL")?;
+
+    let final_url = head_response.url().as_str().to_string();
+    
+    // Now do the actual GET request
     let response = client
-        .get(url)
+        .get(&final_url)
         .send()
         .await
         .context("Failed to start download")?;
 
     if !response.status().is_success() {
-        anyhow::bail!("HTTP {} for {}", response.status(), url);
+        anyhow::bail!("HTTP {} for {}", response.status(), final_url);
     }
+
+    // Try to extract filename from final URL
+    let actual_filename = if let Some(name) = extract_filename_from_url(&final_url) {
+        // Check if it has a comic file extension
+        if name.to_lowercase().ends_with(".cbr") || 
+           name.to_lowercase().ends_with(".cbz") ||
+           name.to_lowercase().ends_with(".pdf") ||
+           name.to_lowercase().ends_with(".zip") ||
+           name.to_lowercase().ends_with(".rar") {
+            name
+        } else {
+            // URL doesn't have proper extension, use title with .cbz
+            format!("{}.cbz", safe_filename(title))
+        }
+    } else {
+        // No valid filename in URL, use title with .cbz
+        format!("{}.cbz", safe_filename(title))
+    };
+
+    // Update dest path with actual filename
+    let actual_dest = dest.parent()
+        .unwrap_or(Path::new("."))
+        .join(&actual_filename);
 
     let _total_size = response.content_length().unwrap_or(0);
 
     // Create temp file for atomic download
-    let temp_path = dest.with_extension("part");
+    let temp_path = actual_dest.with_extension("part");
     let mut file = tokio::fs::File::create(&temp_path)
         .await
         .context("Failed to create temp file")?;
@@ -130,15 +166,30 @@ pub async fn download_file(url: &str, dest: &Path) -> Result<u64> {
     drop(file);
 
     // Atomically rename temp file to final destination
-    tokio::fs::rename(&temp_path, dest)
+    tokio::fs::rename(&temp_path, &actual_dest)
         .await
         .context("Failed to finalize download")?;
 
-    Ok(downloaded)
+    Ok((downloaded, actual_dest))
+}
+
+/// Extract filename from URL, handling query parameters
+fn extract_filename_from_url(url: &str) -> Option<String> {
+    let path = url.rsplit('/').next()?;
+    let filename = path.split('?').next()?;
+    let decoded = urlencoding::decode(filename).ok()?;
+    
+    // Only return if it looks like a file (has extension)
+    if filename.contains('.') {
+        Some(decoded.to_string())
+    } else {
+        None
+    }
 }
 
 /// Download using aria2c if available (for better performance)
-pub async fn download_with_aria2c(url: &str, dest: &Path) -> Result<u64> {
+/// Returns (bytes_downloaded, actual_file_path)
+pub async fn download_with_aria2c(url: &str, dest: &Path, title: &str) -> Result<(u64, PathBuf)> {
     if !is_aria2c_available() {
         anyhow::bail!("aria2c is not available");
     }
@@ -150,14 +201,47 @@ pub async fn download_with_aria2c(url: &str, dest: &Path) -> Result<u64> {
             .context("Failed to create download directory")?;
     }
 
+    // First, resolve the final URL with a HEAD request
+    let client = Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    let head_response = client
+        .head(url)
+        .send()
+        .await
+        .context("Failed to resolve download URL")?;
+
+    let final_url = head_response.url().as_str().to_string();
+    
+    // Determine filename
+    let actual_filename = if let Some(name) = extract_filename_from_url(&final_url) {
+        if name.to_lowercase().ends_with(".cbr") || 
+           name.to_lowercase().ends_with(".cbz") ||
+           name.to_lowercase().ends_with(".pdf") ||
+           name.to_lowercase().ends_with(".zip") ||
+           name.to_lowercase().ends_with(".rar") {
+            name
+        } else {
+            format!("{}.cbz", safe_filename(title))
+        }
+    } else {
+        format!("{}.cbz", safe_filename(title))
+    };
+
+    let actual_dest = dest.parent()
+        .unwrap_or(Path::new("."))
+        .join(&actual_filename);
+
     let output = tokio::process::Command::new("aria2c")
         .arg("--console-log-level=warn")
         .arg("--summary-interval=0")
         .arg("-d")
-        .arg(dest.parent().unwrap())
+        .arg(actual_dest.parent().unwrap())
         .arg("-o")
-        .arg(dest.file_name().unwrap())
-        .arg(url)
+        .arg(actual_dest.file_name().unwrap())
+        .arg(&final_url)
         .output()
         .await
         .context("Failed to execute aria2c")?;
@@ -168,11 +252,11 @@ pub async fn download_with_aria2c(url: &str, dest: &Path) -> Result<u64> {
     }
 
     // Get file size
-    let metadata = tokio::fs::metadata(dest)
+    let metadata = tokio::fs::metadata(&actual_dest)
         .await
         .context("Failed to get file metadata")?;
 
-    Ok(metadata.len())
+    Ok((metadata.len(), actual_dest))
 }
 
 /// Extract filename from a URL

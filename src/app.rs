@@ -506,25 +506,27 @@ impl App {
                 task.status = download::DownloadStatus::Downloading;
                 let url = task.url.clone();
                 let path = task.file_path.clone();
+                let title = task.title.clone();
 
                 // Try aria2c first if enabled
                 let result = if use_aria2c {
-                    match download::download_with_aria2c(&url, &path).await {
-                        Ok(size) => Ok(size),
+                    match download::download_with_aria2c(&url, &path, &title).await {
+                        Ok(result) => Ok(result),
                         Err(_) => {
                             // Fall back to reqwest if aria2c fails
-                            download::download_file(&url, &path).await
+                            download::download_file(&url, &path, &title).await
                         }
                     }
                 } else {
-                    download::download_file(&url, &path).await
+                    download::download_file(&url, &path, &title).await
                 };
 
                 match result {
-                    Ok(size) => {
+                    Ok((size, actual_path)) => {
                         task.status = download::DownloadStatus::Completed;
                         task.bytes_downloaded = size;
                         task.total_bytes = size;
+                        task.file_path = actual_path;
                     }
                     Err(e) => {
                         task.status = download::DownloadStatus::Failed;
