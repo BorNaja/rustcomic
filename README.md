@@ -17,7 +17,7 @@ Interrupted downloads are not resumed: the partial file is removed.
 
 ## Installation
 
-Requires Rust 1.89 or newer.
+Requires Rust 1.89 or newer. See [INSTALL.md](INSTALL.md) for distro-specific commands to install Rust and the build tools.
 
 ```bash
 git clone https://github.com/BorNaja/RustComic
