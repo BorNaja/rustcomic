@@ -190,6 +190,8 @@ struct Contents {
 pub struct History {
     path: Option<PathBuf>,
     pub entries: Vec<Entry>,
+    /// The last write failed, so the file lacks what `entries` has
+    unwritten: bool,
     /// Held while the app runs, so that two do not overwrite each other
     _lock: Option<File>,
 }
@@ -223,7 +225,7 @@ impl History {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return unrecorded("in use by another rustcomic".into()),
             Err(e) => return unrecorded(e.to_string()),
         };
-        let mut history = Self { path: Some(path.clone()), entries: Vec::new(), _lock: Some(held) };
+        let mut history = Self { path: Some(path.clone()), entries: Vec::new(), unwritten: false, _lock: Some(held) };
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (history, None),
@@ -265,11 +267,14 @@ impl History {
             entry.cleared_from_ui = true;
             entry.part = None;
         }
-        if self.entries == before {
+        if self.entries == before && !self.unwritten {
             return Ok(());
         }
         let contents = Contents { schema_version: SCHEMA_VERSION, items: self.entries.clone() };
-        config::write_atomic(path, &serde_json::to_vec_pretty(&contents)?)
+        self.unwritten = true;
+        config::write_atomic(path, &serde_json::to_vec_pretty(&contents)?)?;
+        self.unwritten = false;
+        Ok(())
     }
 }
 
@@ -315,6 +320,23 @@ mod tests {
         // Missing keys keep their defaults
         fs::write(&path, r#"{"items":[{"id":7}]}"#).unwrap();
         assert_eq!(History::load(path).0.entries, [Entry { id: 7, ..Entry::default() }]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again() {
+        let dir = temp_dir();
+        let path = dir.join("history.json");
+        let (mut history, _) = History::load(path.clone());
+        // Nothing can be renamed over a directory
+        fs::create_dir(&path).unwrap();
+        let tasks = [task(1, DownloadStatus::Completed)];
+        assert!(history.record(&tasks, &[]).is_err());
+        fs::remove_dir(&path).unwrap();
+        // Nothing changed since, but the file still lacks it
+        history.record(&tasks, &[]).unwrap();
+        drop(history);
+        assert_eq!(History::load(path).0.entries.len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

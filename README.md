@@ -258,7 +258,7 @@ rsync_extra_args = '--bwlimit=2000'
 
 - The path under the download directory is kept, so `Void Rivals (2023)/issue.cbz` arrives under that folder. The command is `rsync -aR`, run in the download directory. A download saved outside it with `D` is sent by its path under the folder you typed.
 - One `rsync` runs at a time. Quitting stops it. On the next start an unfinished sync is queued again with **Sync after download**, and else shows as `Sync failed: Interrupted`, to retry with `s`.
-- SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
+- SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. For a remote destination, `--timeout=300` is added too, so that a server gone silent does not hold up the other syncs; your own `--timeout` wins. With your own `-e`, add `-o BatchMode=yes` to it.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
 
 ### Notifications
@@ -292,7 +292,7 @@ Only `.cbz` files still where the download put them can be opened: not a `.cbr` 
 Every `.cbz` a download produces, also each one of a pack, is checked before `ComicInfo.xml` is added and before anything is synced:
 
 1. **Strip junk files** removes `__MACOSX/`, `Thumbs.db`, `.DS_Store`, `desktop.ini`, `._*` files and empty files that are not images. Pages and `ComicInfo.xml` are never removed.
-2. **Verify archives** requires that the file opens as a zip, holds at least one image, and that every JPEG, PNG, WebP, GIF and BMP page passes its checksum and decodes to the end. AVIF, JPEG XL and TIFF pages count as images and are checksummed, but not decoded.
+2. **Verify archives** requires that the file opens as a zip, holds at least one image, and that every JPEG, PNG, WebP, GIF and BMP page passes its checksum and decodes to the end. AVIF, JPEG XL and TIFF pages count as images and are checksummed, but not decoded, nor is an AVIF under another extension. A page that would take more than 512 MiB decoded fails.
 
 A download that fails is removed and the next mirror is tried. If none works, it shows as `Failed` with the file and page at fault (with browser links to try, as `Saved Links`), and nothing of it is synced. One bad book fails its whole pack. A RAR under a `.cbz` name fails too: turn **Verify archives** off to keep such a file.
 

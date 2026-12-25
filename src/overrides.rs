@@ -3,9 +3,9 @@
 use crate::comicvine::{ComicVineMatch, ParsedTitle};
 use crate::config;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: u32 = 1;
@@ -70,6 +70,19 @@ fn read(path: &PathBuf) -> Result<(Vec<Override>, Option<String>), String> {
     }
 }
 
+/// Wait for a turn to change the file, which lasts until the result is dropped
+fn lock(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    match file.lock() {
+        // Not every file system can lock; going on without is better than losing the choice
+        Err(e) if e.kind() != io::ErrorKind::Unsupported => Err(e),
+        _ => Ok(file),
+    }
+}
+
 impl Overrides {
     /// What the file holds, and what is wrong with it, if anything
     pub fn load(path: PathBuf) -> (Self, Option<String>) {
@@ -122,6 +135,8 @@ impl Overrides {
     fn change(&mut self, apply: impl Fn(&mut Vec<Override>)) -> Result<(), String> {
         apply(&mut self.items);
         let Some(path) = &self.path else { return Ok(()) };
+        // Two that read the same file would each write it without the other's choice
+        let _turn = lock(path).map_err(|e| format!("Match not saved, {}: {e}", config::short(path)))?;
         let (mut items, _) = read(path).map_err(|why| format!("Match not saved, {why}"))?;
         apply(&mut items);
         let contents = Contents { schema_version: SCHEMA_VERSION, items };
@@ -174,6 +189,26 @@ mod tests {
         loaded.clear(&dated).unwrap();
         assert_eq!(loaded.find(&dated), None);
         assert!(Overrides::load(path).0.items.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choices_of_two_apps_at_once_are_all_kept() {
+        let dir = temp_dir();
+        let path = dir.join("comicvine_overrides.json");
+        std::thread::scope(|s| {
+            for app in ["A", "B", "C"] {
+                let path = path.clone();
+                s.spawn(move || {
+                    let mut overrides = Overrides::load(path).0;
+                    for n in 0..20 {
+                        let series = format!("{app} {}", "x".repeat(n + 1));
+                        overrides.set(&parse_title(&series), &volume(1)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(Overrides::load(path).0.items.len(), 60);
         fs::remove_dir_all(dir).unwrap();
     }
 

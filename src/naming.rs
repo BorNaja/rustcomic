@@ -28,7 +28,8 @@ static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bweekly\s+pack\b|\bweek\+?\s*[(\[]?\s*(\d{1,4}[./-]\d|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))")
         .unwrap()
 });
-/// Most bytes of a title in a folder name, which file systems cap at 255
+/// Most bytes of a name, which file systems cap at 255: leaves room for what
+/// staging, a year or a number adds
 const MAX_TITLE: usize = 200;
 
 pub fn is_weekly_pack(title: &str) -> bool {
@@ -55,14 +56,20 @@ pub fn series_folder(title: &str, year: Option<u32>) -> Option<String> {
     })
 }
 
-/// Sanitize a filename by removing invalid characters
+/// Sanitize a filename by removing invalid characters, and shorten it if it is
+/// too long, keeping the extension
 pub fn safe_filename(name: &str) -> String {
     let sanitized = INVALID.replace_all(name, "").to_string();
     if sanitized.is_empty() {
-        "download".to_string()
-    } else {
-        sanitized
+        return "download".to_string();
     }
+    if sanitized.len() <= MAX_TITLE {
+        return sanitized;
+    }
+    let extension = sanitized.rfind('.').map_or("", |at| &sanitized[at..]);
+    let extension = if extension.len() <= 5 { extension } else { "" };
+    let stem = &sanitized[..sanitized.floor_char_boundary(MAX_TITLE - extension.len())];
+    format!("{}{extension}", stem.trim_end())
 }
 
 /// A filename without scanner tags and leftover URL encoding. The extension stays.
@@ -122,6 +129,16 @@ mod tests {
         ] {
             assert_eq!(clean_name(name), clean, "{name}");
         }
+    }
+
+    #[test]
+    fn long_filenames_are_cut_before_the_extension() {
+        assert_eq!(safe_filename("a: b?.cbz"), "a b.cbz");
+        assert_eq!(safe_filename("?"), "download");
+        let cut = safe_filename(&format!("{}.cbz", "漫".repeat(90)));
+        assert!(cut.len() <= MAX_TITLE && cut.starts_with("漫漫") && cut.ends_with("漫.cbz"), "{cut}");
+        // The tail of a title is no extension
+        assert_eq!(safe_filename(&format!("Dr. {}", "x".repeat(300))).len(), MAX_TITLE);
     }
 
     #[test]

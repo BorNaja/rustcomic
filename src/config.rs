@@ -300,11 +300,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     // A leftover of a killed run would keep its own permissions
     let _ = fs::remove_file(&temp);
-    let mut file = options.open(&temp)?;
-    file.write_all(bytes)?;
-    // On disk before the rename, so that a crash leaves the old or the new
-    file.sync_all()?;
-    fs::rename(&temp, &target)
+    let write = || {
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        // On disk before the rename, so that a crash leaves the old or the new
+        file.sync_all()?;
+        fs::rename(&temp, &target)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
 }
 
 #[cfg(test)]
@@ -374,6 +379,16 @@ mod tests {
             fs::write(&path, broken).unwrap();
             assert!(load(&path).is_err(), "{broken}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = temp_dir();
+        // Nothing can be renamed over a directory
+        fs::create_dir(dir.join("taken")).unwrap();
+        assert!(write_atomic(&dir.join("taken"), b"secret").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

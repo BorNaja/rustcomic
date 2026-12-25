@@ -11,6 +11,9 @@ use tokio::process::Command;
 /// Fail instead of waiting for a password or a host key to be confirmed
 const BATCH_SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10";
 
+/// Give up on a server that went silent, in seconds: the other syncs wait for this one
+const IO_TIMEOUT: &str = "--timeout=300";
+
 /// Where a finished download stands
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum SyncState {
@@ -84,6 +87,9 @@ fn arguments(config: &AppConfig, files: &[PathBuf]) -> Result<Vec<OsString>, Str
     let mut args: Vec<OsString> = vec!["-aR".into()];
     if config.rsync_delete_local {
         args.push("--remove-source-files".into());
+    }
+    if kind(destination) != Kind::Local {
+        args.push(IO_TIMEOUT.into());
     }
     if kind(destination) == Kind::Ssh && !extra.iter().any(|a| sets_shell(a)) {
         args.extend(["-e".into(), BATCH_SSH.into()]);
@@ -255,11 +261,11 @@ mod tests {
     #[test]
     fn builds_arguments() {
         let file = "./Void Rivals (2023)/issue 1.cbz";
-        assert_eq!(args(&config("s:/c", "", false)), ["-aR", "-e", BATCH_SSH, "--", file, "s:/c"]);
+        assert_eq!(args(&config("s:/c", "", false)), ["-aR", IO_TIMEOUT, "-e", BATCH_SSH, "--", file, "s:/c"]);
         assert_eq!(args(&config("/c", "", true)), ["-aR", "--remove-source-files", "--", file, "/c"]);
         assert_eq!(
             args(&config("s:/c", r#"-e "ssh -p 2222" --bwlimit=100"#, false)),
-            ["-aR", "-e", "ssh -p 2222", "--bwlimit=100", "--", file, "s:/c"]
+            ["-aR", IO_TIMEOUT, "-e", "ssh -p 2222", "--bwlimit=100", "--", file, "s:/c"]
         );
         for own in ["--rsh=ssh", "--rsh ssh", "-zessh", "-ze ssh"] {
             assert!(!args(&config("s:/c", own, false)).contains(&BATCH_SSH.to_string()), "{own}");

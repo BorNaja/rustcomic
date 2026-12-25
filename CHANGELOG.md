@@ -26,6 +26,13 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 - A file with a taken name no longer overwrites it: it is skipped if identical, else numbered ` (2)`
 - A `.zip` of pages holding `Thumbs.db` or `desktop.ini` becomes a `.cbz` instead of being unpacked
+- A small image that claims a huge size is refused instead of filling the memory
+- A download or sync that ends while quitting is recorded, and not done again on the next start
+- A failed save of `history.json` is tried again with the next change
+- `rsync` gives up on a server that is silent for 5 minutes, instead of holding up all other syncs
+- Very long file names are shortened instead of failing the download
+- Clearing the list (`d`) keeps a cancelled download until it has stopped, so that no partial file is left behind
+- Two running apps no longer lose each other's ComicVine choices
 - The documented minimum Rust version, 1.89, could not build 0.4.0
 
 ### Upgrading from 0.4.0

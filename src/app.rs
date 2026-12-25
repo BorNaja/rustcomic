@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use unicode_width::UnicodeWidthChar;
@@ -1075,9 +1075,12 @@ impl App {
             }
             KeyCode::Char('d') if item == OptionItem::Date => {
                 // Cycle date filter
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                // In average years, which is off by hours at most
+                let this_year = 1970 + (now.as_secs() / 31_556_952) as u32;
                 self.config.date = match self.config.date {
                     None => Some(2024),
-                    Some(y) if y < 2026 => Some(y + 1),
+                    Some(y) if y < this_year => Some(y + 1),
                     _ => None,
                 };
             }
@@ -1382,17 +1385,16 @@ impl App {
                 use DownloadStatus::{Downloading, Extracting, Pending};
                 // As they are now, before they leave the list
                 self.record_history(&[]);
+                // A cancelled one may still save its file, or leave a partial one to remove
                 let running: Vec<u64> = self.active_downloads.iter().map(|a| a.id).collect();
                 let mut cleared = Vec::new();
                 self.downloads.retain_mut(|t| {
-                    let keep = matches!(t.status, Pending | Downloading | Extracting)
+                    let keep = running.contains(&t.id)
+                        || matches!(t.status, Pending | Downloading | Extracting)
                         || matches!(t.sync, SyncState::Queued | SyncState::Syncing);
                     if !keep {
                         cleared.push(t.id);
-                        // A running one removes its own
-                        if !running.contains(&t.id) {
-                            discard_partial(t);
-                        }
+                        discard_partial(t);
                     }
                     keep
                 });
@@ -1872,6 +1874,21 @@ impl App {
             })
             .collect();
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, join_all(handles)).await;
+        self.record_last_messages();
+    }
+
+    /// Take in what background tasks reported since the event loop ended, such as
+    /// a download that was saved while quitting
+    fn record_last_messages(&mut self) {
+        while let Ok(message) = self.messages.try_recv() {
+            match message {
+                // Stopped by quitting: it goes on from its partial file next time
+                Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) }
+                    if self.downloads.iter().any(|t| t.id == id && t.status != DownloadStatus::Cancelled) => {}
+                message @ (Message::Download { .. } | Message::Synced { .. }) => self.handle_message(message),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -2674,6 +2691,57 @@ mod tests {
         assert_eq!(statuses(&a), [D, D, P, P, P]);
         a.shutdown().await;
         assert!(a.active_downloads.is_empty());
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_ends_while_quitting_is_recorded() {
+        let dir = crate::download::tests::temp_dir();
+        let path = dir.join("history.json");
+        let mut a = queued(&dir, "u", 1, 3);
+        for task in &mut a.downloads {
+            task.status = DownloadStatus::Downloading;
+        }
+        a.downloads[2].status = DownloadStatus::Completed;
+        a.downloads[2].sync = SyncState::Syncing;
+        let part = dir.join("b.part");
+        std::fs::write(&part, "PK").unwrap();
+        let resume = download::Resume { part: part.clone(), url: "m".into(), total: 9 };
+        let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+        let send = |id, event| a.sender.send(Message::Download { id, event }).ok().unwrap();
+        send(ids[0], finished(true));
+        send(ids[1], DownloadEvent::Started { resume, offset: 0 });
+        send(ids[1], DownloadEvent::Finished(Ok(Outcome::Cancelled)));
+        a.sender.send(Message::Synced { id: ids[2], result: Ok(()) }).ok().unwrap();
+        a.shutdown().await;
+        drop(a);
+
+        let (history, _) = History::load(path);
+        use crate::history::State::{Downloading, Finished};
+        assert_eq!(history.entries.iter().map(|e| e.state).collect::<Vec<_>>(), [Finished, Downloading, Finished]);
+        // Still there to go on with
+        assert_eq!(history.entries[1].resume().unwrap().part, part);
+        assert_eq!(history.entries[2].sync, SyncState::Synced);
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_is_cleared_only_once_it_stopped() {
+        let dir = crate::download::tests::temp_dir();
+        let mut a = queued(&dir, "http://127.0.0.1:1/", 1, 1);
+        let part = dir.join("b.part");
+        std::fs::write(&part, "PK").unwrap();
+        a.downloads[0].options.resume = Some(download::Resume { part: part.clone(), url: "m".into(), total: 9 });
+        a.update_downloads();
+        a.handle_downloads(KeyCode::Char('c'));
+        a.handle_downloads(KeyCode::Char('d'));
+        assert_eq!(statuses(&a), [DownloadStatus::Cancelled]);
+        drain(&mut a, 1).await;
+        assert!(!part.exists());
+        a.handle_downloads(KeyCode::Char('d'));
+        assert!(a.downloads.is_empty());
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();
     }

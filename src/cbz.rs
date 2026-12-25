@@ -2,7 +2,7 @@
 //! they all decode.
 
 use anyhow::{bail, Context, Result};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
@@ -81,7 +81,9 @@ impl Cbz {
                 bail!("cancelled");
             }
             let checked = self.read(&page).and_then(|data| {
-                if !has_extension(&page.name, &UNDECODABLE) {
+                // By content too: an AVIF is often named ".jpg"
+                let known = image::guess_format(&data).map_or(true, |f| f.reading_enabled());
+                if known && !has_extension(&page.name, &UNDECODABLE) {
                     decode(&data)?;
                 }
                 Ok(())
@@ -125,6 +127,8 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
         bail!("truncated JPEG");
     }
     let mut decoder = reader.into_decoder()?;
+    // A small file can claim a huge picture, and `from_decoder` allocates whatever it claims
+    Limits::default().reserve(decoder.total_bytes()).context("picture is too large")?;
     let icc = decoder.icc_profile().ok().flatten();
     let orientation = decoder.orientation().ok();
     let mut image = DynamicImage::from_decoder(decoder)?;
@@ -257,6 +261,15 @@ pub mod tests {
     }
 
     #[test]
+    fn a_misnamed_page_that_cannot_be_decoded_here_is_no_corruption() {
+        let dir = temp_dir();
+        let path = dir.join("a.cbz");
+        fs::write(&path, zip_of(&[("1.jpg", b"\0\0\0\x20ftypavif\0\0\0\0")])).unwrap();
+        Cbz::open(&path).unwrap().verify(&|| false).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_bad_archives() {
         let dir = temp_dir();
         let path = dir.join("a.cbz");
@@ -271,6 +284,12 @@ pub mod tests {
             let why = check(zip_of(&[("1.jpg", &whole[..whole.len() / 2])]));
             assert!(why.starts_with("1.jpg"), "{format:?}: {why}");
         }
+        // The header of a BMP that would unpack to gigabytes
+        let mut bomb = page(2, 2, ImageFormat::Bmp);
+        bomb[18..22].copy_from_slice(&60_000_u32.to_le_bytes());
+        bomb[22..26].copy_from_slice(&60_000_u32.to_le_bytes());
+        assert!(check(zip_of(&[("1.bmp", &bomb)])).contains("too large"));
+
         // Cut off, though a thumbnail before the picture has an end marker
         let mut jpg = page(64, 64, ImageFormat::Jpeg);
         jpg.splice(2..2, [0xFF, 0xE1, 0, 4, 0xFF, 0xD9]);
