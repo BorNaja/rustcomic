@@ -109,13 +109,14 @@ impl FeedSource {
     }
 }
 
-/// One page of a feed. An empty list means there are no (more) results.
-pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result<Vec<ComicResult>> {
+/// The comics on one page of a feed, or None past its end. A page of nothing but
+/// news has no comics, yet is not the end.
+pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result<Option<Vec<ComicResult>>> {
     let url = feed.url(page);
     let (status, body) = fetch_page(client, &url).await?;
     // The site answers 404 for pages past the last one
     if status == StatusCode::NOT_FOUND && page > 1 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if !status.is_success() {
         anyhow::bail!("HTTP {} for {}", status, url);
@@ -123,7 +124,7 @@ pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result
 
     let results = parse_search_page(&body);
     // A genuine empty search has this heading; a block page does not
-    if results.is_empty() && !(matches!(feed, FeedSource::Search(_)) && body.contains("You searched for")) {
+    if results.is_none() && !(matches!(feed, FeedSource::Search(_)) && body.contains("You searched for")) {
         anyhow::bail!("Unexpected page from getcomics.org (blocked, or the site changed)");
     }
     Ok(results)
@@ -152,7 +153,7 @@ pub async fn gather<F>(
     mut fetch: impl FnMut(u32) -> F,
 ) -> Result<Batch>
 where
-    F: std::future::Future<Output = Result<Vec<ComicResult>>>,
+    F: std::future::Future<Output = Result<Option<Vec<ComicResult>>>>,
 {
     let mut batch = Batch { next: from, ..Batch::default() };
     while batch.comics.len() < need && batch.next < from + MAX_PAGES_PER_BATCH {
@@ -162,10 +163,10 @@ where
             Err(_) if !batch.comics.is_empty() => break,
             Err(e) => return Err(e),
         };
-        if found.is_empty() {
+        let Some(found) = found else {
             batch.end = true;
             break;
-        }
+        };
         batch.next += 1;
         batch.comics.extend(found.into_iter().filter(|c| keep(c) && (c.page_url.is_empty() || seen.insert(c.page_url.clone()))));
     }
@@ -315,27 +316,74 @@ async fn fetch_page(client: &Client, url: &str) -> Result<(StatusCode, String)> 
     Ok((status, body))
 }
 
-/// Find all comics on a search results page
-fn parse_search_page(body: &str) -> Vec<ComicResult> {
+/// Find all comics on a search results page, or None if it lists no posts at all
+fn parse_search_page(body: &str) -> Option<Vec<ComicResult>> {
     let document = Html::parse_document(body);
     let article_sel = Selector::parse("article").unwrap();
     let post_title_sel = Selector::parse("h1.post-title").unwrap();
     let h1_sel = Selector::parse("h1").unwrap();
     let a_sel = Selector::parse("a[href]").unwrap();
 
-    document
+    let mut any_post = false;
+    let comics = document
         .select(&article_sel)
         .filter_map(|article| {
             // Try h1.post-title first, then fall back to any h1
             let title_el = article.select(&post_title_sel).next().or_else(|| article.select(&h1_sel).next())?;
             let href = title_el.select(&a_sel).next()?.value().attr("href")?;
-            Some(ComicResult {
+            any_post = true;
+            is_comic(article, href).then(|| ComicResult {
                 title: title_el.text().collect::<String>().trim().to_string(),
                 page_url: href.to_string(),
                 thumbnail_url: find_thumbnail(article),
             })
         })
-        .collect()
+        .collect();
+    any_post.then_some(comics)
+}
+
+/// Categories, and first parts of a post's path, that hold comics
+const COMIC_SECTIONS: [&str; 4] = ["dc", "marvel", "image", "other-comics"];
+
+/// The same for announcements, blog posts and advertising
+const OTHER_SECTIONS: [&str; 7] = ["news", "blog", "info", "uncategorized", "announcement", "announcements", "sponsored"];
+
+/// Static pages, which searches find too
+const STATIC_PAGES: [&str; 7] = ["support", "how-to-download", "contact", "faq", "dmca", "privacy-policy", "about"];
+
+/// The line under each comic: "Year : 2026 | Size : 70 MB", or "Size : - MB" for a weekly pack
+static METADATA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bYear\s*:\s*\d{4}|\bSize\s*:[^|:]*\b[KMGT]B\b").unwrap());
+
+/// Whether a post of a listing is a comic. Never judged by its title, and in doubt it is one.
+fn is_comic(article: ElementRef, href: &str) -> bool {
+    let has_class = |name: &str| article.value().classes().any(|c| c == name);
+    let url = Url::parse(BASE_URL).and_then(|base| base.join(href)).ok();
+    let path: Vec<&str> =
+        url.as_ref().and_then(Url::path_segments).into_iter().flatten().filter(|part| !part.is_empty()).collect();
+    if has_class("type-page") || matches!(path[..], [page] if STATIC_PAGES.contains(&page)) {
+        return false;
+    }
+    // Before the sections: a few real comics are filed under /blog/ only
+    if METADATA.is_match(&article.text().collect::<Vec<_>>().join(" ")) {
+        return true;
+    }
+    let section = path.first().copied().unwrap_or_default();
+    if OTHER_SECTIONS.contains(&section) {
+        return false;
+    }
+    // The label on the card names one category, the classes name all
+    let label_sel = Selector::parse("a.post-category[href]").unwrap();
+    let labels: Vec<&str> =
+        article.select(&label_sel).filter_map(|a| a.value().attr("href")?.split_once("/cat/")?.1.split('/').next()).collect();
+    let in_any = |sections: &[&str]| {
+        article
+            .value()
+            .classes()
+            .filter_map(|c| c.strip_prefix("category-"))
+            .chain(labels.iter().copied())
+            .any(|c| sections.contains(&c))
+    };
+    COMIC_SECTIONS.contains(&section) || in_any(&COMIC_SECTIONS) || !(has_class("sticky") || in_any(&OTHER_SECTIONS))
 }
 
 /// The cover shown in a search result. A lazily loaded image has its real URL in
@@ -495,8 +543,7 @@ mod tests {
     async fn gathers_pages_until_enough() {
         let comic = |id: u32| ComicResult { title: id.to_string(), page_url: id.to_string(), thumbnail_url: None };
         // Three pages of five, each repeating the last of the one before
-        let fetch =
-            |page: u32| async move { Ok(if page > 3 { Vec::new() } else { (page * 4 - 4..=page * 4).map(comic).collect() }) };
+        let fetch = |page: u32| async move { Ok((page <= 3).then(|| (page * 4 - 4..=page * 4).map(comic).collect())) };
         let batch = gather(1, 7, HashSet::new(), |_| true, fetch).await.unwrap();
         assert_eq!((batch.comics.len(), batch.next, batch.end), (9, 3, false));
         let batch = gather(1, 99, HashSet::new(), |_| true, fetch).await.unwrap();
@@ -504,10 +551,10 @@ mod tests {
         let batch = gather(2, 1, HashSet::from(["4".to_string()]), |c| c.title != "5", fetch).await.unwrap();
         assert_eq!(batch.comics.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["6", "7", "8"]);
         // A filter nothing passes stops at the cap, and a failure keeps what came before
-        let endless = |_| async { Ok(vec![comic(0)]) };
+        let endless = |_| async { Ok(Some(vec![comic(0)])) };
         let batch = gather(1, 1, HashSet::new(), |_| false, endless).await.unwrap();
         assert_eq!((batch.next, batch.end), (13, false));
-        let failing = |page: u32| async move { (page == 1).then(|| vec![comic(1)]).ok_or_else(|| anyhow::anyhow!("off")) };
+        let failing = |page: u32| async move { (page == 1).then(|| Some(vec![comic(1)])).ok_or_else(|| anyhow::anyhow!("off")) };
         assert_eq!(gather(1, 5, HashSet::new(), |_| true, failing).await.unwrap().next, 2);
         assert!(gather(2, 5, HashSet::new(), |_| true, failing).await.is_err());
     }
@@ -559,14 +606,117 @@ mod tests {
             page_url: url.into(),
             thumbnail_url: cover.map(String::from),
         });
-        assert_eq!(results, expected);
+        assert_eq!(results.unwrap(), expected);
+    }
+
+    /// A post as the site lists it, by its extra classes, path and excerpt
+    fn card(classes: &str, path: &str, title: &str, excerpt: &str) -> String {
+        format!(
+            "<article class='post-1 {classes} status-publish hentry'><div class='post-info'>\
+             <h1 class='post-title'><a href='https://getcomics.org{path}'>{title}</a></h1>\
+             <p class='post-excerpt'>{excerpt}</p></div></article>"
+        )
+    }
+
+    fn kept(page: &str) -> Vec<String> {
+        parse_search_page(page).expect("a page with posts").into_iter().map(|c| c.title).collect()
+    }
+
+    /// Markup copied from the site
+    #[test]
+    fn keeps_only_comics_of_a_listing() {
+        let titles = [
+            "2026.12.23 Weekly Pack",
+            "FCBD 2026 – Comics Giveaway Day 2026",
+            "ODB – Oddities, Discord, and B-Sides – Lyrical Ruckus in the City (2024)",
+            "A Mischief of Magpies #1 – 2 (2026)",
+        ];
+        assert_eq!(kept(include_str!("../tests/fixtures/listing.html")), titles);
+    }
+
+    #[test]
+    fn drops_posts_that_are_no_comics() {
+        // Each has one sign only, so that every rule is tested by itself
+        let label = "<a class='post-category' href='https://getcomics.org/cat/news/'>News</a>";
+        for (classes, path, excerpt) in [
+            ("type-page", "/some-page/", ""),
+            // Metadata does not make a static page a comic
+            ("type-page", "/some-page/", "Year : 2026 | Size : 70 MB"),
+            ("type-post", "/support/", ""),
+            ("type-post", "/about", ""),
+            ("type-post", "/news/a/", ""),
+            ("type-post", "/blog/getcomics-is-10-years-old/", ""),
+            ("type-post", "/sponsored/a/", "The size: it matters. Best year: this one"),
+            ("type-post category-news", "/a/b/", ""),
+            ("type-post category-blog", "/a/b/", ""),
+            ("type-post category-sponsored", "/a/b/", ""),
+            ("type-post", "/a/b/", label),
+            ("type-post sticky", "/a/b/", ""),
+            // Real: "Our Donation Money is Gone"
+            ("type-post category-news category-other-comics", "/news/our-donation-money-is-gone/", ""),
+        ] {
+            assert_eq!(kept(&card(classes, path, "T", excerpt)), [""; 0], "{classes} {path} {excerpt}");
+        }
+    }
+
+    #[test]
+    fn keeps_comics_that_look_like_other_posts() {
+        for (classes, path, excerpt) in [
+            // No cover, and no or an odd excerpt
+            ("type-post category-dc", "/dc/a/", ""),
+            ("type-post", "/unknown/a/", ""),
+            ("type-post category-new-publisher", "/new-publisher/a/", "Free!"),
+            // Also filed as news
+            ("type-post category-news category-other-comics", "/a/b/", ""),
+            ("type-post category-news", "/other-comics/a/", ""),
+            // Pinned
+            ("type-post sticky category-marvel", "/a/b/", ""),
+            ("type-post sticky", "/marvel/a/", ""),
+            ("type-post sticky", "/a/b/", "<strong>Year : </strong>2026"),
+            // Filed as a blog post only
+            ("type-post category-blog", "/blog/a/", "<strong>Year :</strong>&nbsp;2026 | <strong>Size :</strong> 70 MB"),
+            ("type-post category-blog", "/blog/a/", "<strong>Size :</strong> - MB"),
+            // The comment count follows without a space
+            ("type-post category-blog", "/blog/a/", "<strong>Size :</strong> - MB<a>0</a>"),
+            // Only the whole of a path is a static page
+            ("type-post", "/marvel/support/", ""),
+        ] {
+            assert_eq!(kept(&card(classes, path, "T", excerpt)), ["T"], "{classes} {path} {excerpt}");
+        }
+        for title in ["Discord #1 (2026)", "Daily News", "Blog", "Giveaway", "Support"] {
+            assert_eq!(kept(&card("type-post category-marvel", "/marvel/discord-1-2026/", title, "")), [title]);
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_without_comics_are_not_the_end() {
+        let news = card("type-post category-news", "/news/a/", "News", "");
+        let comic = |n: u32| card("type-post category-dc", &format!("/dc/{n}/"), &n.to_string(), "");
+        // Mixed, only news, mixed with a comic pushed on from page 1, then nothing
+        let pages = [news.clone() + &comic(1) + &comic(2), news.clone(), comic(2) + &news + &comic(3), String::new()];
+        let fetch = |page: u32| {
+            let found = parse_search_page(&pages[page as usize - 1]);
+            async move { Ok(found) }
+        };
+        let batch = gather(1, 3, HashSet::new(), |_| true, fetch).await.unwrap();
+        assert_eq!(batch.comics.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        assert_eq!((batch.next, batch.end), (4, false));
+        let batch = gather(2, 9, HashSet::new(), |_| true, fetch).await.unwrap();
+        assert_eq!((batch.comics.len(), batch.next, batch.end), (2, 4, true));
+        // A search that finds only such posts ends without results
+        let only_news = |page: u32| {
+            let found = parse_search_page(if page == 1 { &news } else { "" });
+            async move { Ok(found) }
+        };
+        let batch = gather(1, 9, HashSet::new(), |_| true, only_news).await.unwrap();
+        assert_eq!((batch.comics.len(), batch.next, batch.end), (0, 2, true));
     }
 
     #[test]
     fn finds_thumbnail_url() {
         let thumbnail = |img: &str| {
             let page = format!("<article>{img}<h1><a href='/x'>T</a></h1></article>");
-            parse_search_page(&page).remove(0).thumbnail_url
+            parse_search_page(&page).unwrap().remove(0).thumbnail_url
         };
         let found = |url: &str| Some(url.to_string());
         assert_eq!(thumbnail("<img src='https://h/a.jpg'>"), found("https://h/a.jpg"));
