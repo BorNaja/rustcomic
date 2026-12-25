@@ -126,6 +126,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
 | Grid results | 12 | Results per grid page, and per batch added by Scroll (6 to 96, `+`/`-`) |
 | List results | 24 | Results per list page (6 to 96, `+`/`-`) |
+| Max grid columns | 8 | The most columns the grid gets (1 to 16, `+`/`-`) |
 | Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 
 | Key or mouse | Action |
@@ -190,7 +191,7 @@ Only `.zip` files are unpacked, never `.cbz`. A single folder around everything 
 
 Results open in the view set by **Results view** in Options. The default, Auto, is a grid of covers when the terminal is at least 80 columns wide, and a list otherwise. Press `v`, or click `[v] List | Grid | Scroll`, to switch at any time; your choice then stays until you quit or change the setting. The list is the compact view and never loads covers.
 
-The grid has as many columns as fit cards of at least 24 cells, and draws as many rows as the height holds, the last one cut off. Both follow the terminal when it is resized. The result counts above set how many comics a page holds, not its shape, so a small count on a large terminal leaves room empty.
+The grid has as many columns as cards of about 29 cells fit, at most **Max grid columns**. Cards are as tall as their width needs for the cover, but no taller than the results area. As many rows as the height holds are drawn, the last one cut off. All of it follows the terminal when it is resized. The result counts above set how many comics a page holds, not its shape, so a small count on a large terminal leaves room empty.
 
 Scroll is the grid with all results in it: moving down near the end adds the next batch below, until there are no more. It starts at the first result. Next and previous page are not used there.
 

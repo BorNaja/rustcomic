@@ -20,8 +20,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Narrower terminals start with the list
 pub const MIN_GRID_WIDTH: u16 = 80;
-/// Borders, two title lines, and a cover of 14 lines
-const CARD_HEIGHT: u16 = 18;
+/// The most lines the cover of the Info pane gets
+const INFO_COVER_HEIGHT: u16 = 18;
 /// Widest the Info pane gets: the cover and a comfortable line of text
 const INFO_WIDTH: u16 = 90;
 /// The column of the cover in the Info pane
@@ -279,6 +279,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::DefaultView => "Results view",
         OptionItem::GridResults => "Grid results",
         OptionItem::ListResults => "List results",
+        OptionItem::MaxColumns => "Max grid columns",
         OptionItem::ComicVine => "ComicVine metadata",
         OptionItem::ComicVineKey => "ComicVine API key",
         OptionItem::EmbedComicInfo => "Embed ComicInfo.xml",
@@ -316,6 +317,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         }),
         OptionItem::GridResults => Span::raw(app.config.page_size(ViewMode::Grid).to_string()),
         OptionItem::ListResults => Span::raw(app.config.page_size(ViewMode::List).to_string()),
+        OptionItem::MaxColumns => Span::raw(app.config.grid_columns().to_string()),
         OptionItem::ComicVineKey => match app.config.comicvine_api_key.as_str() {
             "" if app.config.comicvine_key().is_empty() => Span::styled("(none)", dim),
             "" => Span::styled("(from COMICVINE_API_KEY)", dim),
@@ -357,6 +359,7 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
         OptionItem::GridResults => "Results per grid page, and per batch of the scroll view. +/- changes.".into(),
         OptionItem::ListResults => "Results per list page. +/- changes.".into(),
+        OptionItem::MaxColumns => "The grid gets no more columns than this. +/- changes.".into(),
         OptionItem::ComicVine => "Look comics up on ComicVine in the Info pane (i). Needs an API key.".into(),
         OptionItem::ComicVineKey => "Enter edits. Blank uses COMICVINE_API_KEY. Saved in the config file.".into(),
         OptionItem::EmbedComicInfo => {
@@ -506,15 +509,15 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let columns = grid::columns(area.width);
-    let card_height = CARD_HEIGHT.min(area.height);
+    let columns = grid::columns(area.width, app.config.grid_columns());
+    let card_width = area.width / columns as u16;
+    let card_height = card_height(card_width, app.covers.picker.font_size()).min(area.height);
     let visible_rows = usize::from(area.height / card_height);
     let cursor = app.results_state.selected().unwrap_or(0);
     let rows = app.comics.len().div_ceil(columns);
     app.grid_columns = columns;
     app.grid_scroll_row = grid::scroll(app.grid_scroll_row, cursor / columns, rows, visible_rows);
 
-    let card_width = area.width / columns as u16;
     // What does not divide evenly goes to both sides
     let margin = (area.width - card_width * columns as u16) / 2;
     let first = app.grid_scroll_row * columns;
@@ -533,6 +536,12 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
         };
         draw_card(f, app, card, area, index, index == cursor);
     }
+}
+
+/// Borders, two title lines, and a cover as wide as the card at the usual 2:3
+fn card_height(width: u16, (font_width, font_height): (u16, u16)) -> u16 {
+    let cover = u32::from(width.saturating_sub(2)) * u32::from(font_width) * 3 / (2 * u32::from(font_height.max(1)));
+    u16::try_from(cover.max(1) + 4).unwrap_or(u16::MAX)
 }
 
 /// A card, cut off at the bottom of `bounds` if it reaches past it
@@ -725,7 +734,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
         lines.extend(wrap(why, text_width.into()).into_iter().map(Line::from));
     }
     // As tall as the cover or the text, between the borders and over the buttons
-    let content = (lines.len().min(u16::MAX.into()) as u16).max(if has_cover { CARD_HEIGHT } else { 0 });
+    let content = (lines.len().min(u16::MAX.into()) as u16).max(if has_cover { INFO_COVER_HEIGHT } else { 0 });
     let height = content.saturating_add(3).min(area.height);
     let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     app.areas.targets.clear();
@@ -744,7 +753,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let cover = has_cover.then(|| {
         let cover = take_left(&mut body, INFO_COVER);
         take_left(&mut body, 1);
-        Rect { height: cover.height.min(CARD_HEIGHT), ..cover }
+        Rect { height: cover.height.min(INFO_COVER_HEIGHT), ..cover }
     });
 
     let scroll = info.scroll.min((lines.len() as u16).saturating_sub(body.height));
@@ -1052,7 +1061,8 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             ];
             match OptionItem::ALL[app.options_cursor] {
                 OptionItem::Date => buttons.push(("[d] Next year", KeyCode::Char('d'))),
-                OptionItem::Min | OptionItem::Max | OptionItem::GridResults | OptionItem::ListResults => {
+                OptionItem::Min | OptionItem::Max | OptionItem::GridResults | OptionItem::ListResults
+                | OptionItem::MaxColumns => {
                     buttons.extend([("[-] Less", KeyCode::Char('-')), ("[+] More", KeyCode::Char('+'))]);
                 }
                 _ => {}
@@ -1100,7 +1110,7 @@ const HELP: [HelpGroup; 6] = [
     ("Options", &[
         ("↑/k ↓/j", "Move up / down"),
         ("Space/Enter", "Toggle or edit the option"),
-        ("d  +/-", "Change a filter or result count"),
+        ("d  +/-", "Change a filter or number"),
         ("s", "Save as defaults"),
         ("r", "Reset to built-in defaults"),
         ("Enter/Esc", "Apply or cancel an edit"),
@@ -1412,7 +1422,8 @@ mod tests {
         app.comics = (0..30)
             .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
             .collect();
-        for (height, shown) in [(24, 3), (25, 6), (32, 6), (43, 9)] {
+        // At 80 columns a card is 26 by 22
+        for (height, shown) in [(24, 3), (29, 6), (40, 6), (51, 9)] {
             screen_of(&mut app, 80, height);
             let results: Vec<Rect> = app
                 .areas
@@ -1426,6 +1437,15 @@ mod tests {
             let bottom = app.areas.viewport.bottom() - 1;
             assert_eq!(results.iter().map(|a| a.bottom()).max(), Some(bottom));
         }
+    }
+
+    #[test]
+    fn card_height_follows_width_and_font() {
+        assert_eq!(card_height(26, (10, 20)), 22);
+        assert_eq!(card_height(40, (10, 20)), 32);
+        // Taller cells need fewer lines
+        assert_eq!(card_height(26, (8, 24)), 16);
+        assert_eq!(card_height(1, (10, 0)), 5);
     }
 
     #[test]

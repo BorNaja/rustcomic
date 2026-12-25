@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub grid_results: usize,
     /// Results on one page of the list
     pub list_results: usize,
+    /// The most columns the grid gets, however wide the terminal is
+    pub max_grid_columns: usize,
     /// Size cap of the cover cache on disk, in MiB
     pub max_cover_cache_mb: u64,
     /// Experimental: look comics up on ComicVine
@@ -56,6 +58,7 @@ impl Default for AppConfig {
             view: None,
             grid_results: 12,
             list_results: 24,
+            max_grid_columns: 8,
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
@@ -68,8 +71,15 @@ impl Default for AppConfig {
 pub const MIN_RESULTS: usize = 6;
 pub const MAX_RESULTS: usize = 96;
 pub const RESULTS_STEP: usize = 6;
+pub const MIN_COLUMNS: usize = 1;
+pub const MAX_COLUMNS: usize = 16;
 
 impl AppConfig {
+    /// The column cap, within bounds whatever the file says
+    pub fn grid_columns(&self) -> usize {
+        self.max_grid_columns.clamp(MIN_COLUMNS, MAX_COLUMNS)
+    }
+
     /// The results on one page of `view`, within bounds whatever the file says
     pub fn page_size(&self, view: ViewMode) -> usize {
         let size = if view == ViewMode::List { self.list_results } else { self.grid_results };
@@ -217,6 +227,7 @@ mod tests {
             view: Some(ViewMode::Scroll),
             grid_results: 30,
             list_results: 48,
+            max_grid_columns: 3,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
             comicvine_api_key: "k".into(),
@@ -236,6 +247,7 @@ mod tests {
         // Missing keys keep their defaults
         fs::write(&path, "auto_unzip = false\n").unwrap();
         assert_eq!(load(&path).unwrap(), Some(AppConfig { auto_unzip: false, ..AppConfig::default() }));
+        assert_eq!(load(&path).unwrap().unwrap().max_grid_columns, 8);
         for broken in ["auto_unzip = \"yes\"", "not toml ["] {
             fs::write(&path, broken).unwrap();
             assert!(load(&path).is_err(), "{broken}");
@@ -249,6 +261,8 @@ mod tests {
         assert_eq!(config.page_size(ViewMode::Grid), MIN_RESULTS);
         assert_eq!(config.page_size(ViewMode::Scroll), MIN_RESULTS);
         assert_eq!(config.page_size(ViewMode::List), MAX_RESULTS);
+        let columns = |max_grid_columns| AppConfig { max_grid_columns, ..AppConfig::default() }.grid_columns();
+        assert_eq!((columns(0), columns(99)), (MIN_COLUMNS, MAX_COLUMNS));
     }
 
     #[test]

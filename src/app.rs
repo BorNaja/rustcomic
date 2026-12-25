@@ -118,6 +118,25 @@ pub enum ViewMode {
     Scroll,
 }
 
+#[derive(Clone, Copy)]
+pub struct Steps {
+    min: usize,
+    max: usize,
+    step: usize,
+}
+
+impl Steps {
+    /// The next multiple of the step up or down, within bounds
+    fn next(self, count: usize, up: bool) -> usize {
+        let next = if up {
+            count.saturating_add(self.step) / self.step * self.step
+        } else {
+            count.saturating_sub(1) / self.step * self.step
+        };
+        next.clamp(self.min, self.max)
+    }
+}
+
 /// A row of the Options screen
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OptionItem {
@@ -134,6 +153,7 @@ pub enum OptionItem {
     DefaultView,
     GridResults,
     ListResults,
+    MaxColumns,
     ComicVine,
     ComicVineKey,
     EmbedComicInfo,
@@ -141,7 +161,7 @@ pub enum OptionItem {
 
 impl OptionItem {
     /// In the order shown: the search filters, downloads and organization, then display, then experiments
-    pub const ALL: [OptionItem; 16] = [
+    pub const ALL: [OptionItem; 17] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -155,16 +175,20 @@ impl OptionItem {
         Self::DefaultView,
         Self::GridResults,
         Self::ListResults,
+        Self::MaxColumns,
         Self::ComicVine,
         Self::ComicVineKey,
         Self::EmbedComicInfo,
     ];
 
-    /// The setting behind a result count
-    pub fn count(self, config: &mut AppConfig) -> Option<&mut usize> {
+    /// The setting behind a number changed in steps, with its bounds
+    pub fn count(self, config: &mut AppConfig) -> Option<(&mut usize, Steps)> {
+        let results = Steps { min: config::MIN_RESULTS, max: config::MAX_RESULTS, step: config::RESULTS_STEP };
+        let columns = Steps { min: config::MIN_COLUMNS, max: config::MAX_COLUMNS, step: 1 };
         match self {
-            Self::GridResults => Some(&mut config.grid_results),
-            Self::ListResults => Some(&mut config.list_results),
+            Self::GridResults => Some((&mut config.grid_results, results)),
+            Self::ListResults => Some((&mut config.list_results, results)),
+            Self::MaxColumns => Some((&mut config.max_grid_columns, columns)),
             _ => None,
         }
     }
@@ -789,8 +813,8 @@ impl App {
                 OptionItem::Min => self.config.min = Some(self.config.min.map_or(1, |v| v.saturating_add(1))),
                 OptionItem::Max => self.config.max = Some(self.config.max.map_or(999, |v| v.saturating_add(1))),
                 _ => {
-                    if let Some(count) = item.count(&mut self.config) {
-                        *count = step_count(*count, true);
+                    if let Some((count, steps)) = item.count(&mut self.config) {
+                        *count = steps.next(*count, true);
                     }
                 }
             },
@@ -800,8 +824,8 @@ impl App {
                     OptionItem::Min => self.config.min = self.config.min.and_then(less),
                     OptionItem::Max => self.config.max = self.config.max.and_then(less),
                     _ => {
-                        if let Some(count) = item.count(&mut self.config) {
-                            *count = step_count(*count, false);
+                        if let Some((count, steps)) = item.count(&mut self.config) {
+                            *count = steps.next(*count, false);
                         }
                     }
                 }
@@ -813,9 +837,9 @@ impl App {
     /// Flip the checkbox at the cursor, or start editing its text field
     fn activate_option(&mut self) {
         let item = OptionItem::ALL[self.options_cursor];
-        if let Some(count) = item.count(&mut self.config) {
+        if let Some((count, steps)) = item.count(&mut self.config) {
             // Up a step, and round to the lowest after the highest
-            *count = if *count >= config::MAX_RESULTS { config::MIN_RESULTS } else { step_count(*count, true) };
+            *count = if *count >= steps.max { steps.min } else { steps.next(*count, true) };
         } else if item == OptionItem::DefaultView {
             self.config.view = match self.config.view {
                 None => Some(ViewMode::List),
@@ -1342,13 +1366,6 @@ impl App {
     }
 }
 
-/// The next multiple of the step up or down, within bounds
-fn step_count(count: usize, up: bool) -> usize {
-    let step = config::RESULTS_STEP;
-    let next = if up { (count / step + 1) * step } else { count.saturating_sub(1) / step * step };
-    next.clamp(config::MIN_RESULTS, config::MAX_RESULTS)
-}
-
 /// The full path of a typed directory, or why it cannot be one
 pub(crate) fn directory(text: &str, may_be_empty: bool) -> Result<String, String> {
     let text = text.trim();
@@ -1674,7 +1691,7 @@ mod tests {
             assert!(cards.iter().all(|c| c.right() < width && c.bottom() < height && c.width >= 24));
             cards.iter().filter(|c| c.y == cards[0].y).count()
         };
-        for (width, height, columns) in [(80, 24, 3), (242, 60, 10), (50, 30, 2), (80, 24, 3)] {
+        for (width, height, columns) in [(80, 24, 3), (242, 60, 8), (50, 30, 2), (80, 24, 3)] {
             draw(&mut a, width, height);
             assert_eq!((a.grid_columns, first_row(&a, width, height)), (columns, columns));
             // The cursor is on screen at the new size, and moves by the new rows
@@ -1700,6 +1717,20 @@ mod tests {
         assert_eq!(a.grid_scroll_row, 19);
         // The setting counts results, not columns
         assert_eq!(a.comics.len(), 60);
+
+        // A cap of one's own, set in Options
+        a.switch_tab(ActiveTab::Options);
+        a.options_cursor = index_of(OptionItem::MaxColumns);
+        keys(&mut a, &[KeyCode::Char('-'); 3]);
+        assert_eq!(a.config.max_grid_columns, 5);
+        a.switch_tab(ActiveTab::Browse);
+        draw(&mut a, 242, 60);
+        assert_eq!((a.grid_columns, first_row(&a, 242, 60)), (5, 5));
+        a.switch_tab(ActiveTab::Options);
+        keys(&mut a, &[KeyCode::Char('+'); 20]);
+        assert_eq!(a.config.max_grid_columns, 16);
+        keys(&mut a, &[KeyCode::Enter]);
+        assert_eq!(a.config.max_grid_columns, 1);
     }
 
     #[test]

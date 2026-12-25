@@ -1,7 +1,7 @@
 //! Cursor and scroll arithmetic of the cover grid
 
-/// Wide enough for a 14 line cover and its title; wider terminals get more cards
-const MIN_CARD_WIDTH: u16 = 24;
+/// The card width aimed for; wider terminals get more cards, not wider ones
+const CARD_WIDTH: u16 = 29;
 
 pub enum Step {
     Left,
@@ -10,8 +10,10 @@ pub enum Step {
     Down,
 }
 
-pub fn columns(width: u16) -> usize {
-    (width / MIN_CARD_WIDTH).max(1).into()
+/// As many columns of about `CARD_WIDTH` as fit, at most `max`
+pub fn columns(width: u16, max: usize) -> usize {
+    // To the nearest, so that 80 columns still hold three
+    usize::from(width.saturating_add(CARD_WIDTH / 2) / CARD_WIDTH).clamp(1, max.max(1))
 }
 
 /// Where the cursor goes from `cursor` in a grid of `len` items
@@ -38,11 +40,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn columns_follow_width() {
+    fn columns_follow_width_up_to_the_cap() {
         // 78 is the inside of an 80 column terminal
-        for (width, expected) in [(0, 1), (23, 1), (47, 1), (48, 2), (78, 3), (118, 4), (198, 8), (318, 13)] {
-            assert_eq!(columns(width), expected, "{width}");
+        for (width, expected) in [(0, 1), (42, 1), (48, 2), (78, 3), (98, 3), (119, 4), (240, 8), (318, 8), (u16::MAX, 8)] {
+            assert_eq!(columns(width, 8), expected, "{width}");
         }
+        for (max, expected) in [(0, 1), (1, 1), (5, 5), (16, 11)] {
+            assert_eq!(columns(318, max), expected, "{max}");
+        }
+        // The cap never adds columns
+        assert_eq!(columns(78, 16), 3);
     }
 
     #[test]
