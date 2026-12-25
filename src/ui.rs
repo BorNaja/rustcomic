@@ -12,7 +12,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
     },
     Frame,
 };
@@ -31,6 +31,15 @@ const INFO_COVER: u16 = 28;
 const WIDE: u16 = 100;
 /// Where the values of the options start: after the marker and the label
 const VALUE_COLUMN: u16 = 22;
+/// Marks selected results; the cursor is yellow
+const PICK: Color = Color::Green;
+/// Behind a selected row of the list, dark enough to read on
+const PICK_TINT: Color = Color::Indexed(22);
+
+/// Black on the selection color, for badges
+fn badge() -> Style {
+    Style::default().fg(Color::Black).bg(PICK).add_modifier(Modifier::BOLD)
+}
 
 /// Main draw function
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -468,11 +477,15 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!("Pages {}-{}", app.first_page, app.current_page)
     };
-    let title = format!(" Results: {} ({pages}){} ", app.active_feed.label(), filters(app));
+    let mut title = vec![Span::raw(format!(" Results: {} ({pages}){} ", app.active_feed.label(), filters(app)))];
+    // First, so that a narrow terminal does not cut it off
+    if !app.selected_indices.is_empty() {
+        title.insert(0, Span::styled(format!(" {} selected ", app.selected_indices.len()), badge()));
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(title)
+        .title(Line::from(title))
         .title_bottom(status_line(app))
         .border_style(Style::default().fg(Color::Magenta));
     f.render_widget(block, area);
@@ -507,28 +520,34 @@ fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
             let selected = app.selected_indices.contains(&i);
             let cursor = app.results_state.selected() == Some(i);
 
-            let marker = match (cursor, selected) {
-                (true, true) => "▶●",
-                (true, false) => "▶○",
-                (false, true) => " ●",
-                (false, false) => " ○",
-            };
-
-            let text_style = if cursor {
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            let marker = if cursor { "▶" } else { " " };
+            let (check, check_style) = if selected {
+                ("[✓]", badge())
             } else {
-                Style::default().fg(Color::White)
+                ("[ ]", Style::default().fg(Color::DarkGray))
             };
+            let text_style = match (cursor, selected) {
+                (true, _) => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                (false, true) => Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
+                (false, false) => Style::default().fg(Color::White),
+            };
+            let number = if selected { Color::White } else { Color::DarkGray };
 
             // Truncate title to fit
-            let max_title_len = area.width.saturating_sub(8) as usize;
+            let max_title_len = area.width.saturating_sub(10) as usize;
             let title = truncate_to_width(&comic.title, max_title_len);
 
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{} ", marker), Style::default().fg(Color::Yellow)),
-                Span::styled(format!("{:<3}", i + 1), Style::default().fg(Color::DarkGray)),
+            let row = ListItem::new(Line::from(vec![
+                Span::styled(marker, Style::default().fg(Color::Yellow)),
+                Span::styled(check, check_style),
+                Span::styled(format!(" {:<3} ", i + 1), Style::default().fg(number)),
                 Span::styled(title, text_style),
-            ]))
+            ]));
+            if selected {
+                row.style(Style::default().bg(PICK_TINT))
+            } else {
+                row
+            }
         })
         .collect();
 
@@ -536,7 +555,8 @@ fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     let visible = visible_rows(area, &app.results_state, app.comics.len());
     add_rows(&mut app.areas, area, visible.clone(), Target::Result);
-    let marks = Rect { width: area.width.min(3), ..area };
+    // The cursor and the checkbox
+    let marks = Rect { width: area.width.min(4), ..area };
     add_rows(&mut app.areas, marks, visible, Target::ResultMark);
 }
 
@@ -584,19 +604,30 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
     let area = card.intersection(bounds);
     let comic = &app.comics[index];
     let selected = app.selected_indices.contains(&index);
-    let (border, text) = if cursor {
-        (Style::default().fg(Color::Yellow), Style::default().fg(Color::White).add_modifier(Modifier::BOLD))
-    } else {
-        (Style::default().fg(Color::DarkGray), Style::default().fg(Color::White))
+    // The color says where the cursor is, the double line what is selected
+    let border = Style::default().fg(match (cursor, selected) {
+        (true, _) => Color::Yellow,
+        (false, true) => PICK,
+        (false, false) => Color::DarkGray,
+    });
+    let text = match (cursor, selected) {
+        (true, _) => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        (false, true) => Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
+        (false, false) => Style::default().fg(Color::White),
     };
-    let mark = if selected { " ● " } else { " ○ " };
+    let (mark, mark_style, lines) = if selected {
+        (" ✓ SELECTED ", badge(), BorderType::Double)
+    } else {
+        (" [ ] ", Style::default().fg(Color::DarkGray), BorderType::Plain)
+    };
     let borders = if area.height < card.height { Borders::ALL - Borders::BOTTOM } else { Borders::ALL };
     let block = Block::new()
         .borders(borders)
         .title(Line::from(vec![
-            Span::styled(mark, Style::default().fg(Color::Yellow)),
-            Span::styled(format!("{} ", index + 1), border),
+            Span::styled(mark, mark_style),
+            Span::styled(format!(" {} ", index + 1), border),
         ]))
+        .border_type(lines)
         .border_style(border);
     f.render_widget(block, area);
 
@@ -1174,7 +1205,7 @@ const HELP: [HelpGroup; 7] = [
     ("Mouse Controls", &[
         ("Click", "Select, or press a button or tab"),
         ("Click [×]", "Leave the search"),
-        ("Double-click", "Toggle a result (or click its ○)"),
+        ("Double-click", "Toggle a result (or click its [ ])"),
         ("Middle-click", "Info on a result"),
         ("Wheel", "Scroll lists and popups"),
         ("Outside", "Click outside a popup to close it"),
@@ -1553,6 +1584,61 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| draw(f, app)).unwrap();
         terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn selected_results_stand_out_in_every_view() {
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.comics = (0..3)
+            .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
+            .collect();
+        // Cursor and selected, selected only, neither
+        app.selected_indices = vec![0, 1];
+        let draw_at = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        app.view_choice = Some(ViewMode::List);
+        let shown = draw_at(&mut app);
+        let area = inner(app.areas.viewport);
+        let row = |y: u16| (area.x..area.right()).map(|x| shown[(x, area.y + y)].symbol()).collect::<String>();
+        assert!(row(0).starts_with("▶[✓]") && row(1).starts_with(" [✓]") && row(2).starts_with(" [ ]"));
+        let cell = |x: u16, y: u16| &shown[(area.x + x, area.y + y)];
+        assert_eq!((cell(2, 0).bg, cell(2, 1).bg), (PICK, PICK));
+        // The whole row is tinted
+        assert_eq!((cell(60, 0).bg, cell(60, 1).bg, cell(60, 2).bg), (PICK_TINT, PICK_TINT, Color::Reset));
+        let title = |y| cell(9, y).fg;
+        assert_eq!((title(0), title(1)), (Color::White, Color::LightGreen));
+
+        for view in [ViewMode::Grid, ViewMode::Scroll] {
+            app.view_choice = Some(view);
+            app.results_state.select(Some(0));
+            let shown = draw_at(&mut app);
+            let corner = |app: &App, index| {
+                let (card, _) = app.areas.targets.iter().find(|(_, t)| *t == Target::Result(index)).unwrap();
+                let cell = &shown[(card.x, card.y)];
+                (cell.symbol().to_string(), cell.fg)
+            };
+            assert_eq!(corner(&app, 0), ("╔".into(), Color::Yellow));
+            assert_eq!(corner(&app, 1), ("╔".into(), PICK));
+            assert_eq!(corner(&app, 2), ("┌".into(), Color::DarkGray));
+            let text: String = shown.content().iter().map(|c| c.symbol()).collect();
+            assert_eq!(text.matches("✓ SELECTED").count(), 2);
+
+            // A focused card without a selection keeps its single line
+            app.results_state.select(Some(2));
+            let shown = draw_at(&mut app);
+            let (card, _) = app.areas.targets.iter().find(|(_, t)| *t == Target::Result(2)).unwrap();
+            assert_eq!((shown[(card.x, card.y)].symbol(), shown[(card.x, card.y)].fg), ("┌", Color::Yellow));
+        }
+
+        for width in [40, 120] {
+            assert!(screen(&mut app, width).contains(" 2 selected "), "{width}");
+        }
+        app.selected_indices.clear();
+        assert!(!screen(&mut app, 120).contains("selected"));
     }
 
     #[test]

@@ -282,7 +282,7 @@ Covers are drawn with the best method the terminal supports, detected at startup
 | Click a feed, the search bar or `[×]` | Show the feed, type a search, leave it |
 | Click a result or download | Move the cursor to it |
 | Click an option | Flip its checkbox or edit its directory |
-| Double-click a result, or click its `○` | Toggle selection |
+| Double-click a result, or click its `[ ]` / `✓ SELECTED` | Toggle selection |
 | Click in the search box | Place the text cursor |
 | Scroll wheel over results, downloads or options | Move the cursor and scroll; one row of covers per step in the grid |
 | Middle click a result | Open its Info pane |
@@ -318,7 +318,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `[` / `]` | Previous / next feed |
 | | `n` / `p` | Next / previous page (list, grid) |
 | | `v` | List, grid or scroll view |
-| | `Space` / `a` | Select one / all or none |
+| | `Space` / `a` | Select one / all or none. Selected comics show a green `[✓]` (list) or a double border and `✓ SELECTED` (grid), and the results title counts them |
 | | `Enter` / `D` | Download / download to a folder |
 | | `i` | Info pane |
 | Info pane | `↑`/`k` `↓`/`j` | Scroll |
