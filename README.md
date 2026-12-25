@@ -4,6 +4,10 @@ A terminal UI for searching and downloading comics from [getcomics.org](https://
 
 ## Features
 
+- Opens on the latest releases, with tabs for Marvel, DC, Image, Indie and weekly packs
+- Info pane (`i`) with synopsis, size, contents and mirrors
+- Covers cached on disk between runs
+- Experimental: ComicVine metadata and `ComicInfo.xml` tagging
 - Search getcomics.org and page through the results
 - Browse results as a cover grid, a list, or one scrollable grid of all pages
 - Keyboard and mouse control
@@ -35,7 +39,38 @@ cd RustComic
 rustcomic
 ```
 
-Opens the terminal UI.
+Opens the terminal UI on the latest releases.
+
+### Feeds
+
+A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image**, **Indie** and **Weekly**: click a tab, press `1`-`6`, or cycle with `[` and `]`. `/` opens the search, and a search adds its own `Search: "…"` label to the strip. getcomics.org has no weekly pack tag at present, so **Weekly** then shows a search for "Weekly Pack". The saved filters apply to feeds as they do to searches.
+
+### Info pane
+
+`i`, `[i] Info` or a middle click shows the comic under the cursor: cover, year, size, language, synopsis, contained issues and mirrors. `↑`/`↓` or the wheel scroll. `Enter` downloads it, `D` asks for a folder for this one download, `Esc` closes. A page is fetched once per session.
+
+### ComicVine (experimental)
+
+Off by default. Get an API key from [comicvine.gamespot.com/api](https://comicvine.gamespot.com/api/), then turn on **ComicVine metadata** in Options and enter the key there, or set it in the environment:
+
+```bash
+export COMICVINE_API_KEY=your-key
+rustcomic
+```
+
+A key in the settings wins over the variable. It is saved in `config.toml` (readable by its owner only), shown as `••••abcd` in Options, and never part of an error message.
+
+ComicVine is asked only when the Info pane is open, or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts, and `m` cycles through up to five matches; the choice is kept until you quit. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
+
+With **Embed ComicInfo.xml** also on, a single downloaded comic that ends up as `.cbz` gets a `ComicInfo.xml`, unless it has one already. A High or Medium match is needed, or one you chose with `m`. Packs of several files, `.cbr` and `.pdf` files are not tagged. A failed lookup never fails a download; the list says why there are no tags.
+
+### Cover cache
+
+Covers are kept in `$XDG_CACHE_HOME/rustcomic/covers/`, or `~/.cache/rustcomic/covers/`, up to 100 MiB. The ones used longest ago are deleted first. Change the cap in `config.toml`:
+
+```toml
+max_cover_cache_mb = 250
+```
 
 ### Starting with a search
 
@@ -78,6 +113,9 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Group by series | off | Save to `<output>/<series>/`, the series taken from the title, instead of `<output>/<file name>/` |
 | Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory |
 | Staging directory | empty | Blank uses `$XDG_CACHE_HOME/rustcomic/staging`, or `~/.cache/rustcomic/staging` |
+| ComicVine metadata | off | Experimental, see above |
+| ComicVine API key | empty | Blank uses `COMICVINE_API_KEY` |
+| Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
 | Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 
 | Key or mouse | Action |
@@ -168,7 +206,9 @@ Covers are drawn with the best method the terminal supports, detected at startup
 | Double-click a result, or click its `○` | Toggle selection |
 | Click in the search box | Place the text cursor |
 | Scroll wheel over results, downloads or options | Move the cursor and scroll; one row of covers per step in the grid |
-| Click while a popup is open | Close the popup |
+| Middle click a result | Open its Info pane |
+| Click outside the help or Info pane | Close it |
+| Click while an error or mirror popup is open | Close it |
 
 ### Keyboard navigation
 
@@ -185,6 +225,12 @@ Covers are drawn with the best method the terminal supports, detected at startup
 | `p` | Previous page (list, grid) |
 | `c` | Cancel download or unpacking |
 | `d` | Clear finished downloads |
+| `1`-`6` | Latest, Marvel, DC, Image, Indie, Weekly (not while searching or in Options) |
+| `[` / `]` | Previous / next feed (same screens) |
+| `/` | Search |
+| `i` | Info pane (results) |
+| `D` | Download to a folder (Info pane) |
+| `m` | Next ComicVine match (Info pane) |
 | `v` | Switch between list, grid and scroll (results), show the download's mirrors and URLs (downloads) |
 | `s` / `r` | Save / reset the settings (options) |
 | `?` | Toggle help |
@@ -214,7 +260,7 @@ Covers are drawn with the best method the terminal supports, detected at startup
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `covers.rs` fetches, decodes and scales covers. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 
@@ -229,6 +275,7 @@ While drawing, `ui.rs` records the screen area of everything clickable. `app.rs`
 | HTTP | `reqwest` | HTTP client (async) |
 | Zip | `zip` | Unpacking comic packs, writing `.cbz` |
 | Settings | `serde`, `toml` | Saved defaults |
+| ComicVine | `serde_json` | Reading API answers |
 | HTML | `scraper` | HTML parsing (CSS selectors) |
 | CLI | `clap` | Argument parsing |
 | Errors | `anyhow` | Error handling |

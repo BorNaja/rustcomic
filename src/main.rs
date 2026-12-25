@@ -1,10 +1,14 @@
 mod app;
 mod archive;
+mod comicinfo;
+mod comicvine;
 mod config;
 mod covers;
+mod diskcache;
 mod download;
 mod filter;
 mod grid;
+mod info;
 mod naming;
 mod scraper;
 mod ui;
@@ -53,6 +57,13 @@ async fn main() -> Result<()> {
     if let Some(warning) = &app.error_message {
         eprintln!("{warning}");
     }
+
+    if let Some(dir) = config::cache_dir("covers") {
+        let max = app.config.max_cover_cache_mb.saturating_mul(1024 * 1024);
+        app.covers.use_disk(diskcache::DiskCache { dir, extension: "img" }, max);
+    }
+
+    app.vine.cache = config::cache_dir("comicvine").map(|dir| diskcache::DiskCache { dir, extension: "json" });
 
     // `init` also installs a panic hook that restores the terminal.
     let mut terminal = ratatui::init();

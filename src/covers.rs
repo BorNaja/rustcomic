@@ -1,5 +1,7 @@
-//! Cover images: fetched, decoded and scaled in background tasks, and kept in memory.
+//! Cover images: fetched, decoded and scaled in background tasks, and kept in memory,
+//! with the fetched bytes on disk for the next run.
 
+use crate::diskcache::DiskCache;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use image::{DynamicImage, ImageReader, Limits};
@@ -45,6 +47,8 @@ pub struct Covers {
     /// Knows the terminal's graphics protocol and font size
     pub picker: Picker,
     client: Client,
+    /// The cache on disk and its size cap in bytes; None keeps covers in memory only
+    pub disk: Option<(DiskCache, u64)>,
     cache: HashMap<String, Cover>,
     fetches: Arc<Semaphore>,
     /// Dropping or aborting these stops fetches
@@ -59,12 +63,20 @@ impl Covers {
         Self {
             picker: Picker::halfblocks(),
             client,
+            disk: None,
             cache: HashMap::new(),
             fetches: Arc::new(Semaphore::new(MAX_FETCHES)),
             tasks: JoinSet::new(),
             finished,
             sender,
         }
+    }
+
+    /// Keep fetched covers in `disk`, first cutting it to `max` bytes in the background
+    pub fn use_disk(&mut self, disk: DiskCache, max: u64) {
+        let old = disk.clone();
+        self.disk = Some((disk, max));
+        std::thread::spawn(move || old.evict(max));
     }
 
     /// Whether images may stay on screen when text is written over them
@@ -109,7 +121,8 @@ impl Covers {
         };
         if !self.cache.contains_key(url) {
             self.cache.insert(url.to_string(), Cover::Loading);
-            let cover = load(self.client.clone(), url.to_string(), self.fetches.clone(), self.picker.clone());
+            let disk = self.disk.clone();
+            let cover = load(self.client.clone(), url.to_string(), disk, self.fetches.clone(), self.picker.clone());
             self.spawn(url, cover);
         }
         let Some(entry) = self.cache.get_mut(url) else { return };
@@ -148,10 +161,43 @@ impl Covers {
     }
 }
 
-async fn load(client: Client, url: String, fetches: Arc<Semaphore>, picker: Picker) -> Result<Cover> {
+async fn load(
+    client: Client,
+    url: String,
+    disk: Option<(DiskCache, u64)>,
+    fetches: Arc<Semaphore>,
+    picker: Picker,
+) -> Result<Cover> {
     let _permit = fetches.acquire_owned().await?;
+    let ready = |picker: &Picker, image| Cover::Ready(Box::new(picker.new_resize_protocol(image)));
+
+    if let Some((cache, _)) = disk.clone() {
+        let (url, picker) = (url.clone(), picker.clone());
+        let hit = spawn_blocking(move || {
+            let image = decode(&cache.read(&url, None)?);
+            // A damaged file is fetched again
+            if image.is_err() {
+                cache.remove(&url);
+            }
+            image.ok().map(|image| ready(&picker, image))
+        })
+        .await?;
+        if let Some(cover) = hit {
+            return Ok(cover);
+        }
+    }
+
     let bytes = fetch(&client, &url).await?;
-    spawn_blocking(move || Ok(Cover::Ready(Box::new(picker.new_resize_protocol(decode(&bytes)?))))).await?
+    spawn_blocking(move || {
+        let image = decode(&bytes)?;
+        // Only what decodes is worth keeping
+        if let Some((cache, max)) = disk {
+            cache.write(&url, &bytes);
+            cache.evict(max);
+        }
+        Ok(ready(&picker, image))
+    })
+    .await?
 }
 
 async fn encode(mut protocol: Box<StatefulProtocol>, size: Rect) -> Result<Cover> {
@@ -271,6 +317,31 @@ mod tests {
             assert!(!screen.contains("[No Cover]"));
             assert!(matches!(&covers.cache[&url], Cover::Ready(p) if p.needs_resize(&RESIZE, Rect::new(0, 0, size.0, size.1)).is_none()));
         }
+    }
+
+    #[tokio::test]
+    async fn disk_cache_saves_fetches_and_heals() {
+        let dir = crate::download::tests::temp_dir();
+        let disk = DiskCache { dir: dir.clone(), extension: "img" };
+        let with_disk = || {
+            let mut covers = covers();
+            covers.disk = Some((disk.clone(), 1 << 20));
+            covers
+        };
+        let url = serve("200 OK", png(40, 60)).await;
+        settle(&mut with_disk(), (24, 14), &url).await;
+        assert_eq!(std::fs::read(disk.path(&url)).unwrap(), png(40, 60));
+
+        // A hit needs no server: nothing listens on port 1
+        let offline = "http://127.0.0.1:1/cover";
+        disk.write(offline, &png(40, 60));
+        assert!(!settle(&mut with_disk(), (24, 14), offline).await.contains("[No Cover]"));
+
+        // A damaged file is replaced
+        disk.write(&url, b"junk");
+        assert!(!settle(&mut with_disk(), (24, 14), &url).await.contains("[No Cover]"));
+        assert_eq!(std::fs::read(disk.path(&url)).unwrap(), png(40, 60));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 [package]
 name = "rustcomic"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A TUI-based CLI tool to search for and download comics from getcomics.org"
 authors = ["Rewritten in Rust"]
@@ -44,6 +44,7 @@ ratatui-image = { version = "9", default-features = false, features = ["crosster
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

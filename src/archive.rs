@@ -79,6 +79,8 @@ pub struct Placed {
     pub extracted: Option<usize>,
     /// Why a `.cbr` was not converted
     pub note: Option<String>,
+    /// The name of the comic in `folder`, when the download was a single file
+    pub book: Option<std::ffi::OsString>,
 }
 
 #[derive(Debug)]
@@ -292,7 +294,7 @@ fn pack(dir: &Path, to: &Path, cancelled: &impl Fn() -> bool) -> Result<Option<S
 fn move_into(file: &Path, folder: &Path, name: &Path) -> Result<Placed, Failure> {
     fs::create_dir_all(folder)?;
     fs::rename(file, folder.join(name))?;
-    Ok(Placed { folder: folder.to_path_buf(), extracted: None, note: None })
+    Ok(Placed { folder: folder.to_path_buf(), extracted: None, note: None, book: Some(name.into()) })
 }
 
 fn unpack(
@@ -356,7 +358,7 @@ fn unpack(
     let note = unpacked?;
     // The comics are in place, so a zip that cannot be removed is no failure
     let _ = fs::remove_file(file);
-    Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note })
+    Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None })
 }
 
 /// Convert every `.cbr` of a pack, if asked. Returns why the first one was kept.

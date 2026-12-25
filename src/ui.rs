@@ -2,9 +2,12 @@ use crate::app::{App, LayoutAreas, OptionItem, Screen, Target, ViewMode};
 use crate::config;
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
 use crate::grid;
+use crate::comicvine::MergedMetadata;
+use crate::info::{InfoPane, VineState};
+use crate::scraper::{ComicDetails, FeedSource, SourceType};
 use crossterm::event::KeyCode;
 use ratatui::{
-    layout::{Constraint, Direction, Flex, Layout, Position, Rect},
+    layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -42,10 +45,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, chunks[2]);
 
     draw_mirrors(f, app, size);
+    draw_info(f, app, size);
 
     // Draw help overlay if active
     if app.show_help {
-        draw_help_overlay(f, size);
+        draw_help_overlay(f, app, size);
     }
 
     // Draw error popup if present
@@ -76,7 +80,7 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
         let tab = take_left(&mut left, name.width() as u16 + 2);
         take_left(&mut left, 1);
         // Without a finished search there are no results to show
-        if screen != Screen::Results || !app.results_query.is_empty() {
+        if screen != Screen::Results || app.results_feed.is_some() || app.screen == Screen::Results {
             app.areas.add(tab, Target::Tab(screen));
         }
     }
@@ -272,6 +276,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
             OptionItem::Date => Some("Search Filters"),
             OptionItem::OutputDir => Some("Downloads & Organization"),
             OptionItem::DefaultView => Some("Display"),
+            OptionItem::ComicVine => Some("Experimental"),
             _ => None,
         };
         if let Some(heading) = heading {
@@ -336,6 +341,9 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::UseLocalStaging => "Local staging",
         OptionItem::StagingDir => "Staging directory",
         OptionItem::DefaultView => "Results view",
+        OptionItem::ComicVine => "ComicVine metadata",
+        OptionItem::ComicVineKey => "ComicVine API key",
+        OptionItem::EmbedComicInfo => "Embed ComicInfo.xml",
     };
     let dim = Style::default().fg(Color::DarkGray);
 
@@ -368,6 +376,11 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
             Some(ViewMode::Grid) => "Grid",
             Some(ViewMode::Scroll) => "Scroll",
         }),
+        OptionItem::ComicVineKey => match app.config.comicvine_api_key.as_str() {
+            "" if app.config.comicvine_key().is_empty() => Span::styled("(none)", dim),
+            "" => Span::styled("(from COMICVINE_API_KEY)", dim),
+            key => Span::raw(mask(key)),
+        },
         _ => match item.text(&mut app.config) {
             Some(text) if !text.is_empty() => Span::raw(text.clone()),
             _ => Span::styled("(system temp)", dim),
@@ -376,6 +389,13 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
     let width = usize::from(VALUE_COLUMN) - marker.width();
     let value = if value.style == dim { value } else { value.style(Style::default().fg(Color::Cyan)) };
     Line::from(vec![marker, Span::styled(format!("{label:<width$}"), style), value])
+}
+
+/// A key with only its last four characters, or none of a short one
+fn mask(key: &str) -> String {
+    let count = key.chars().count();
+    let last: String = key.chars().skip(if count > 4 { count - 4 } else { count }).collect();
+    format!("••••{last}")
 }
 
 /// What the option under the cursor does
@@ -395,6 +415,12 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::GroupBySeries => "Save to <output>/<series>/ instead of <output>/<file name>/.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
         OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
+        OptionItem::ComicVine => "Look comics up on ComicVine in the Info pane (i). Needs an API key.".into(),
+        OptionItem::ComicVineKey => "Enter edits. Blank uses COMICVINE_API_KEY. Saved in the config file.".into(),
+        OptionItem::EmbedComicInfo => {
+            let off = if app.config.comicvine_enabled { "" } else { " (ComicVine is off)" };
+            format!("Add ComicInfo.xml to downloaded .cbz files that have none{off}.")
+        }
         OptionItem::StagingDir => {
             let off = if app.config.use_local_staging { "" } else { " (local staging is off)" };
             let blank = if app.config.staging_dir.trim().is_empty() { "Blank uses " } else { "Work goes into " };
@@ -404,7 +430,9 @@ fn option_hint(app: &App, item: OptionItem) -> String {
 }
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
-    let [buttons_area, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let [feeds_area, buttons_area, area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    draw_feeds(f, app, feeds_area);
     app.view_mode = app.wanted_view().unwrap_or(if f.area().width >= MIN_GRID_WIDTH {
         ViewMode::Grid
     } else {
@@ -414,6 +442,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
         ("[v] List | Grid | Scroll", KeyCode::Char('v')),
         ("[p] Prev", KeyCode::Char('p')),
         ("[n] Next", KeyCode::Char('n')),
+        ("[i] Info", KeyCode::Char('i')),
         ("[Enter] Download", KeyCode::Enter),
         ("[a] All", KeyCode::Char('a')),
         ("[Esc] Back", KeyCode::Esc),
@@ -435,6 +464,11 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     );
     app.areas.viewport = area;
 
+    if app.comics.is_empty() && (app.is_loading || app.results_feed.is_none()) {
+        let text = if app.is_loading { "Loading..." } else { "Nothing loaded. Press 1-6 for a feed, or / to search." };
+        f.render_widget(Paragraph::new(text).block(Block::bordered()), area);
+        return;
+    }
     if app.comics.is_empty() {
         let next = if app.view_mode == ViewMode::Scroll { "Scroll down" } else { "Press n" };
         let text = format!("No results on this page match the filters. {next} for the next page.");
@@ -454,7 +488,8 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!("Pages {}-{}", app.first_page, app.current_page)
     };
-    let title = format!(" Results: {} ({pages}) - Space: select ", app.results_query);
+    let feed = app.results_feed.as_ref().map(FeedSource::label).unwrap_or_default();
+    let title = format!(" Results: {feed} ({pages}) - Space: select ");
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -465,6 +500,24 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     match app.view_mode {
         ViewMode::List => draw_results_list(f, app, inner(area)),
         ViewMode::Grid | ViewMode::Scroll => draw_results_grid(f, app, inner(area)),
+    }
+}
+
+/// The clickable strip of feeds, with the search shown after them
+fn draw_feeds(f: &mut Frame, app: &mut App, mut area: Rect) {
+    let active = Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+    for (index, feed) in FeedSource::TABS.iter().enumerate() {
+        let label = format!(" {} ", feed.label());
+        let tab = take_left(&mut area, label.width() as u16);
+        let style = if app.results_feed.as_ref() == Some(feed) { active } else { Style::default().fg(Color::White) };
+        f.render_widget(Paragraph::new(label).style(style), tab);
+        app.areas.add(tab, Target::Feed(index));
+        let bar = take_left(&mut area, 1);
+        f.render_widget(Paragraph::new("|").style(Style::default().fg(Color::DarkGray)), bar);
+    }
+    if let Some(search @ FeedSource::Search(_)) = &app.results_feed {
+        let pill = truncate_to_width(&format!(" {} ", search.label()), area.width.into());
+        f.render_widget(Paragraph::new(pill).style(active), area);
     }
 }
 
@@ -721,6 +774,216 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(summary, chunks[2]);
 }
 
+/// Cover and details of one comic, over everything else
+fn draw_info(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(info) = &app.info else { return };
+    // Small terminals give all of it to the pane
+    let popup = if area.width < 100 || area.height < 24 { area } else { centered_rect(90, 90, area) };
+    app.areas.targets.clear();
+    app.areas.popup = popup;
+
+    let block = Block::bordered()
+        .title(" Info (↑↓ scroll) ")
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Black));
+    let inside = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inside);
+
+    let details = app.details.get(&info.comic.page_url);
+    let url = info.comic.thumbnail_url.clone().or_else(|| details.and_then(|d| d.cover_url.clone()));
+    let cover = (body.width >= 60 && url.is_some()).then(|| {
+        let cover = take_left(&mut body, 28);
+        take_left(&mut body, 1);
+        Rect { height: cover.height.min(CARD_HEIGHT), ..cover }
+    });
+    let vine_on = app.vine_client().is_some();
+    let vine = app.vine_states.get(&info.comic.page_url).filter(|_| vine_on);
+    let mut lines = info_lines(info, details, vine, body.width.into());
+    if app.config.comicvine_enabled && !vine_on {
+        let why = "ComicVine is on but has no API key (Options, or COMICVINE_API_KEY)";
+        lines.extend(wrap(why, body.width.into()).into_iter().map(Line::from));
+    }
+
+    let scroll = info.scroll.min((lines.len() as u16).saturating_sub(body.height));
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+
+    match &info.folder {
+        Some(prompt) => {
+            let mut row = footer;
+            let label = take_left(&mut row, 13);
+            f.render_widget(Paragraph::new("Download to: "), label);
+            if let Some(error) = &prompt.error {
+                let width = (error.width() as u16 + 1).min(row.width);
+                row.width -= width;
+                let at = Rect { x: row.right() + 1, width: width.saturating_sub(1), ..row };
+                f.render_widget(Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)), at);
+            }
+            let help = app.show_help || app.error_message.is_some();
+            draw_input(f, &mut app.areas, row, &prompt.text, prompt.cursor, help, Target::FolderText);
+        }
+        None => {
+            let mut buttons = vec![
+                ("[Enter] Download", KeyCode::Enter),
+                ("[D] Download to folder", KeyCode::Char('D')),
+                ("[m] ComicVine match", KeyCode::Char('m')),
+                ("[Esc] Close", KeyCode::Esc),
+            ];
+            if !vine_on {
+                buttons.remove(2);
+            }
+            draw_buttons(f, &mut app.areas, footer, &buttons);
+        }
+    }
+    if let Some(info) = &mut app.info {
+        info.scroll = scroll;
+    }
+    // Images cannot lie under another popup
+    if let Some(cover) = cover.filter(|_| !app.show_help && app.error_message.is_none()) {
+        app.covers.draw(f, cover, url.as_deref());
+    }
+}
+
+/// Cut into lines here, so that the number of lines to scroll through is known
+fn info_lines(
+    info: &InfoPane,
+    details: Option<&ComicDetails>,
+    vine: Option<&VineState>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut push = |text: &str, style: Style| {
+        lines.extend(wrap(text, width).into_iter().map(|line| Line::styled(line, style)));
+    };
+    let plain = Style::default().fg(Color::White);
+    let dim = Style::default().fg(Color::DarkGray);
+    let head = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+
+    let title = details.map_or(&info.comic.title, |d| &d.title);
+    push(title, plain.add_modifier(Modifier::BOLD));
+    let Some(details) = details else {
+        match &info.error {
+            Some(error) => push(&format!("Cannot load details: {error}"), Style::default().fg(Color::Red)),
+            None => push("⏳ Loading details...", Style::default().fg(Color::Yellow)),
+        }
+        return lines;
+    };
+    if let Some(vine) = vine {
+        let note = Style::default().fg(Color::Yellow);
+        if vine.loading {
+            push("⏳ Asking ComicVine...", note);
+        } else if let Some(why) = &vine.note {
+            push(&format!("{why}. Showing GetComics only; m tries again."), note);
+        }
+        if let (Some(meta), Some(found)) = (&vine.meta, vine.matches.get(vine.chosen)) {
+            push("", plain);
+            push("GetComics + ComicVine [Experimental]", head);
+            let confidence = found.confidence();
+            let year = found.start_year.map(|y| format!(" ({y})")).unwrap_or_default();
+            push(
+                &format!("Match {}/{}: {}{year} - {confidence:?} confidence", vine.chosen + 1, vine.matches.len(), found.name),
+                note,
+            );
+            for (name, value) in vine_fields(meta) {
+                push(&format!("{name}: {value}"), plain);
+            }
+        }
+        push("", plain);
+    }
+    for (name, value) in [
+        ("Year", &details.year),
+        ("Size", &details.file_size),
+        ("Language", &details.language),
+        ("Format", &details.format),
+    ] {
+        if let Some(value) = value {
+            push(&format!("{name}: {value}"), plain);
+        }
+    }
+    let summary = vine.and_then(|v| v.meta.as_ref()).map(|m| m.summary.as_str()).filter(|s| !s.is_empty());
+    let (source, synopsis) = match summary {
+        Some(summary) => ("ComicVine", summary),
+        None => ("GetComics", details.synopsis.as_str()),
+    };
+    if !synopsis.is_empty() {
+        push("", plain);
+        push(&format!("Synopsis ({source})"), head);
+        push(synopsis, plain);
+    }
+    if !details.contained_issues.is_empty() {
+        push("", plain);
+        push(&format!("Contains ({})", details.contained_issues.len()), head);
+        for issue in &details.contained_issues {
+            push(&format!("• {issue}"), plain);
+        }
+    }
+    push("", plain);
+    push("Downloads", head);
+    if details.sections.is_empty() {
+        push("No download links found", dim);
+    }
+    for section in &details.sections {
+        let mirrors: Vec<String> = section
+            .mirrors
+            .iter()
+            .map(|m| match m.source_type {
+                SourceType::Direct => m.label.clone(),
+                SourceType::External => format!("{} (browser)", m.label),
+            })
+            .collect();
+        let name = if section.title.is_empty() { String::new() } else { format!("{}: ", section.title) };
+        push(&format!("{name}{}", mirrors.join(", ")), plain);
+    }
+    lines
+}
+
+/// The ComicVine facts that are there, as shown
+fn vine_fields(meta: &MergedMetadata) -> Vec<(&'static str, String)> {
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    let mut fields = vec![
+        ("Series", meta.series.clone()),
+        ("Title", text(&meta.title)),
+        ("Issue", text(&meta.number)),
+        ("Publisher", text(&meta.publisher)),
+        ("Date", text(&meta.date)),
+        ("Writer", meta.writers.join(", ")),
+        ("Artist", meta.pencillers.join(", ")),
+        ("Cover", meta.cover_artists.join(", ")),
+        ("Characters", meta.characters.join(", ")),
+        ("Story arcs", meta.story_arcs.join(", ")),
+        ("Web", meta.url.clone()),
+    ];
+    fields.retain(|(_, value)| !value.is_empty());
+    fields
+}
+
+/// `text` in lines of at most `width` columns, broken between words where possible.
+/// An empty line in the text stays one.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(2);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if !line.is_empty() && line.width() + 1 + word.width() > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            for c in word.chars() {
+                if line.width() + c.width().unwrap_or(0) > width {
+                    lines.push(std::mem::take(&mut line));
+                }
+                line.push(c);
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// Every mirror of the selected download, with its URL and what became of it
 fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(scroll) = app.mirrors_scroll else { return };
@@ -825,61 +1088,109 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(footer, area);
 }
 
-fn draw_help_overlay(f: &mut Frame, area: Rect) {
-    let help_text = vec![
-        Line::from(""),
-        Line::from(vec![Span::styled("  Keyboard Shortcuts", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
-        Line::from(""),
-        Line::from("  Mouse:"),
-        Line::from("    Click        Select an item or press a button"),
-        Line::from("    Double-click Toggle a result (or click its ○)"),
-        Line::from("    Wheel        Scroll lists"),
-        Line::from(""),
-        Line::from("  Navigation:"),
-        Line::from("    ↑/k, ↓/j    Move cursor up/down"),
-        Line::from("    Enter        Confirm/Select"),
-        Line::from("    Esc          Go back"),
-        Line::from("    Ctrl+C       Quit application"),
-        Line::from("    ?            Toggle this help"),
-        Line::from(""),
-        Line::from("  Results Screen:"),
-        Line::from("    v            Switch between list, grid and scroll"),
-        Line::from("    ←/h, →/l     Move cursor left/right (grid, scroll)"),
-        Line::from("    Space        Toggle selection"),
-        Line::from("    a            Select all"),
-        Line::from("    n            Next page"),
-        Line::from("    p            Previous page"),
-        Line::from("    Enter        Download selected"),
-        Line::from(""),
-        Line::from("  Downloads Screen:"),
-        Line::from("    c            Cancel selected download"),
-        Line::from("    d            Clear completed/failed"),
-        Line::from("    v            View mirrors and URLs"),
-        Line::from(""),
-        Line::from("  Options Screen:"),
-        Line::from("    Space/Enter  Toggle or edit the option"),
-        Line::from("    d, +/-       Change a search filter"),
-        Line::from("    s            Save as defaults"),
-        Line::from("    r            Reset to built-in defaults"),
-        Line::from("    Enter/Esc    Apply or cancel an edit"),
-    ];
+type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
 
-    let [popup_area] = Layout::vertical([Constraint::Length(help_text.len() as u16 + 2)])
-        .flex(Flex::Center)
-        .areas(centered_rect(60, 100, area));
-    f.render_widget(Clear, popup_area);
+const HELP: [HelpGroup; 6] = [
+    ("Navigation & Feeds", &[
+        ("↑/k ↓/j", "Move up / down"),
+        ("←/h →/l", "Move left / right (grid, scroll)"),
+        ("1 - 6", "Latest, Marvel, DC, Image, Indie, Weekly"),
+        ("[ ]", "Previous / next feed"),
+        ("/", "Search"),
+        ("n / p", "Next / previous page (list, grid)"),
+        ("Enter", "Confirm, or run the search"),
+        ("Esc", "Go back"),
+        ("q", "Quit (main menu)"),
+        ("Ctrl+C", "Quit"),
+        ("?", "Show or close this help"),
+    ]),
+    ("Browsing & Info", &[
+        ("v", "List, grid or scroll view (results)"),
+        ("i", "Info on the comic under the cursor"),
+        ("↑/k ↓/j", "Scroll the Info pane"),
+        ("m", "Next ComicVine match (Info, if enabled)"),
+        ("i / Esc", "Close the Info pane"),
+    ]),
+    ("Selection & Downloads", &[
+        ("Space", "Select a result"),
+        ("a", "Select all"),
+        ("Enter", "Download (results, Info pane)"),
+        ("D", "Download to a folder (Info pane)"),
+        ("c", "Cancel a download (downloads)"),
+        ("d", "Clear finished (downloads)"),
+        ("v", "Mirrors and URLs (downloads)"),
+    ]),
+    ("Mirror Popup", &[("↑/k ↓/j", "Scroll"), ("other", "Close")]),
+    ("Options", &[
+        ("Space/Enter", "Toggle or edit the option"),
+        ("d  +/-", "Change a search filter"),
+        ("s", "Save as defaults"),
+        ("r", "Reset to built-in defaults"),
+        ("Enter/Esc", "Apply or cancel an edit"),
+        ("Esc/b", "Go back"),
+    ]),
+    ("Mouse Controls", &[
+        ("Click", "Select, or press a button or tab"),
+        ("Double-click", "Toggle a result (or click its ○)"),
+        ("Middle-click", "Info on a result"),
+        ("Wheel", "Scroll lists and popups"),
+        ("Outside", "Click outside a popup to close it"),
+    ]),
+];
 
-    let help = Paragraph::new(help_text)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Help (?, Esc or click to close) ")
-                .border_style(Style::default().fg(Color::Yellow))
-                .style(Style::default().bg(Color::Black)),
-        )
-        .wrap(Wrap { trim: false });
+/// The group of `HELP` for what is on screen
+fn help_group(app: &App) -> usize {
+    if app.info.is_some() {
+        return 1;
+    }
+    if app.mirrors_scroll.is_some() {
+        return 3;
+    }
+    match app.screen {
+        Screen::MainMenu | Screen::Search => 0,
+        Screen::Results => 1,
+        Screen::Downloads => 2,
+        Screen::Options => 4,
+    }
+}
 
-    f.render_widget(help, popup_area);
+/// The shortcuts, those of the current screen first
+fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
+    let current = help_group(app);
+    let mut order: Vec<usize> = (0..HELP.len()).collect();
+    order.sort_by_key(|&i| i != current);
+    let mut lines = Vec::new();
+    for index in order {
+        let (name, keys) = HELP[index];
+        let (color, mark) = if index == current { (Color::Yellow, "▶ ") } else { (Color::Green, "  ") };
+        lines.push(Line::styled(format!("{mark}{name}"), Style::default().fg(color).add_modifier(Modifier::BOLD)));
+        for (key, what) in keys {
+            lines.push(Line::from(vec![
+                Span::styled(format!("    {key:<14}"), Style::default().fg(Color::Cyan)),
+                Span::raw(*what),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    let width = 64.min(area.width);
+    // Borders and the close button
+    let height = (lines.len() as u16 + 3).min(area.height);
+    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+    app.areas.targets.clear();
+    app.areas.popup = popup;
+
+    let block = Block::bordered()
+        .title(" Help (↑↓ scroll) ")
+        .border_style(Style::default().fg(Color::Yellow))
+        .style(Style::default().bg(Color::Black));
+    let inside = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inside);
+    app.help_scroll = app.help_scroll.min((lines.len() as u16).saturating_sub(body.height));
+    f.render_widget(Paragraph::new(lines).scroll((app.help_scroll, 0)), body);
+    draw_buttons(f, &mut app.areas, footer, &[("[Esc / ?] Close", KeyCode::Esc)]);
 }
 
 fn draw_error_popup(f: &mut Frame, area: Rect, error: &str) {
@@ -1022,6 +1333,60 @@ mod tests {
         assert_eq!(truncate_to_width("漫画漫画", 6), "漫...");
         for max in 0..14 {
             assert!(truncate_to_width("Batman – Faces", max).width() <= max);
+        }
+    }
+
+    #[test]
+    fn api_key_is_masked() {
+        assert_eq!(mask("abcdefgh"), "••••efgh");
+        assert_eq!(mask("abcd"), "••••");
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.screen = Screen::Options;
+        app.config.comicvine_api_key = "secretkey1234".into();
+        app.options_cursor = OptionItem::ALL.len() - 1;
+        let shown = screen_of(&mut app, 100, 40);
+        assert!(shown.contains("••••1234") && !shown.contains("secretkey"), "{shown}");
+    }
+
+    #[test]
+    fn help_leads_with_this_screen_scrolls_and_closes() {
+        use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.screen = Screen::Options;
+        let key = |app: &mut App, code| app.handle_key(KeyEvent::from(code));
+        let mouse = |app: &mut App, kind, column, row| {
+            let event = MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+            app.handle_mouse(event, std::time::Instant::now())
+        };
+
+        key(&mut app, KeyCode::Char('?'));
+        let top = screen_of(&mut app, 80, 20);
+        assert!(top.contains("▶ Options") && !top.contains("Mouse Controls"), "{top}");
+        for _ in 0..100 {
+            key(&mut app, KeyCode::Char('j'));
+        }
+        assert!(screen_of(&mut app, 80, 20).contains("Mouse Controls"));
+        let end = app.help_scroll;
+        assert!(end < 100);
+        mouse(&mut app, MouseEventKind::ScrollUp, 40, 10);
+        assert_eq!(app.help_scroll, end - 1);
+
+        // A click inside keeps it open; outside and on the button close it
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 10);
+        assert!(app.show_help);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(!app.show_help);
+        key(&mut app, KeyCode::Char('?'));
+        screen_of(&mut app, 80, 20);
+        let (button, _) = app.areas.targets[0];
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+        assert!(!app.show_help && app.screen == Screen::Options);
+        key(&mut app, KeyCode::Char('?'));
+        key(&mut app, KeyCode::Char('?'));
+        assert!(!app.show_help);
+        for (width, height) in [(1, 1), (10, 4), (200, 60)] {
+            app.show_help = true;
+            screen_of(&mut app, width, height);
         }
     }
 

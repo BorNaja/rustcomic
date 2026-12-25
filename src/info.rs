@@ -1,0 +1,287 @@
+//! The Info pane: details of one comic, fetched when asked for.
+
+use crate::app::{directory, edit_text, App, Message, Screen};
+use crate::comicvine::{self, ComicVineMatch, MergedMetadata};
+use crate::scraper::{self, ComicDetails, ComicResult};
+use anyhow::Result;
+use crossterm::event::KeyCode;
+
+/// A folder being typed for one download
+pub struct FolderPrompt {
+    pub text: String,
+    pub cursor: usize,
+    pub error: Option<String>,
+}
+
+/// What is known from ComicVine about one page, kept for the session
+#[derive(Default)]
+pub struct VineState {
+    pub matches: Vec<ComicVineMatch>,
+    pub chosen: usize,
+    /// The user chose it, so tagging may use it whatever its confidence
+    pub picked: bool,
+    /// Of the chosen match
+    pub meta: Option<MergedMetadata>,
+    pub loading: bool,
+    /// Why there is nothing, in a few words
+    pub note: Option<String>,
+}
+
+pub struct VineAnswer {
+    pub matches: Vec<ComicVineMatch>,
+    pub chosen: usize,
+    pub meta: Option<MergedMetadata>,
+}
+
+pub struct InfoPane {
+    pub comic: ComicResult,
+    pub scroll: u16,
+    /// Why the details could not be loaded
+    pub error: Option<String>,
+    pub folder: Option<FolderPrompt>,
+}
+
+impl App {
+    pub(crate) fn open_info(&mut self, index: usize) {
+        let Some(comic) = self.comics.get(index) else { return };
+        self.results_state.select(Some(index));
+        self.info = Some(InfoPane { comic: comic.clone(), scroll: 0, error: None, folder: None });
+        let url = comic.page_url.clone();
+        // Again after a failure, not after an answer
+        if !self.vine_states.get(&url).is_some_and(|s| s.loading || s.meta.is_some()) {
+            let chosen = self.vine_states.get(&url).map_or(0, |s| s.chosen);
+            self.ask_vine(chosen);
+        }
+        if self.details.contains_key(&url) || !self.fetching_details.insert(url.clone()) {
+            return;
+        }
+        let (client, sender) = (self.client.clone(), self.sender.clone());
+        tokio::spawn(async move {
+            let result = scraper::get_details(&client, &url).await;
+            // Fails only when the app is quitting
+            let _ = sender.send(crate::app::Message::Details { url, result });
+        });
+    }
+
+    /// Fetch the matches of the shown comic, and the details of the one at `chosen`
+    fn ask_vine(&mut self, chosen: usize) {
+        let Some(info) = &self.info else { return };
+        let Some(vine) = self.vine_client() else { return };
+        let (url, title) = (info.comic.page_url.clone(), info.comic.title.clone());
+        let state = self.vine_states.entry(url.clone()).or_default();
+        state.loading = true;
+        state.chosen = chosen;
+        state.meta = None;
+        state.note = None;
+        let mut matches = state.matches.clone();
+        let sender = self.sender.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let parsed = comicvine::parse_title(&title);
+                if matches.is_empty() {
+                    matches = vine.search(&parsed, comicvine::publisher_hint(&url)).await?;
+                }
+                let meta = match matches.get(chosen) {
+                    Some(found) => Some(vine.metadata(&parsed, found).await?),
+                    None => None,
+                };
+                Ok(VineAnswer { matches, chosen, meta })
+            }
+            .await;
+            let _ = sender.send(Message::Vine { url, result });
+        });
+    }
+
+    pub(crate) fn show_vine(&mut self, url: String, result: Result<VineAnswer>) {
+        let Some(state) = self.vine_states.get_mut(&url) else { return };
+        match result {
+            // Not the one asked for last
+            Ok(answer) if answer.chosen != state.chosen => {}
+            Ok(answer) => {
+                state.loading = false;
+                state.note = answer.matches.is_empty().then(|| "No ComicVine match".to_string());
+                state.matches = answer.matches;
+                state.meta = answer.meta;
+            }
+            Err(e) => {
+                state.loading = false;
+                state.note = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// `m`: the next of the matches, or another try after a failure
+    fn next_match(&mut self) {
+        let Some(info) = &self.info else { return };
+        let Some(state) = self.vine_states.get_mut(&info.comic.page_url) else {
+            return self.ask_vine(0);
+        };
+        let next = match state.matches.len() {
+            0 => 0,
+            count if state.meta.is_some() || state.loading => (state.chosen + 1) % count,
+            _ => state.chosen,
+        };
+        state.picked = !state.matches.is_empty();
+        self.ask_vine(next);
+    }
+
+    pub(crate) fn show_details(&mut self, url: String, result: Result<ComicDetails>) {
+        self.fetching_details.remove(&url);
+        match result {
+            Ok(details) => {
+                self.details.insert(url, details);
+            }
+            Err(e) => {
+                if let Some(info) = self.info.as_mut().filter(|i| i.comic.page_url == url) {
+                    info.error = Some(format!("{e:#}"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_info(&mut self, code: KeyCode) {
+        let Some(info) = &mut self.info else { return };
+        match code {
+            KeyCode::Esc | KeyCode::Char('i') => self.info = None,
+            // The draw keeps this within the text
+            KeyCode::Up | KeyCode::Char('k') => info.scroll = info.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => info.scroll = info.scroll.saturating_add(1),
+            KeyCode::Char('m') => self.next_match(),
+            KeyCode::Enter => self.download_shown(self.config.output_dir.clone()),
+            KeyCode::Char('D') => {
+                let text = self.config.output_dir.clone();
+                info.folder = Some(FolderPrompt { cursor: text.len(), text, error: None });
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_folder(&mut self, code: KeyCode) {
+        let Some(info) = &mut self.info else { return };
+        let Some(prompt) = &mut info.folder else { return };
+        match code {
+            KeyCode::Esc => info.folder = None,
+            KeyCode::Enter => match directory(&prompt.text, false) {
+                Ok(dir) => self.download_shown(dir),
+                Err(why) => prompt.error = Some(why),
+            },
+            code => {
+                edit_text(&mut prompt.text, &mut prompt.cursor, code);
+                prompt.error = None;
+            }
+        }
+    }
+
+    /// Download the comic of the pane into `output_dir`, and go to the downloads
+    fn download_shown(&mut self, output_dir: String) {
+        let Some(info) = self.info.take() else { return };
+        self.queue(info.comic.title, info.comic.page_url, output_dir);
+        self.update_downloads();
+        self.screen = Screen::Downloads;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Target;
+    use crate::scraper::FeedSource;
+    use clap::Parser;
+    use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[tokio::test]
+    async fn merges_comicvine_and_cycles_matches() {
+        let (vine, requests) = crate::comicvine::tests::mock("200 OK").await;
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.vine = vine;
+        app.config.comicvine_enabled = true;
+        app.config.comicvine_api_key = "secretkey1234".into();
+        let comic = ComicResult { title: "Saga #3 (2012)".into(), page_url: "http://127.0.0.1:1/".into(), thumbnail_url: None };
+        // Browsing asks ComicVine nothing
+        app.show_page(FeedSource::Latest, 1, Ok(vec![comic]));
+        screen(&mut app, 100, 30);
+        assert!(requests.lock().unwrap().is_empty());
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        app.details.insert("http://127.0.0.1:1/".into(), ComicDetails { title: "Saga #3".into(), ..ComicDetails::default() });
+        let wait = |app: &mut App| {
+            while let Ok(message) = app.messages.try_recv() {
+                app.handle_message(message);
+            }
+            app.vine_states["http://127.0.0.1:1/"].meta.is_some()
+        };
+        while !wait(&mut app) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let shown = screen(&mut app, 100, 40);
+        for part in ["GetComics + ComicVine [Experimental]", "Match 1/2", "High", "BKV", "[m] ComicVine match"] {
+            assert!(shown.contains(part), "{part} is not shown");
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        while !wait(&mut app) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(screen(&mut app, 100, 40).contains("Match 2/2"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert_eq!(app.vine_states["http://127.0.0.1:1/"].chosen, 0);
+        assert!(app.vine_states["http://127.0.0.1:1/"].picked);
+    }
+
+    #[tokio::test]
+    async fn pane_loads_scrolls_and_closes() {
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        let comic = ComicResult { title: "Venom".into(), page_url: "http://127.0.0.1:1/".into(), thumbnail_url: None };
+        app.show_page(FeedSource::Latest, 1, Ok(vec![comic]));
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        assert!(screen(&mut app, 100, 30).contains("Loading details..."));
+
+        let details = ComicDetails {
+            title: "Venom Vol. 1".into(),
+            file_size: Some("422 MB".into()),
+            synopsis: "word ".repeat(400),
+            contained_issues: vec!["Venom #250".into()],
+            ..ComicDetails::default()
+        };
+        app.handle_message(Message::Details { url: "http://127.0.0.1:1/".into(), result: Ok(details) });
+        assert!(screen(&mut app, 100, 20).contains("422 MB"));
+        for _ in 0..500 {
+            app.handle_key(KeyEvent::from(KeyCode::Down));
+            screen(&mut app, 100, 20);
+        }
+        // Bounded: the end of the text stays on screen
+        assert!(app.info.as_ref().unwrap().scroll < 500);
+        assert!(screen(&mut app, 100, 20).contains("Venom #250"));
+        for size in [(1, 1), (10, 5), (30, 9), (200, 60)] {
+            screen(&mut app, size.0, size.1);
+        }
+
+        // Nothing under the pane reacts, and a click outside closes it
+        screen(&mut app, 100, 30);
+        assert!(app.areas.targets.iter().all(|(_, t)| matches!(t, Target::Key(_))));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click, std::time::Instant::now());
+        assert!(app.info.is_none());
+
+        // Cached: reopening needs no fetch
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        assert!(app.fetching_details.is_empty() && screen(&mut app, 100, 30).contains("422 MB"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('?')));
+        assert!(!app.show_help && app.info.as_ref().unwrap().folder.as_ref().unwrap().text.ends_with('?'));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.info.is_none());
+    }
+}

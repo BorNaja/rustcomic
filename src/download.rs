@@ -1,4 +1,6 @@
 use crate::archive::{self, Extractor, Rules};
+use crate::comicinfo;
+use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence};
 use crate::config::AppConfig;
 use crate::naming::{self, safe_filename};
 use crate::scraper::{self, DownloadMirror, SourceType};
@@ -57,6 +59,37 @@ impl std::fmt::Display for DownloadStatus {
 pub struct DownloadOptions {
     pub config: AppConfig,
     pub extractor: Option<Extractor>,
+    /// Set when `ComicInfo.xml` is to be added
+    pub tag: Option<Tagging>,
+}
+
+/// How to look a download up for its `ComicInfo.xml`
+#[derive(Debug, Clone)]
+pub struct Tagging {
+    pub vine: ComicVine,
+    /// The publisher the comic's page is filed under
+    pub hint: Option<&'static str>,
+    /// The match the user chose in the Info pane
+    pub picked: Option<ComicVineMatch>,
+}
+
+impl Tagging {
+    /// Without a choice of the user's, a doubtful match is not written into a file
+    async fn xml(&self, title: &str) -> Result<String> {
+        let parsed = comicvine::parse_title(title);
+        let found = match &self.picked {
+            Some(found) => found.clone(),
+            None => self
+                .vine
+                .search(&parsed, self.hint)
+                .await?
+                .into_iter()
+                .next()
+                .filter(|m| m.confidence() != Confidence::Low)
+                .context("no confident ComicVine match")?,
+        };
+        Ok(comicinfo::xml(&self.vine.metadata(&parsed, &found).await?))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -362,11 +395,32 @@ async fn try_mirror(
     match written {
         Ok(Some(size)) => {
             let is_cbr = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbr"));
+            let will_be_cbz = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+                || (config.auto_unzip && archive::is_zip(&dest))
+                || (config.convert_cbr && is_cbr);
+            // A failed lookup costs the tags, never the download
+            let mut xml = None;
+            let mut warning = None;
+            if let Some(tag) = options.tag.as_ref().filter(|_| will_be_cbz) {
+                tokio::select! {
+                    biased;
+                    // The download is dropped with its staging directory, as when cancelled earlier
+                    _ = &mut *cancel => {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        return Ok(Attempt::Cancelled);
+                    }
+                    found = tag.xml(title) => match found {
+                        Ok(found) => xml = Some(found),
+                        Err(e) => warning = Some(format!("no ComicInfo.xml: {e:#}")),
+                    },
+                }
+            }
             if (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr) {
                 report(DownloadEvent::Extracting { size });
             }
-            match place(dest, title, options, staging, cancel).await? {
-                Ok(archive::Placed { folder, extracted, note }) => {
+            match place(dest, title, options, staging, xml, cancel).await? {
+                Ok(archive::Placed { folder, extracted, note, .. }) => {
+                    let note = note.or(warning);
                     Ok(Attempt::Saved(Saved { size, folder, files: extracted, note }))
                 }
                 Err(archive::Failure::Cancelled) => Ok(Attempt::Cancelled),
@@ -394,6 +448,7 @@ async fn place(
     title: &str,
     options: &DownloadOptions,
     staging: Option<Staging>,
+    xml: Option<String>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<Result<archive::Placed, archive::Failure>> {
     let config = &options.config;
@@ -411,7 +466,7 @@ async fn place(
     let flag = cancelled.clone();
     let mut task = tokio::task::spawn_blocking(move || {
         let is_cancelled = || flag.load(Ordering::Relaxed);
-        put_away(&file, &output, &folder, &stem, rules, staging, is_cancelled)
+        put_away(&file, &output, (&folder, &stem), rules, staging, xml.as_deref(), is_cancelled)
     });
     // Once cancelled, `cancel` must not be polled again
     let placed = if cancelled.load(Ordering::Relaxed) {
@@ -438,15 +493,24 @@ async fn place(
 fn put_away(
     file: &Path,
     output: &Path,
-    folder: &str,
-    stem: &str,
+    (folder, stem): (&str, &str),
     rules: Rules,
     staging: Option<Staging>,
+    xml: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<archive::Placed, archive::Failure> {
     let target = output.join(folder);
     let work = staging.as_ref().map_or(output, |s| &s.path);
-    let placed = archive::place(file, &work.join(folder), stem, rules, cancelled);
+    let mut placed = archive::place(file, &work.join(folder), stem, rules, cancelled);
+    // Tagged while still in staging
+    if let (Ok(placed), Some(xml)) = (&mut placed, xml) {
+        let book = placed.book.as_ref().map(|name| placed.folder.join(name));
+        if let Some(book) = book.filter(|b| b.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))) {
+            if let Err(e) = comicinfo::inject(&book, xml) {
+                placed.note = Some(format!("no ComicInfo.xml: {e:#}"));
+            }
+        }
+    }
     let kept = |path: &Path| format!("Kept {}", path.display());
     let Some(mut staging) = staging else {
         return placed.map_err(|failure| match failure {
@@ -784,7 +848,7 @@ pub mod tests {
             use_local_staging: false,
             ..AppConfig::default()
         };
-        DownloadOptions { config, extractor: None }
+        DownloadOptions { config, extractor: None, tag: None }
     }
 
     /// Returns the result and the files left in the download directory
@@ -814,6 +878,32 @@ pub mod tests {
         let (result, files) = run("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nPK123").await;
         assert_eq!(saved_size(result), 5);
         assert_eq!(files, [("x/x.cbz".to_string(), b"PK123".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn tags_a_cbz_and_survives_a_failed_lookup() {
+        let zip = zip_of(&[("1.jpg", b"page")]);
+        let mut file = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", zip.len()).into_bytes();
+        file.extend(&zip);
+        for (status, tagged) in [("200 OK", true), ("429 Slow", false)] {
+            let page = detail_page(&[("Download now", "{base}/getcomics.org/dls/x.cbz")]);
+            let routes = [("/", page.as_bytes()), ("/getcomics.org/dls/x.cbz", &file)];
+            let url = serve_routes(&routes, None).await.0;
+            let dir = temp_dir();
+            let (vine, _) = comicvine::tests::mock(status).await;
+            let mut options = into_dir(&dir);
+            options.config.use_local_staging = true;
+            options.config.staging_dir = dir.join("staging").to_str().unwrap().into();
+            options.tag = Some(Tagging { vine, hint: None, picked: None });
+            let (_cancel, cancelled) = oneshot::channel();
+            let client = http_client().unwrap();
+            let result = download_comic(&client, &url, "Saga #3 (2012)", &options, cancelled, &|_| ()).await;
+            let Outcome::Saved(saved) = result.unwrap() else { panic!("not saved") };
+            let bytes = std::fs::read(saved.folder.join("x.cbz")).unwrap();
+            let has_xml = bytes.windows(13).any(|w| w == b"ComicInfo.xml");
+            assert_eq!((has_xml, saved.note.is_none()), (tagged, tagged), "{:?}", saved.note);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

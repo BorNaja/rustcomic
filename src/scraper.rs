@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
+use regex::Regex;
 use reqwest::{Client, StatusCode, Url};
 // Use ::scraper to reference the external crate (not our local module)
 use ::scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use std::time::Duration;
 use urlencoding::encode;
 
@@ -65,12 +67,65 @@ const IGNORED_HOSTS: [&str; 11] = [
     "paypal.com",
 ];
 
-/// Search getcomics.org and return one page of results.
-/// An empty list means there are no (more) results.
-pub async fn search_comics(client: &Client, query: &str, page: u32) -> Result<Vec<ComicResult>> {
-    let url = format!("{}/page/{}?s={}", BASE_URL, page, encode(query));
-    let (status, body) = fetch_page(client, &url).await?;
+/// A list of comics that can be paged through
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeedSource {
+    Latest,
+    Marvel,
+    DC,
+    Image,
+    Indie,
+    WeeklyPacks,
+    Search(String),
+}
 
+impl FeedSource {
+    /// The feeds of the tab strip, in the order of the number keys
+    pub const TABS: [FeedSource; 6] =
+        [Self::Latest, Self::Marvel, Self::DC, Self::Image, Self::Indie, Self::WeeklyPacks];
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Latest => "Latest".into(),
+            Self::Marvel => "Marvel".into(),
+            Self::DC => "DC".into(),
+            Self::Image => "Image".into(),
+            Self::Indie => "Indie".into(),
+            Self::WeeklyPacks => "Weekly".into(),
+            Self::Search(query) => format!("Search: \"{query}\""),
+        }
+    }
+
+    pub fn url(&self, page: u32) -> String {
+        let path = match self {
+            Self::Latest => "",
+            Self::Marvel => "/cat/marvel",
+            Self::DC => "/cat/dc",
+            Self::Image => "/tag/image-comics",
+            Self::Indie => "/cat/other-comics",
+            Self::WeeklyPacks => "/tag/weekly-pack",
+            Self::Search(query) => return format!("{BASE_URL}/page/{page}?s={}", encode(query)),
+        };
+        match page {
+            0 | 1 => format!("{BASE_URL}{path}/"),
+            _ => format!("{BASE_URL}{path}/page/{page}/"),
+        }
+    }
+}
+
+/// One page of a feed. An empty list means there are no (more) results.
+pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result<Vec<ComicResult>> {
+    let mut url = feed.url(page);
+    let (mut status, mut body) = fetch_page(client, &url).await?;
+    let mut search = matches!(feed, FeedSource::Search(_));
+
+    // shortcut: the site has no weekly pack tag today, so a 404 there means "search instead".
+    // If the tag comes back, a page past its end would show search results.
+    if status == StatusCode::NOT_FOUND && *feed == FeedSource::WeeklyPacks {
+        url = FeedSource::Search("Weekly Pack".into()).url(page);
+        (status, body) = fetch_page(client, &url).await?;
+        search = true;
+    }
     // The site answers 404 for pages past the last one
     if status == StatusCode::NOT_FOUND && page > 1 {
         return Ok(Vec::new());
@@ -80,8 +135,8 @@ pub async fn search_comics(client: &Client, query: &str, page: u32) -> Result<Ve
     }
 
     let results = parse_search_page(&body);
-    // A genuine empty result page still has this heading; a block page does not
-    if results.is_empty() && !body.contains("You searched for") {
+    // A genuine empty search has this heading; a block page does not
+    if results.is_empty() && !(search && body.contains("You searched for")) {
         anyhow::bail!("Unexpected page from getcomics.org (blocked, or the site changed)");
     }
     Ok(results)
@@ -98,6 +153,129 @@ pub async fn get_download_mirrors(client: &Client, url: &str) -> Result<Vec<Down
         anyhow::bail!("No download mirrors found on page: {}", url);
     }
     Ok(mirrors)
+}
+
+/// The download buttons under one heading of a detail page
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadSection {
+    pub title: String,
+    pub mirrors: Vec<DownloadMirror>,
+}
+
+/// What a detail page says about a comic
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ComicDetails {
+    pub title: String,
+    pub year: Option<String>,
+    pub file_size: Option<String>,
+    pub language: Option<String>,
+    pub format: Option<String>,
+    pub synopsis: String,
+    /// What a collection or pack holds
+    pub contained_issues: Vec<String>,
+    pub cover_url: Option<String>,
+    pub sections: Vec<DownloadSection>,
+}
+
+static SIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)Size\s*:\s*(\d[\d.,]*\s*[KMGT]B)").unwrap());
+static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Year\s*:\s*(\d{4}(?:\s*[-–]\s*\d{4})?)").unwrap());
+static LANGUAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Language\s*:\s*([^|:]+?)\s*\|").unwrap());
+static FORMAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Format\s*:\s*([A-Za-z0-9]+)").unwrap());
+static COLLECTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bcollect(?:s|ing)\b\s*:?\s+(.+)$").unwrap());
+
+pub async fn get_details(client: &Client, url: &str) -> Result<ComicDetails> {
+    let (status, body) = fetch_page(client, url).await?;
+    if !status.is_success() {
+        anyhow::bail!("HTTP {} for {}", status, url);
+    }
+    let details = parse_details(&body);
+    if details.title.is_empty() {
+        anyhow::bail!("Unexpected page from getcomics.org (blocked, or the site changed)");
+    }
+    Ok(details)
+}
+
+/// The text of an element, with runs of white space as one space
+fn plain(element: ElementRef) -> String {
+    element.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_details(body: &str) -> ComicDetails {
+    let document = Html::parse_document(body);
+    let select = |selector: &str| document.select(&Selector::parse(selector).unwrap()).next();
+    let mut details = ComicDetails {
+        title: select("h1.post-title").or_else(|| select("h1")).map(plain).unwrap_or_default(),
+        cover_url: select("meta[property='og:image']").and_then(|m| m.value().attr("content")).map(String::from),
+        ..ComicDetails::default()
+    };
+    let Some(content) = select(".post-contents") else { return details };
+
+    let strong = Selector::parse("strong").unwrap();
+    let mut synopsis = Vec::new();
+    let mut heading = String::new();
+    // The story comes first, then the downloads
+    let mut past_story = false;
+    let mut seen = HashSet::new();
+    for element in content.descendants().filter_map(ElementRef::wrap) {
+        match element.value().name() {
+            "h2" | "h3" | "h4" => {
+                heading = plain(element);
+                if heading.contains("Download") {
+                    past_story = true;
+                    heading.clear();
+                }
+            }
+            "p" => {
+                let mut text = plain(element);
+                if text.starts_with("Notes") {
+                    break;
+                }
+                if text.contains("Size :") || text.contains("Language :") {
+                    past_story = true;
+                    let field = |regex: &Regex| regex.captures(&text).map(|c| c[1].to_string());
+                    details.file_size = details.file_size.or_else(|| field(&SIZE));
+                    details.year = details.year.or_else(|| field(&YEAR));
+                    details.language = details.language.or_else(|| field(&LANGUAGE));
+                    details.format = details.format.or_else(|| field(&FORMAT));
+                } else if !past_story {
+                    // "<title> : " in bold opens the story
+                    let lead = element.select(&strong).next().map(plain).filter(|s| s.ends_with(':'));
+                    if let Some(rest) = lead.and_then(|lead| text.strip_prefix(&lead)) {
+                        text = rest.trim().to_string();
+                    }
+                    if !text.is_empty() {
+                        synopsis.push(text);
+                    }
+                }
+            }
+            "li" => {
+                let text = plain(element);
+                let name = text.split(" : Download").next().unwrap_or_default();
+                let name = name.split(" | ").next().unwrap_or_default().trim();
+                if !name.is_empty() {
+                    details.contained_issues.push(name.to_string());
+                }
+            }
+            "a" => {
+                let Some(mirror) = classify_link(element) else { continue };
+                if !seen.insert(mirror.url.clone()) {
+                    continue;
+                }
+                match details.sections.last_mut().filter(|s| s.title == heading) {
+                    Some(section) => section.mirrors.push(mirror),
+                    None => details.sections.push(DownloadSection { title: heading.clone(), mirrors: vec![mirror] }),
+                }
+            }
+            _ => {}
+        }
+    }
+    if details.contained_issues.is_empty() {
+        if let Some(collected) = synopsis.iter().find_map(|p| COLLECTS.captures(p)) {
+            details.contained_issues = collected[1].split(',').map(|i| i.trim().to_string()).collect();
+        }
+    }
+    details.synopsis = synopsis.join("\n\n");
+    details
 }
 
 async fn fetch_page(client: &Client, url: &str) -> Result<(StatusCode, String)> {
@@ -296,6 +474,42 @@ pub fn pixeldrain_api_url(url: &Url) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_feed_urls() {
+        use FeedSource::*;
+        for (feed, path) in [
+            (Latest, ""),
+            (Marvel, "/cat/marvel"),
+            (DC, "/cat/dc"),
+            (Image, "/tag/image-comics"),
+            (Indie, "/cat/other-comics"),
+            (WeeklyPacks, "/tag/weekly-pack"),
+        ] {
+            assert_eq!(feed.url(1), format!("https://getcomics.org{path}/"));
+            assert_eq!(feed.url(3), format!("https://getcomics.org{path}/page/3/"));
+        }
+        assert_eq!(Search("a b".into()).url(3), "https://getcomics.org/page/3?s=a%20b");
+    }
+
+    #[test]
+    fn parses_details() {
+        let details = parse_details(include_str!("../tests/fixtures/details.html"));
+        assert_eq!(details.title, "Venom Vol. 1 – Behind the Masque (TPB) (2026)");
+        assert_eq!(details.file_size.as_deref(), Some("422 MB"));
+        assert_eq!(details.year.as_deref(), Some("2026"));
+        assert_eq!(details.language.as_deref(), Some("English"));
+        assert_eq!(details.format.as_deref(), Some("JPG"));
+        assert!(details.synopsis.starts_with("Together, they are the hero. When"), "{}", details.synopsis);
+        assert!(!details.synopsis.contains("Notes"));
+        assert_eq!(details.contained_issues, ["Superman #45", "Zatanna #9"]);
+        assert!(details.cover_url.unwrap().ends_with("Venom.jpg"));
+        let sections: Vec<_> = details.sections.iter().map(|s| (s.title.as_str(), s.mirrors.len())).collect();
+        assert_eq!(sections, [("DC COMICS", 1), ("Second Pack", 1)]);
+        // Without a list, what it collects stands in
+        let tpb = "<h1>T</h1><div class='post-contents'><p>Story. Collects A #1-5, B #2</p></div>";
+        assert_eq!(parse_details(tpb).contained_issues, ["A #1-5", "B #2"]);
+    }
 
     #[test]
     fn parses_search_page() {

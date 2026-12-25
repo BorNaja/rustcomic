@@ -5,7 +5,7 @@ use crate::Args;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +26,14 @@ pub struct AppConfig {
     pub max: Option<u32>,
     /// The view that results open in; without one, the terminal width decides
     pub view: Option<ViewMode>,
+    /// Size cap of the cover cache on disk, in MiB
+    pub max_cover_cache_mb: u64,
+    /// Experimental: look comics up on ComicVine
+    pub comicvine_enabled: bool,
+    /// Blank falls back to `COMICVINE_API_KEY`
+    pub comicvine_api_key: String,
+    /// Add `ComicInfo.xml` to downloaded `.cbz` files that have none
+    pub embed_comicinfo_xml: bool,
 }
 
 impl Default for AppConfig {
@@ -42,6 +50,10 @@ impl Default for AppConfig {
             min: None,
             max: None,
             view: None,
+            max_cover_cache_mb: 100,
+            comicvine_enabled: false,
+            comicvine_api_key: String::new(),
+            embed_comicinfo_xml: false,
         }
     }
 }
@@ -55,6 +67,14 @@ impl AppConfig {
         self.date = args.date.or(self.date);
         self.min = args.min.or(self.min);
         self.max = args.max.or(self.max);
+    }
+
+    /// The API key from the settings, or else the environment; empty without one
+    pub fn comicvine_key(&self) -> String {
+        match self.comicvine_api_key.trim() {
+            "" => std::env::var("COMICVINE_API_KEY").unwrap_or_default().trim().to_string(),
+            key => key.to_string(),
+        }
     }
 
     pub fn output_path(&self) -> PathBuf {
@@ -99,6 +119,12 @@ pub fn short(path: &Path) -> String {
     }
 }
 
+/// `$XDG_CACHE_HOME/rustcomic/<name>`, or the same under `~/.cache`
+pub fn cache_dir(name: &str) -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    Some(base_dir(xdg, dirs::home_dir(), ".cache")?.join("rustcomic").join(name))
+}
+
 /// `$XDG_CACHE_HOME/rustcomic/staging`, or the same under `~/.cache`. On disk,
 /// as the temp directory is often held in memory.
 fn default_staging(xdg: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
@@ -141,7 +167,14 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<()> {
         fs::create_dir_all(parent).context("Cannot create the config directory")?;
     }
     let temp = target.with_extension("toml.tmp");
-    fs::write(&temp, toml::to_string_pretty(config)?)?;
+    // The file may hold an API key, so only its owner may read it
+    let mut options = fs::File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // A leftover of a killed run would keep its own permissions
+    let _ = fs::remove_file(&temp);
+    options.open(&temp)?.write_all(toml::to_string_pretty(config)?.as_bytes())?;
     fs::rename(&temp, &target)?;
     Ok(())
 }
@@ -165,6 +198,10 @@ mod tests {
             min: Some(2),
             max: None,
             view: Some(ViewMode::Scroll),
+            max_cover_cache_mb: 5,
+            comicvine_enabled: true,
+            comicvine_api_key: "k".into(),
+            embed_comicinfo_xml: true,
         }
     }
 
