@@ -1,5 +1,6 @@
 mod app;
 mod archive;
+mod cbz;
 mod comicinfo;
 mod comicvine;
 mod config;
@@ -16,6 +17,7 @@ mod komga;
 mod naming;
 mod overrides;
 mod ownership;
+mod postprocess;
 mod rsync;
 mod scraper;
 mod ui;

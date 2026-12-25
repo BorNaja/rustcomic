@@ -2,6 +2,15 @@
 
 Notes for releases before 0.4.0 are on the [releases page](https://github.com/BorNaja/RustComic/releases).
 
+## [Unreleased]
+
+### Changes
+
+- **Archive verification:** every downloaded `.cbz` is decoded page by page; a corrupt one fails and is not synced
+- **Junk stripping:** `__MACOSX`, `Thumbs.db`, `.DS_Store`, `desktop.ini` and empty files are removed
+- **Image optimization:** optional scaling and JPEG or WebP re-encoding (off by default)
+- **No more overwrites:** a file whose name is taken is skipped if identical, else numbered ` (2)`
+
 ## [0.4.0] - 2026-12-26
 
 ### Changes

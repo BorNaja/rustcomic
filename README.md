@@ -17,6 +17,8 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 - **Series folders:** `Void Rivals (2023)/`, named from ComicVine and filled into the `D` prompt ([series folders](#series-folders); experimental, needs a free API key)
 - **`ComicInfo.xml`:** optionally embedded in downloaded `.cbz` files, also through ComicVine
 - **Archives:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
+- **Verification:** strips junk files and decodes every page before a `.cbz` is tagged or synced ([archive verification](#archive-verification))
+- **Image optimization:** optionally scales down and re-encodes pages as JPEG or WebP ([image optimization](#image-optimization); off by default)
 
 ### Sync
 
@@ -185,6 +187,12 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory, each download in a `rustcomic-*` folder of its own |
 | Staging directory | empty | Blank uses `$XDG_CACHE_HOME/rustcomic/staging`, or `~/.cache/rustcomic/staging` |
 | Parallel downloads | 2 | How many comics download at once (1 to 5, `+`/`-`), `max_concurrent_downloads` in `config.toml`. The rest wait as `Pending`. Raising it starts them at once; lowering it leaves running downloads alone |
+| Verify archives | on | Decode every page of each downloaded `.cbz`; see [Archive verification](#archive-verification) |
+| Strip junk files | on | Remove OS and archiver junk from downloaded `.cbz` files |
+| Optimize images | off | Scale down and re-encode pages; see [Image optimization](#image-optimization) |
+| Page format | JPEG | JPEG or WebP, `optimize_format = "jpeg"` or `"webp"` |
+| Max page dimension | 2048 | Longest side of an optimized page (512 to 8192, `+`/`-`) |
+| Page quality | 85 | Encoding quality of an optimized page (50 to 98, `+`/`-`) |
 | ComicVine metadata | off | Experimental, see above |
 | ComicVine API key | empty | Blank uses `COMICVINE_API_KEY` |
 | Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
@@ -245,6 +253,29 @@ rsync_extra_args = '--bwlimit=2000'
 - SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
 
+### Archive verification
+
+Every `.cbz` a download produces, also each one of a pack, is checked before `ComicInfo.xml` is added and before anything is synced:
+
+1. **Strip junk files** removes `__MACOSX/`, `Thumbs.db`, `.DS_Store`, `desktop.ini`, `._*` files and empty files that are not images. Pages and `ComicInfo.xml` are never removed.
+2. **Verify archives** requires that the file opens as a zip, holds at least one image, and that every JPEG, PNG, WebP, GIF and BMP page passes its checksum and decodes to the end. AVIF, JPEG XL and TIFF pages count as images and are checksummed, but not decoded.
+
+A download that fails is removed and the next mirror is tried. If none works, it shows as `Failed` with the file and page at fault (with browser links to try, as `Links saved`), and nothing of it is synced. One bad book fails its whole pack. A RAR under a `.cbz` name fails too: turn **Verify archives** off to keep such a file.
+
+`.cbr`, `.pdf` and `.zip` files that are kept as they are get no check.
+
+### Image optimization
+
+Off by default, as it is lossy. With **Optimize images** on, JPEG, PNG and WebP pages of downloaded `.cbz` files are re-encoded in the chosen format:
+
+- A page with a side longer than **Max page dimension** is scaled down, keeping its proportions. Pages are never scaled up.
+- A page that is not scaled keeps its original bytes unless the new ones are smaller.
+- JPEG is the default, for older tablets and e-readers. It has no transparency, so transparent areas turn white.
+- Page order, `ComicInfo.xml` and other files stay as they are. A page's extension follows its new format.
+- The file is replaced as a whole. If a page cannot be read, the archive stays as downloaded.
+
+Large books take a while, WebP more than JPEG; the download shows as `Processing...`.
+
 ### Mirrors and fallback
 
 A comic page usually offers several download buttons. The app collects all of them and tries the direct ones one at a time:
@@ -277,7 +308,7 @@ The Downloads list is kept between sessions in `history.json`, replaced as a who
 
 The table shows the default settings. With Group by series, the folder is the series name.
 
-Only `.zip` files are unpacked, never `.cbz`. A single folder around everything in the zip is left out, as are `__MACOSX`, `.DS_Store`, `._*` files and symlinks. Comic metadata (`.xml`, `.nfo`, `.txt`, `.sfv`) beside page images does not stop a zip from counting as a comic book. Comics already in the folder stay, except those with the same name, which are replaced. The `.zip` is removed after unpacking, and the list shows the folder and the number of files.
+Only `.zip` files are unpacked, never `.cbz`. A single folder around everything in the zip is left out, as are `__MACOSX`, `.DS_Store`, `._*` files and symlinks. Comic metadata (`.xml`, `.nfo`, `.txt`, `.sfv`) beside page images does not stop a zip from counting as a comic book. Comics already in the folder are never overwritten: a new file with a taken name is dropped if it is byte-identical, else saved as `name (2).cbz`, `name (3).cbz` and so on. The `.zip` is removed after unpacking, and the list shows the folder and the number of files.
 
 - A corrupt or empty zip, or one with a path leading outside its folder, is removed, and the next mirror is tried.
 - A zip that unpacks to more than 8 GiB, is encrypted or uses a compression other than deflate is kept as downloaded, and the download shows as `Failed`.
@@ -394,7 +425,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 
@@ -405,6 +436,7 @@ While drawing, `ui.rs` records the screen area of everything clickable. `app.rs`
 | TUI | `ratatui` | Terminal UI rendering |
 | Terminal | `crossterm` | Cross-platform terminal manipulation |
 | Covers | `ratatui-image`, `image` | Terminal graphics, image decoding |
+| Pages | `image`, `webp-lossy` | Verifying and re-encoding pages, in pure Rust |
 | Async | `tokio` | Async runtime |
 | HTTP | `reqwest` | HTTP client (async) |
 | Zip | `zip` | Unpacking comic packs, writing `.cbz` |

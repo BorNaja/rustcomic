@@ -1,7 +1,7 @@
 use crate::rsync::{self, SyncState};
 use crate::archive::Extractor;
 use crate::comicvine::{self, ComicVine};
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, PageFormat};
 use crate::covers::{Covers, Placement};
 use crate::download::{
     self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Lookup, Outcome,
@@ -163,6 +163,27 @@ impl Steps {
     }
 }
 
+/// A number setting of any width
+pub trait Count {
+    fn get(&self) -> usize;
+    fn set(&mut self, value: usize);
+}
+
+macro_rules! count {
+    ($($type:ty),*) => {$(
+        impl Count for $type {
+            fn get(&self) -> usize {
+                *self as usize
+            }
+            // Always within the bounds of its steps, which fit
+            fn set(&mut self, value: usize) {
+                *self = value as $type;
+            }
+        }
+    )*};
+}
+count!(usize, u32, u8);
+
 /// A row of the Options screen
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OptionItem {
@@ -178,6 +199,12 @@ pub enum OptionItem {
     UseLocalStaging,
     StagingDir,
     ParallelDownloads,
+    VerifyArchives,
+    StripJunk,
+    OptimizeImages,
+    OptimizeFormat,
+    MaxDimension,
+    Quality,
     DefaultView,
     GridResults,
     ListResults,
@@ -195,7 +222,7 @@ pub enum OptionItem {
 
 impl OptionItem {
     /// In the order shown: the search filters, downloads and organization, then display, experiments, Komga and rsync
-    pub const ALL: [OptionItem; 25] = [
+    pub const ALL: [OptionItem; 31] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -208,6 +235,12 @@ impl OptionItem {
         Self::UseLocalStaging,
         Self::StagingDir,
         Self::ParallelDownloads,
+        Self::VerifyArchives,
+        Self::StripJunk,
+        Self::OptimizeImages,
+        Self::OptimizeFormat,
+        Self::MaxDimension,
+        Self::Quality,
         Self::DefaultView,
         Self::GridResults,
         Self::ListResults,
@@ -224,11 +257,15 @@ impl OptionItem {
     ];
 
     /// The setting behind a number changed in steps, with its bounds
-    pub fn count(self, config: &mut AppConfig) -> Option<(&mut usize, Steps)> {
+    pub fn count(self, config: &mut AppConfig) -> Option<(&mut dyn Count, Steps)> {
         let results = Steps { min: config::MIN_RESULTS, max: config::MAX_RESULTS, step: config::RESULTS_STEP };
         let columns = Steps { min: config::MIN_COLUMNS, max: config::MAX_COLUMNS, step: 1 };
         let parallel = Steps { min: config::MIN_CONCURRENT, max: config::MAX_CONCURRENT, step: 1 };
+        let dimension = Steps { min: config::MIN_DIMENSION as usize, max: config::MAX_DIMENSION as usize, step: 256 };
+        let quality = Steps { min: config::MIN_QUALITY.into(), max: config::MAX_QUALITY.into(), step: 5 };
         match self {
+            Self::MaxDimension => Some((&mut config.optimize_max_dimension, dimension)),
+            Self::Quality => Some((&mut config.optimize_quality, quality)),
             Self::ParallelDownloads => Some((&mut config.max_concurrent_downloads, parallel)),
             Self::GridResults => Some((&mut config.grid_results, results)),
             Self::ListResults => Some((&mut config.list_results, results)),
@@ -246,6 +283,9 @@ impl OptionItem {
             Self::GroupBySeries => Some(&mut config.group_by_series),
             Self::SeriesFolders => Some(&mut config.organize_series_folders),
             Self::UseLocalStaging => Some(&mut config.use_local_staging),
+            Self::VerifyArchives => Some(&mut config.verify_archives),
+            Self::StripJunk => Some(&mut config.strip_junk_files),
+            Self::OptimizeImages => Some(&mut config.optimize_images),
             Self::ComicVine => Some(&mut config.comicvine_enabled),
             Self::EmbedComicInfo => Some(&mut config.embed_comicinfo_xml),
             Self::RsyncAutoSync => Some(&mut config.rsync_auto_sync),
@@ -1007,7 +1047,7 @@ impl App {
                 OptionItem::Max => self.config.max = Some(self.config.max.map_or(999, |v| v.saturating_add(1))),
                 _ => {
                     if let Some((count, steps)) = item.count(&mut self.config) {
-                        *count = steps.next(*count, true);
+                        count.set(steps.next(count.get(), true));
                     }
                 }
             },
@@ -1018,7 +1058,7 @@ impl App {
                     OptionItem::Max => self.config.max = self.config.max.and_then(less),
                     _ => {
                         if let Some((count, steps)) = item.count(&mut self.config) {
-                            *count = steps.next(*count, false);
+                            count.set(steps.next(count.get(), false));
                         }
                     }
                 }
@@ -1032,7 +1072,12 @@ impl App {
         let item = OptionItem::ALL[self.options_cursor];
         if let Some((count, steps)) = item.count(&mut self.config) {
             // Up a step, and round to the lowest after the highest
-            *count = if *count >= steps.max { steps.min } else { steps.next(*count, true) };
+            count.set(if count.get() >= steps.max { steps.min } else { steps.next(count.get(), true) });
+        } else if item == OptionItem::OptimizeFormat {
+            self.config.optimize_format = match self.config.optimize_format {
+                PageFormat::Jpeg => PageFormat::Webp,
+                PageFormat::Webp => PageFormat::Jpeg,
+            };
         } else if item == OptionItem::DefaultView {
             self.config.view = match self.config.view {
                 None => Some(ViewMode::List),
@@ -2411,7 +2456,7 @@ mod tests {
         a.handle_downloads(KeyCode::Char('d'));
         assert_eq!(status(&a), [Extracting]);
         a.active_tab = ActiveTab::Downloads;
-        assert!(screen(&mut a).contains("[Extracting...]"));
+        assert!(screen(&mut a).contains("[Processing...]"));
         let saved = Saved { size: 5, folder: "/d/Pack".into(), files: Some(5), note: None, paths: Vec::new() };
         a.handle_download_event(3, DownloadEvent::Finished(Ok(Outcome::Saved(saved))));
         assert_eq!(status(&a), [Completed]);
@@ -2423,6 +2468,8 @@ mod tests {
     fn queued(dir: &std::path::Path, url: &str, limit: usize, count: usize) -> App {
         let mut a = app(&[]);
         a.config.use_local_staging = false;
+        // The served files are not archives
+        a.config.verify_archives = false;
         a.config.max_concurrent_downloads = limit;
         a.load_history(dir.join("history.json"));
         for n in 1..=count {
@@ -2682,7 +2729,7 @@ mod tests {
     #[test]
     fn every_toggle_flips_by_key_and_click() {
         let toggles = OptionItem::ALL.into_iter().filter(|i| i.flag(&mut AppConfig::default()).is_some());
-        assert_eq!(toggles.clone().count(), 10);
+        assert_eq!(toggles.clone().count(), 13);
         for item in toggles {
             let mut a = options(&[]);
             let start = flag(&mut a, item);
@@ -2693,7 +2740,7 @@ mod tests {
             assert_eq!(flag(&mut a, item), start, "{item:?}");
 
             a.options_cursor = 0;
-            draw(&mut a, 100, 40);
+            draw(&mut a, 100, 60);
             click(&mut a, Target::Option(index_of(item)));
             assert_eq!((flag(&mut a, item), a.options_cursor), (!start, index_of(item)), "{item:?}");
             assert!(a.unsaved() && a.editing().is_none());

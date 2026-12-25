@@ -4,6 +4,7 @@ use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle}
 use crate::config::AppConfig;
 use crate::history::Metadata;
 use crate::naming::{self, safe_filename};
+use crate::postprocess;
 use crate::rsync::SyncState;
 use crate::scraper::{self, DownloadMirror, SourceType};
 use anyhow::{Context, Result};
@@ -33,7 +34,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 pub enum DownloadStatus {
     Pending,
     Downloading,
-    /// Unpacking a zip
+    /// Unpacking, verifying or optimizing
     Extracting,
     Completed,
     /// No mirror could be downloaded, but links for a browser were saved
@@ -47,7 +48,7 @@ impl std::fmt::Display for DownloadStatus {
         match self {
             DownloadStatus::Pending => write!(f, "Pending"),
             DownloadStatus::Downloading => write!(f, "Downloading"),
-            DownloadStatus::Extracting => write!(f, "Extracting..."),
+            DownloadStatus::Extracting => write!(f, "Processing..."),
             DownloadStatus::Completed => write!(f, "Completed"),
             DownloadStatus::LinksSaved => write!(f, "Saved Links"),
             DownloadStatus::Failed => write!(f, "Failed"),
@@ -250,7 +251,7 @@ pub enum DownloadEvent {
     Started { resume: Resume, offset: u64 },
     /// What ComicVine knows of the comic
     Matched(Metadata),
-    /// A zip of this many bytes is about to be unpacked
+    /// A download of this many bytes is about to be unpacked or checked
     Extracting { size: u64 },
     Finished(Result<Outcome>),
 }
@@ -486,15 +487,17 @@ async fn try_mirror(
     let config = &options.config;
     // A partial file stays where it is, even if it is started over
     let resumed = resume.take();
-    let mut staging = match &resumed {
-        Some(r) => r.part.parent().filter(|_| r.staged(config) == Some(true)).map(|dir| Staging { path: dir.into(), keep: false }),
-        // Its own even without local staging, so that downloads of one name stay apart
-        None => {
-            let root = if config.use_local_staging { config.staging_root() } else { config.output_path() };
-            Some(Staging::new(&root).context("Failed to create staging directory")?)
+    let mut staging = match resumed.as_ref().map(|r| (r.part.parent(), r.staged(config))) {
+        Some((Some(dir), Some(true))) => Staging { path: dir.into(), keep: false },
+        // Its own even without local staging, so that downloads of one name stay
+        // apart. A loose partial file of an earlier version is in the output directory.
+        found => {
+            let local = found.is_none() && config.use_local_staging;
+            let root = if local { config.staging_root() } else { config.output_path() };
+            Staging::new(&root).context("Failed to create staging directory")?
         }
     };
-    let dir = staging.as_ref().map_or_else(|| config.output_path(), |s| s.path.clone());
+    let dir = staging.path.clone();
     let mut name = comic_filename(response.url(), disposition, title);
     if config.clean_filenames {
         name = naming::clean_name(&name);
@@ -514,9 +517,8 @@ async fn try_mirror(
         stopped => stopped,
     };
     if matches!(written, Ok(None)) && options.keep_partial.load(Ordering::Relaxed) {
-        if let Some(staging) = &mut staging {
-            staging.keep = true;
-        }
+        // A loose partial file is not in it
+        staging.keep = temp_path.starts_with(&staging.path);
     } else if !matches!(written, Ok(Some(_))) {
         let _ = tokio::fs::remove_file(&temp_path).await;
     }
@@ -547,7 +549,8 @@ async fn try_mirror(
             if known.volume_id.is_some() {
                 report(DownloadEvent::Matched(known));
             }
-            if (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr) {
+            let checked = will_be_cbz && (config.verify_archives || config.optimize_images);
+            if checked || (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr) {
                 report(DownloadEvent::Extracting { size });
             }
             match place(dest, title, options, staging, xml, cancel).await? {
@@ -580,7 +583,7 @@ async fn place(
     file: PathBuf,
     title: &str,
     options: &DownloadOptions,
-    staging: Option<Staging>,
+    staging: Staging,
     xml: Option<String>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<Result<archive::Placed, archive::Failure>> {
@@ -594,12 +597,12 @@ async fn place(
     let stem = folder_name(&file);
     let series = config.group_by_series.then(|| naming::series_name(title)).flatten();
     let folder = options.folder.clone().or(series).unwrap_or_else(|| stem.clone());
-    let output = config.output_path();
+    let config = config.clone();
     let cancelled = Arc::new(AtomicBool::new(is_cancelled(cancel)));
     let flag = cancelled.clone();
     let mut task = tokio::task::spawn_blocking(move || {
         let is_cancelled = || flag.load(Ordering::Relaxed);
-        put_away(&file, &output, (&folder, &stem), rules, staging, xml.as_deref(), is_cancelled)
+        put_away(&file, &config, (&folder, &stem), rules, staging, xml.as_deref(), is_cancelled)
     });
     // Once cancelled, `cancel` must not be polled again
     let placed = if cancelled.load(Ordering::Relaxed) {
@@ -621,23 +624,33 @@ async fn place(
     })
 }
 
-/// Place `file` into `output/folder`, or `output` if `folder` is empty, by way of its staging directory if it is in
-/// one. A download that cannot be placed is kept, and the error says where.
+/// Place `file` into the folder of that name in the output directory, or into
+/// the output directory itself if `folder` is empty, by way of `staging`. A
+/// download that cannot be placed is kept, and the error says where.
 fn put_away(
     file: &Path,
-    output: &Path,
+    config: &AppConfig,
     (folder, stem): (&str, &str),
     rules: Rules,
-    staging: Option<Staging>,
+    mut staging: Staging,
     xml: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<archive::Placed, archive::Failure> {
-    let target = if folder.is_empty() { output.to_path_buf() } else { output.join(folder) };
+    let output = config.output_path();
+    let target = if folder.is_empty() { output.clone() } else { output.join(folder) };
     // In staging always a folder of its own: the staging directory itself is private
     let inner = if folder.is_empty() { stem } else { folder };
-    let work = staging.as_ref().map_or_else(|| target.clone(), |s| s.path.join(inner));
-    let mut placed = archive::place(file, &work, stem, rules, cancelled);
-    // Tagged while still in staging
+    let mut placed = archive::place(file, &staging.path.join(inner), stem, rules, &cancelled);
+    // Checked and tagged while still in staging, which is removed if a check fails
+    placed = placed.and_then(|mut placed| {
+        for name in &placed.files {
+            if name.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz")) {
+                let note = postprocess::process(&placed.folder.join(name), config, &cancelled)?;
+                placed.note = placed.note.take().or(note);
+            }
+        }
+        Ok(placed)
+    });
     if let (Ok(placed), Some(xml)) = (&mut placed, xml) {
         let book = placed.book.as_ref().map(|name| placed.folder.join(name));
         if let Some(book) = book.filter(|b| b.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))) {
@@ -647,15 +660,9 @@ fn put_away(
         }
     }
     let kept = |path: &Path| format!("Kept {}", path.display());
-    let Some(mut staging) = staging else {
-        return placed.map_err(|failure| match failure {
-            archive::Failure::Local(e) => archive::Failure::Local(e.context(kept(file))),
-            other => other,
-        });
-    };
     match placed {
         Ok(placed) => match archive::merge(&placed.folder, &target) {
-            Ok(()) => Ok(archive::Placed { folder: target, ..placed }),
+            Ok(files) => Ok(archive::Placed { folder: target, files, ..placed }),
             Err(e) => {
                 staging.keep = true;
                 let e = anyhow::Error::new(e).context(kept(&placed.folder));
@@ -663,14 +670,12 @@ fn put_away(
             }
         },
         Err(archive::Failure::Local(e)) => {
-            // Out of staging, to where an unstaged download would have stayed
+            // Out of staging, to where it can be found
             let out = output.join(file.file_name().unwrap_or_default());
-            let at = if archive::move_file(file, &out).is_ok() {
-                out
-            } else {
+            let at = archive::move_unique(file, &out).unwrap_or_else(|_| {
                 staging.keep = true;
                 file.to_path_buf()
-            };
+            });
             Err(archive::Failure::Local(e.context(kept(&at))))
         }
         Err(other) => Err(other),
@@ -1046,6 +1051,9 @@ pub mod tests {
         let config = AppConfig {
             output_dir: dir.to_str().unwrap().into(),
             use_local_staging: false,
+            // Their "comics" are a few bytes of text
+            verify_archives: false,
+            strip_junk_files: false,
             ..AppConfig::default()
         };
         DownloadOptions { config, ..DownloadOptions::default() }
@@ -1461,6 +1469,30 @@ pub mod tests {
         let (url, _) = serve_routes(&[("/", page), ("/one", attachment(name, body))], None).await;
         let (_cancel, cancelled) = oneshot::channel();
         download_comic(&http_client().unwrap(), &url, "Saga #2 (2012)", options, cancelled, &|_| ()).await
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_archive_fails_before_it_can_be_synced() {
+        use crate::cbz::tests::page;
+        let jpg = page(64, 64, image::ImageFormat::Jpeg);
+        for staged in [false, true] {
+            let root = temp_dir();
+            let mut options = into_dir(&root.join("out"));
+            options.config.use_local_staging = staged;
+            options.config.staging_dir = root.join("stage").to_str().unwrap().into();
+            options.config.verify_archives = true;
+            let cut = zip_of(&[("1.jpg", &jpg[..jpg.len() / 2])]);
+            // A good book in the same pack is not let through either
+            let pack = zip_of(&[("Good.cbz", &zip_of(&[("1.jpg", &jpg)])), ("Bad.cbz", &cut)]);
+            for (name, body) in [("x.cbz", &cut), ("p.zip", &pack), ("t.cbz", &b"PK not really".to_vec())] {
+                let error = download_with(name, body, &options).await.unwrap_err().to_string();
+                assert!(error.contains("corrupt archive"), "{name}: {error}");
+            }
+            assert_eq!(files_in(&root), []);
+            let good = download_with("x.cbz", &zip_of(&[("1.jpg", &jpg)]), &options).await.unwrap();
+            assert!(matches!(good, Outcome::Saved(_)), "{good:?}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[tokio::test]

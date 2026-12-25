@@ -1,5 +1,5 @@
 use crate::app::{ActiveTab, App, InputFocus, LayoutAreas, Modal, OptionItem, Target, ViewMode};
-use crate::config;
+use crate::config::{self, PageFormat};
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
 use crate::rsync::SyncState;
 use crate::grid;
@@ -302,6 +302,12 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::UseLocalStaging => "Local staging",
         OptionItem::StagingDir => "Staging directory",
         OptionItem::ParallelDownloads => "Parallel downloads",
+        OptionItem::VerifyArchives => "Verify archives",
+        OptionItem::StripJunk => "Strip junk files",
+        OptionItem::OptimizeImages => "Optimize images",
+        OptionItem::OptimizeFormat => "Page format",
+        OptionItem::MaxDimension => "Max page dimension",
+        OptionItem::Quality => "Page quality",
         OptionItem::DefaultView => "Results view",
         OptionItem::GridResults => "Grid results",
         OptionItem::ListResults => "List results",
@@ -354,6 +360,12 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::ListResults => Span::raw(app.config.page_size(ViewMode::List).to_string()),
         OptionItem::MaxColumns => Span::raw(app.config.grid_columns().to_string()),
         OptionItem::ParallelDownloads => Span::raw(app.config.concurrent_downloads().to_string()),
+        OptionItem::OptimizeFormat => Span::raw(match app.config.optimize_format {
+            PageFormat::Jpeg => "JPEG",
+            PageFormat::Webp => "WebP",
+        }),
+        OptionItem::MaxDimension => Span::raw(format!("{} px", app.config.max_dimension())),
+        OptionItem::Quality => Span::raw(app.config.quality().to_string()),
         OptionItem::ComicVineKey => match app.config.comicvine_api_key.as_str() {
             "" if app.config.comicvine_key().is_empty() => Span::styled("(none)", dim),
             "" => Span::styled("(from COMICVINE_API_KEY)", dim),
@@ -409,6 +421,12 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::SeriesFolders => "Save to <output>/<Title (Year)>/, named by ComicVine. No double nesting.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
         OptionItem::ParallelDownloads => "How many comics download at once, 1 to 5. rsync stays one at a time. +/- changes.".into(),
+        OptionItem::VerifyArchives => "Decode every page of each .cbz. A bad one fails the download, which is not synced.".into(),
+        OptionItem::StripJunk => "Remove __MACOSX, Thumbs.db, .DS_Store, desktop.ini and empty files from .cbz.".into(),
+        OptionItem::OptimizeImages => "Resize and re-encode the pages of downloaded .cbz files. Lossy; off by default.".into(),
+        OptionItem::OptimizeFormat => "JPEG suits older readers; WebP is smaller, and slower to make. Enter changes.".into(),
+        OptionItem::MaxDimension => "Longer pages are scaled down to this, never up. +/- changes.".into(),
+        OptionItem::Quality => "Encoding quality, 50 to 98. +/- changes.".into(),
         OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
         OptionItem::GridResults => "Results per grid page, and per batch of the scroll view. +/- changes.".into(),
         OptionItem::ListResults => "Results per list page. +/- changes.".into(),
@@ -1215,7 +1233,7 @@ fn mirror_lines(task: &DownloadTask, width: usize) -> Vec<Line<'static>> {
         let (outcome, color) = match state {
             MirrorState::Untried => ("not tried".to_string(), Color::DarkGray),
             MirrorState::Trying if task.status == DownloadStatus::Downloading => ("downloading".to_string(), Color::Cyan),
-            MirrorState::Trying if task.status == DownloadStatus::Extracting => ("extracting".to_string(), Color::Cyan),
+            MirrorState::Trying if task.status == DownloadStatus::Extracting => ("processing".to_string(), Color::Cyan),
             MirrorState::Trying => ("stopped".to_string(), Color::Yellow),
             MirrorState::Succeeded => ("succeeded".to_string(), Color::Green),
             MirrorState::Failed(reason) => (format!("failed: {reason}"), Color::Red),

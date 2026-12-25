@@ -24,6 +24,16 @@ pub struct AppConfig {
     pub use_local_staging: bool,
     /// How many comics download at once
     pub max_concurrent_downloads: usize,
+    /// Decode every page of a downloaded `.cbz`, and fail the download on a bad one
+    pub verify_archives: bool,
+    /// Remove `__MACOSX`, `Thumbs.db` and the like from downloaded `.cbz` files
+    pub strip_junk_files: bool,
+    /// Resize and re-encode the pages of downloaded `.cbz` files
+    pub optimize_images: bool,
+    pub optimize_format: PageFormat,
+    /// The longest side a page may keep
+    pub optimize_max_dimension: u32,
+    pub optimize_quality: u8,
     /// Search filters
     pub date: Option<u32>,
     pub min: Option<u32>,
@@ -69,6 +79,12 @@ impl Default for AppConfig {
             organize_series_folders: true,
             use_local_staging: true,
             max_concurrent_downloads: 2,
+            verify_archives: true,
+            strip_junk_files: true,
+            optimize_images: false,
+            optimize_format: PageFormat::Jpeg,
+            optimize_max_dimension: 2048,
+            optimize_quality: 85,
             date: None,
             min: None,
             max: None,
@@ -90,6 +106,14 @@ impl Default for AppConfig {
     }
 }
 
+/// What optimized pages are encoded as
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageFormat {
+    Jpeg,
+    Webp,
+}
+
 /// Bounds and step of the result counts
 pub const MIN_RESULTS: usize = 6;
 pub const MAX_RESULTS: usize = 96;
@@ -98,6 +122,10 @@ pub const MIN_COLUMNS: usize = 1;
 pub const MAX_COLUMNS: usize = 16;
 pub const MIN_CONCURRENT: usize = 1;
 pub const MAX_CONCURRENT: usize = 5;
+pub const MIN_DIMENSION: u32 = 512;
+pub const MAX_DIMENSION: u32 = 8192;
+pub const MIN_QUALITY: u8 = 50;
+pub const MAX_QUALITY: u8 = 98;
 
 impl AppConfig {
     /// The column cap, within bounds whatever the file says
@@ -108,6 +136,16 @@ impl AppConfig {
     /// The download limit, within bounds whatever the file says
     pub fn concurrent_downloads(&self) -> usize {
         self.max_concurrent_downloads.clamp(MIN_CONCURRENT, MAX_CONCURRENT)
+    }
+
+    /// The page size limit, within bounds whatever the file says
+    pub fn max_dimension(&self) -> u32 {
+        self.optimize_max_dimension.clamp(MIN_DIMENSION, MAX_DIMENSION)
+    }
+
+    /// The encoding quality, within bounds whatever the file says
+    pub fn quality(&self) -> u8 {
+        self.optimize_quality.clamp(MIN_QUALITY, MAX_QUALITY)
     }
 
     /// The results on one page of `view`, within bounds whatever the file says
@@ -269,6 +307,12 @@ mod tests {
             organize_series_folders: false,
             use_local_staging: false,
             max_concurrent_downloads: 4,
+            verify_archives: false,
+            strip_junk_files: false,
+            optimize_images: true,
+            optimize_format: PageFormat::Webp,
+            optimize_max_dimension: 1600,
+            optimize_quality: 70,
             date: Some(2020),
             min: Some(2),
             max: None,
@@ -308,6 +352,18 @@ mod tests {
             assert!(load(&path).is_err(), "{broken}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn optimization_is_off_and_clamped() {
+        let config: AppConfig = toml::from_str("").unwrap();
+        assert!(config.verify_archives && config.strip_junk_files && !config.optimize_images);
+        assert_eq!((config.optimize_format, config.max_dimension(), config.quality()), (PageFormat::Jpeg, 2048, 85));
+        let out = |optimize_max_dimension, optimize_quality| {
+            let config = AppConfig { optimize_max_dimension, optimize_quality, ..AppConfig::default() };
+            (config.max_dimension(), config.quality())
+        };
+        assert_eq!((out(0, 0), out(u32::MAX, u8::MAX)), ((512, 50), (8192, 98)));
     }
 
     #[test]

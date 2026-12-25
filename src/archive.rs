@@ -1,14 +1,16 @@
 //! Puts a finished download in a folder of its own, unpacking zip packs and
 //! repacking `.cbr` files as asked.
 
+use crate::cbz::is_junk;
 use crate::naming;
 use anyhow::{anyhow, Context};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use zip::{result::ZipError, write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
@@ -296,7 +298,8 @@ fn pack(dir: &Path, to: &Path, cancelled: &impl Fn() -> bool) -> Result<Option<S
 
 fn move_into(file: &Path, folder: &Path, name: &Path) -> Result<Placed, Failure> {
     fs::create_dir_all(folder)?;
-    fs::rename(file, folder.join(name))?;
+    let moved = move_unique(file, &folder.join(name))?;
+    let name = moved.file_name().unwrap_or_default();
     Ok(Placed { folder: folder.to_path_buf(), extracted: None, note: None, book: Some(name.into()), files: vec![name.into()] })
 }
 
@@ -357,11 +360,7 @@ fn unpack(
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
         .and_then(|()| convert_all(&staging, rules, limit, cancelled))
         .and_then(|note| {
-            // Listed before the merge, as `folder` may hold other files
-            let files = files_under(&staging)?;
-            let files: Vec<PathBuf> = files.iter().filter_map(|f| Some(f.strip_prefix(&staging).ok()?.into())).collect();
-            merge(&staging, folder)?;
-            Ok((note, files))
+            Ok((note, merge(&staging, folder)?))
         });
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
@@ -449,10 +448,24 @@ fn extract(
     Ok(())
 }
 
-/// Move `from` to `to`, keeping what `to` already holds under other names.
-/// The two may be on different file systems.
-pub fn merge(from: &Path, to: &Path) -> io::Result<()> {
+/// Held while a free name is found and taken, as downloads share folders
+static NAMING: Mutex<()> = Mutex::new(());
+
+/// Move what is in `from` into `to`, never over a file there. The two may be on
+/// different file systems. Returns where each file is, relative to `to`.
+pub fn merge(from: &Path, to: &Path) -> io::Result<Vec<PathBuf>> {
+    let _turn = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut files = Vec::new();
+    merge_in(from, to, Path::new(""), &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn merge_in(from: &Path, to: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     if !to.exists() && fs::rename(from, to).is_ok() {
+        for file in files_under(to)? {
+            files.extend(file.strip_prefix(to).ok().map(|f| relative.join(f)));
+        }
         return Ok(());
     }
     fs::create_dir_all(to)?;
@@ -460,16 +473,70 @@ pub fn merge(from: &Path, to: &Path) -> io::Result<()> {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            merge(&entry.path(), &target)?;
+            merge_in(&entry.path(), &target, &relative.join(entry.file_name()), files)?;
         } else {
-            move_file(&entry.path(), &target)?;
+            let moved = settle(&entry.path(), &target)?;
+            files.extend(moved.file_name().map(|name| relative.join(name)));
         }
     }
     Ok(())
 }
 
+/// Move a file to `to`, never over another. Returns where it is.
+pub fn move_unique(from: &Path, to: &Path) -> io::Result<PathBuf> {
+    let _turn = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+    settle(from, to)
+}
+
+/// `to`, or else "name (2).ext" and so on: the first that is free, or that
+/// holds these very bytes, in which case `from` is only removed
+fn settle(from: &Path, to: &Path) -> io::Result<PathBuf> {
+    let mut candidate = to.to_path_buf();
+    for number in 2.. {
+        // Also true of a link that leads nowhere
+        if candidate.symlink_metadata().is_err() {
+            break;
+        }
+        if same_content(from, &candidate)? {
+            fs::remove_file(from)?;
+            return Ok(candidate);
+        }
+        let mut name = to.file_stem().unwrap_or_default().to_os_string();
+        name.push(format!(" ({number})"));
+        if let Some(extension) = to.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        candidate = to.with_file_name(name);
+    }
+    move_file(from, &candidate)?;
+    Ok(candidate)
+}
+
+/// Whether `other` is a plain file with the bytes of `file`
+fn same_content(file: &Path, other: &Path) -> io::Result<bool> {
+    let other_data = other.symlink_metadata()?;
+    if !other_data.is_file() || other_data.len() != file.metadata()?.len() {
+        return Ok(false);
+    }
+    let open = |path| Ok::<_, io::Error>(BufReader::with_capacity(64 * 1024, File::open(path)?));
+    let (mut a, mut b) = (open(file)?, open(other)?);
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if n == 0 {
+            return Ok(x.len() == y.len());
+        }
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
 /// Rename, or copy where a rename cannot go
-pub fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     match fs::rename(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_over(from, to),
         other => other,
@@ -489,12 +556,6 @@ fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
         return Err(e);
     }
     fs::remove_file(from)
-}
-
-/// Files that macOS adds to zips
-fn is_junk(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    name == ".DS_Store" || name.starts_with("._") || path.components().any(|c| c.as_os_str() == "__MACOSX")
 }
 
 fn invalid(error: ZipError) -> Failure {
@@ -741,6 +802,30 @@ pub mod tests {
         let mut zip = ZipArchive::new(File::open(cbz).unwrap()).unwrap();
         assert_eq!(zip.len(), 1);
         assert_eq!(zip.by_index(0).unwrap().name().unwrap(), "01.jpg");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_taken_name_is_never_overwritten() {
+        let (root, dir) = folders();
+        fs::create_dir(dir.join("Pack")).unwrap();
+        fs::write(dir.join("Pack/A.cbz"), "old").unwrap();
+        fs::write(dir.join("Pack/B.cbz"), "same").unwrap();
+        for content in ["new", "new", "newer"] {
+            let file = download(&dir, "Pack.zip", &zip_of(&[("A.cbz", content.as_bytes()), ("B.cbz", b"same")]));
+            let placed = put(&file, "Pack", RULES, || false).unwrap();
+            // Another download of the same bytes adds nothing
+            let a = if content == "new" { "A (2).cbz" } else { "A (3).cbz" };
+            assert_eq!(placed.files, [PathBuf::from(a), PathBuf::from("B.cbz")]);
+        }
+        let found = files_in(&dir.join("Pack"));
+        let found: Vec<_> = found.iter().map(|(n, c)| (n.as_str(), std::str::from_utf8(c).unwrap())).collect();
+        assert_eq!(found, [("A (2).cbz", "new"), ("A (3).cbz", "newer"), ("A.cbz", "old"), ("B.cbz", "same")]);
+
+        // A single file, too
+        let file = download(&dir, "A.cbz", b"other");
+        let placed = put(&file, "Pack", RULES, || false).unwrap();
+        assert_eq!(placed.book.unwrap(), "A (4).cbz");
         fs::remove_dir_all(root).unwrap();
     }
 
