@@ -226,6 +226,7 @@ Covers are drawn with the best method the terminal supports, detected at startup
 | Unicode half blocks | All others, such as Alacritty |
 
 - Covers are fetched only for the cards on screen, at most 4 at a time. A cover that is larger than 5 MB, takes over 10 seconds or cannot be read shows `[No Cover]`.
+- A popup hides only the parts of the covers under it with Kitty graphics and half blocks. With Sixel and iTerm2 images, all covers behind it are cleared until it closes.
 - JPEG, PNG and WebP covers are supported.
 - The font size is read once at startup. After zooming the terminal, restart to get sharp, well-fitting covers.
 - To select text while the app has the mouse, hold `Shift` in most terminals (`Option` in iTerm2).

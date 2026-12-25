@@ -9,6 +9,7 @@ mod download;
 mod filter;
 mod grid;
 mod info;
+mod kitty;
 mod naming;
 mod scraper;
 mod ui;

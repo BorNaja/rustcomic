@@ -1,7 +1,7 @@
 use crate::archive::Extractor;
 use crate::comicvine::{self, ComicVine, ComicVineMatch};
 use crate::config::{self, AppConfig};
-use crate::covers::Covers;
+use crate::covers::{Covers, Placement};
 use crate::download::{
     self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Outcome, Tagging,
 };
@@ -258,8 +258,9 @@ pub struct LayoutAreas {
     pub popup: Rect,
     /// Drawn last: a popup drawn over an image would leave holes in it, or be
     /// hidden by it, so each popup drops those it covers
-    /// Each with the part of its area that is on screen
-    pub covers: Vec<(Rect, Rect, Option<String>)>,
+    pub covers: Vec<Placement>,
+    /// The popups drawn over the tab, bottom first; covers behind them lose those cells
+    pub popups: Vec<Rect>,
     /// The results or downloads list, which the wheel scrolls
     pub viewport: Rect,
     /// Columns hidden to the left of the text input on screen
@@ -271,8 +272,9 @@ impl LayoutAreas {
         self.targets.push((area, target));
     }
 
-    pub fn hide_covers(&mut self, popup: Rect) {
-        self.covers.retain(|(_, clip, _)| !clip.intersects(popup));
+    /// A cover over the popups drawn so far and under those drawn later
+    pub fn cover(&mut self, area: Rect, clip: Rect, url: Option<String>) {
+        self.covers.push(Placement { area, clip, url, layer: self.popups.len() });
     }
 
     /// The target drawn last, and so on top, at this position

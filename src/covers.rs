@@ -2,19 +2,20 @@
 //! with the fetched bytes on disk for the next run.
 
 use crate::diskcache::DiskCache;
+use crate::kitty;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use image::{DynamicImage, ImageReader, Limits};
 use ratatui::{
+    buffer::{Buffer, Cell},
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Style},
-    widgets::Paragraph,
-    Frame,
+    widgets::{Paragraph, Widget},
 };
 use ratatui_image::{
     picker::{Picker, ProtocolType},
-    protocol::StatefulProtocol,
-    FilterType, Resize, ResizeEncodeRender, StatefulImage,
+    protocol::{StatefulProtocol, StatefulProtocolType},
+    FilterType, Resize, ResizeEncodeRender,
 };
 use reqwest::Client;
 use std::collections::HashMap;
@@ -43,18 +44,34 @@ enum Cover {
     Failed,
 }
 
+/// Where a cover goes
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement {
+    /// The cover is scaled to this
+    pub area: Rect,
+    /// The part of `area` that may be drawn
+    pub clip: Rect,
+    pub url: Option<String>,
+    /// The popups under it; 0 for a cover behind them all
+    pub layer: usize,
+}
+
+/// A cover is scaled and sent to the terminal for one size, so one in a popup
+/// has a state apart from the card of the same comic
+type Key = (String, bool);
+
 pub struct Covers {
     /// Knows the terminal's graphics protocol and font size
     pub picker: Picker,
     client: Client,
     /// The cache on disk and its size cap in bytes; None keeps covers in memory only
     pub disk: Option<(DiskCache, u64)>,
-    cache: HashMap<String, Cover>,
+    cache: HashMap<Key, Cover>,
     fetches: Arc<Semaphore>,
     /// Dropping or aborting these stops fetches
     tasks: JoinSet<()>,
-    finished: mpsc::UnboundedReceiver<(String, Cover)>,
-    sender: mpsc::UnboundedSender<(String, Cover)>,
+    finished: mpsc::UnboundedReceiver<(Key, Cover)>,
+    sender: mpsc::UnboundedSender<(Key, Cover)>,
 }
 
 impl Covers {
@@ -96,7 +113,7 @@ impl Covers {
     /// Bound the memory of a long scroll: keep only `on_screen` once the cache is full
     pub fn trim(&mut self, on_screen: &[&str]) {
         if self.cache.len() > MAX_CACHED {
-            self.cache.retain(|url, _| on_screen.contains(&url.as_str()));
+            self.cache.retain(|(url, _), _| on_screen.contains(&url.as_str()));
         }
     }
 
@@ -104,9 +121,9 @@ impl Covers {
     pub fn update(&mut self) -> bool {
         while self.tasks.try_join_next().is_some() {}
         let mut changed = false;
-        while let Ok((url, cover)) = self.finished.try_recv() {
+        while let Ok((key, cover)) = self.finished.try_recv() {
             // One that is not awaited belongs to an earlier page
-            if let Some(entry @ Cover::Loading) = self.cache.get_mut(&url) {
+            if let Some(entry @ Cover::Loading) = self.cache.get_mut(&key) {
                 *entry = cover;
                 changed = true;
             }
@@ -114,61 +131,124 @@ impl Covers {
         changed
     }
 
-    /// Draw a cover, or a placeholder while it is fetched or scaled. It is scaled
-    /// to `area`, of which only `clip` is drawn.
-    pub fn draw(&mut self, f: &mut Frame, area: Rect, clip: Rect, url: Option<&str>) {
-        let Some(url) = url else {
-            return draw_placeholder(f, clip, "[No Cover]");
-        };
-        if !self.cache.contains_key(url) {
-            self.cache.insert(url.to_string(), Cover::Loading);
-            let disk = self.disk.clone();
-            let cover = load(self.client.clone(), url.to_string(), disk, self.fetches.clone(), self.picker.clone());
-            self.spawn(url, cover);
+    /// Draw a cover, or a placeholder while it is fetched or scaled, into the cells
+    /// of its clip that none of the popups `above` it covers
+    pub fn draw(&mut self, screen: &mut Buffer, place: &Placement, above: &[Rect]) {
+        let shown = exposed(place.clip.intersection(screen.area), above);
+        if shown.is_empty() {
+            return;
         }
-        let Some(entry) = self.cache.get_mut(url) else { return };
-        match entry {
-            Cover::Loading => draw_placeholder(f, clip, "Loading..."),
-            Cover::Failed => draw_placeholder(f, clip, "[No Cover]"),
-            Cover::Ready(protocol) => {
-                if let Some(size) = protocol.needs_resize(&RESIZE, area) {
-                    // Scaling and encoding are too slow to do while drawing
-                    if let Cover::Ready(protocol) = std::mem::replace(entry, Cover::Loading) {
-                        self.spawn(url, encode(protocol, size));
+        // Drawn whole apart from the screen, then copied cell by cell
+        let mut whole = Buffer::empty(place.area);
+        let placeholder = |text: &str, screen: &mut Buffer, mut whole: Buffer| {
+            draw_placeholder(&mut whole, place.clip, text);
+            copy(&whole, screen, &shown);
+        };
+        let Some(url) = &place.url else {
+            return placeholder("[No Cover]", screen, whole);
+        };
+        let key = (url.clone(), place.layer > 0);
+        if !self.cache.contains_key(&key) {
+            self.cache.insert(key.clone(), Cover::Loading);
+            let disk = self.disk.clone();
+            let cover = load(self.client.clone(), url.clone(), disk, self.fetches.clone(), self.picker.clone());
+            self.spawn(key.clone(), cover);
+        }
+        let Some(entry) = self.cache.get_mut(&key) else { return };
+        let protocol = match entry {
+            Cover::Loading => return placeholder("Loading...", screen, whole),
+            Cover::Failed => return placeholder("[No Cover]", screen, whole),
+            Cover::Ready(protocol) => protocol,
+        };
+        if let Some(size) = protocol.needs_resize(&RESIZE, place.area) {
+            // Scaling and encoding are too slow to do while drawing
+            if let Cover::Ready(protocol) = std::mem::replace(entry, Cover::Loading) {
+                self.spawn(key, encode(protocol, size));
+            }
+            return placeholder("Loading...", screen, whole);
+        }
+        let size = protocol.size_for(RESIZE, place.area);
+        // ratatui-image moves the cursor wrongly after a Kitty image one column wide
+        if size.width < 2 {
+            return placeholder("[No Cover]", screen, whole);
+        }
+        let [image] = Layout::horizontal([Constraint::Length(size.width)])
+            .flex(Flex::Center)
+            .areas(Rect { height: size.height, ..place.area });
+        match protocol.protocol_type() {
+            StatefulProtocolType::Kitty(state) => {
+                let id = state.unique_id;
+                let parts: Vec<Rect> = shown.iter().map(|r| r.intersection(image)).filter(|r| r.width >= 2).collect();
+                // The first draw sends the image, so it must be one that reaches the screen
+                if parts.is_empty() {
+                    return;
+                }
+                let rows = parts.iter().map(|p| kitty::row(id, p.y - image.y, p.x - image.x, p.width));
+                let Some(rows) = rows.collect::<Option<Vec<String>>>() else {
+                    return placeholder("[No Cover]", screen, whole);
+                };
+                protocol.render(image, &mut whole);
+                // The first draw of a size holds the pixels, ahead of its first row
+                let first = whole[(image.x, image.y)].symbol();
+                let mut transmit = first.split_once("\x1b[s").map(|(data, _)| data.to_string());
+                for (part, row) in parts.iter().zip(rows) {
+                    screen[(part.x, part.y)].set_symbol(&(transmit.take().unwrap_or_default() + &row));
+                    for x in part.x + 1..part.right() {
+                        screen[(x, part.y)].set_skip(true);
                     }
-                    return draw_placeholder(f, clip, "Loading...");
-                }
-                let size = protocol.size_for(RESIZE, area);
-                // ratatui-image moves the cursor wrongly after a Kitty image one column wide
-                if size.width < 2 {
-                    return draw_placeholder(f, clip, "[No Cover]");
-                }
-                let [centered] = Layout::horizontal([Constraint::Length(size.width)])
-                    .flex(Flex::Center)
-                    .areas(Rect { height: size.height, ..area });
-                let shown = centered.intersection(clip);
-                if shown == centered {
-                    f.render_stateful_widget(StatefulImage::new().resize(RESIZE), centered, protocol.as_mut());
-                } else if matches!(self.picker.protocol_type(), ProtocolType::Kitty | ProtocolType::Halfblocks) {
-                    // These draw by rows, and stop at the end of the area given
-                    protocol.render(shown, f.buffer_mut());
-                } else {
-                    // shortcut: Sixel and iTerm2 send an image whole, so a cut one is not
-                    // drawn; crop the pixels if that gap matters
-                    draw_placeholder(f, clip, "⋯");
                 }
             }
+            StatefulProtocolType::Halfblocks(_) => {
+                protocol.render(image, &mut whole);
+                copy(&whole, screen, &shown);
+            }
+            // shortcut: Sixel and iTerm2 send an image whole, so a cut one is not
+            // drawn; crop the pixels if that gap matters
+            _ if shown.iter().map(|r| r.intersection(image).area()).sum::<u32>() < image.area() => {
+                placeholder("⋯", screen, whole)
+            }
+            _ => protocol.render(image, screen),
         }
     }
 
     /// Run `work` in the background; an error or a panic makes the cover `Failed`
-    fn spawn(&mut self, url: &str, work: impl std::future::Future<Output = Result<Cover>> + Send + 'static) {
-        let (url, sender) = (url.to_string(), self.sender.clone());
+    fn spawn(&mut self, key: Key, work: impl std::future::Future<Output = Result<Cover>> + Send + 'static) {
+        let sender = self.sender.clone();
         self.tasks.spawn(async move {
             let cover = work.await.unwrap_or(Cover::Failed);
             // Fails only when the app is quitting
-            let _ = sender.send((url, cover));
+            let _ = sender.send((key, cover));
         });
+    }
+}
+
+/// The rows of `clip`, cut into what lies outside all of `popups`
+fn exposed(clip: Rect, popups: &[Rect]) -> Vec<Rect> {
+    let mut parts: Vec<Rect> = clip.rows().filter(|r| !r.is_empty()).collect();
+    for popup in popups {
+        parts = parts
+            .into_iter()
+            .flat_map(|row| {
+                let hidden = row.intersection(*popup);
+                if hidden.is_empty() {
+                    return [row, Rect::ZERO];
+                }
+                let left = Rect { width: hidden.x - row.x, ..row };
+                let right = Rect { x: hidden.right(), width: row.right() - hidden.right(), ..row };
+                [left, right]
+            })
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+    parts
+}
+
+/// Copy what was drawn within `parts`; blank cells leave the screen as it is
+fn copy(from: &Buffer, screen: &mut Buffer, parts: &[Rect]) {
+    for position in parts.iter().flat_map(|part| part.intersection(from.area).positions()) {
+        if from[position] != Cell::default() {
+            screen[position] = from[position].clone();
+        }
     }
 }
 
@@ -252,10 +332,10 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(image)
 }
 
-fn draw_placeholder(f: &mut Frame, area: Rect, text: &str) {
+fn draw_placeholder(buffer: &mut Buffer, area: Rect, text: &str) {
     let [middle] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(area);
     let text = Paragraph::new(text).centered().style(Style::default().fg(Color::DarkGray));
-    f.render_widget(text, middle);
+    text.render(middle, buffer);
 }
 
 #[cfg(test)]
@@ -295,9 +375,17 @@ mod tests {
         Covers::new(http_client().unwrap())
     }
 
+    fn card(area: Rect, url: &str) -> Placement {
+        Placement { area, clip: area, url: Some(url.to_string()), layer: 0 }
+    }
+
+    fn key(url: &str) -> Key {
+        (url.to_string(), false)
+    }
+
     fn draw(covers: &mut Covers, (width, height): (u16, u16), url: &str) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| covers.draw(f, f.area(), f.area(), Some(url))).unwrap();
+        terminal.draw(|f| { let area = f.area(); covers.draw(f.buffer_mut(), &card(area, url), &[]) }).unwrap();
         terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
     }
 
@@ -326,7 +414,7 @@ mod tests {
             let screen = settle(&mut covers, size, &url).await;
             // The image is one color, so what fills its cells depends on ratatui-image
             assert!(!screen.contains("[No Cover]"));
-            assert!(matches!(&covers.cache[&url], Cover::Ready(p) if p.needs_resize(&RESIZE, Rect::new(0, 0, size.0, size.1)).is_none()));
+            assert!(matches!(&covers.cache[&key(&url)], Cover::Ready(p) if p.needs_resize(&RESIZE, Rect::new(0, 0, size.0, size.1)).is_none()));
         }
     }
 
@@ -387,11 +475,11 @@ mod tests {
     #[tokio::test]
     async fn covers_of_an_earlier_page_are_ignored() {
         let mut covers = covers();
-        covers.cache.insert("old".into(), Cover::Loading);
-        covers.cache.insert("bad".into(), Cover::Failed);
+        covers.cache.insert(key("old"), Cover::Loading);
+        covers.cache.insert(key("bad"), Cover::Failed);
         covers.start_page();
         assert!(covers.cache.is_empty());
-        covers.sender.send(("old".into(), Cover::Failed)).unwrap();
+        covers.sender.send((key("old"), Cover::Failed)).unwrap();
         assert!(!covers.update() && covers.cache.is_empty());
     }
 
@@ -399,13 +487,108 @@ mod tests {
     fn a_full_cache_keeps_only_what_is_on_screen() {
         let mut covers = covers();
         for i in 0..MAX_CACHED {
-            covers.cache.insert(i.to_string(), Cover::Failed);
+            covers.cache.insert(key(&i.to_string()), Cover::Failed);
         }
         covers.trim(&["0"]);
         assert_eq!(covers.cache.len(), MAX_CACHED);
-        covers.cache.insert("new".into(), Cover::Failed);
+        covers.cache.insert(key("new"), Cover::Failed);
         covers.trim(&["0"]);
-        assert_eq!(covers.cache.keys().collect::<Vec<_>>(), ["0"]);
+        assert_eq!(covers.cache.keys().collect::<Vec<_>>(), [&key("0")]);
+    }
+
+    #[test]
+    fn popups_cut_covers_around_themselves() {
+        let clip = Rect::new(0, 0, 10, 4);
+        // A corner: rows 0 and 1 stay whole, 2 and 3 keep their left side
+        let parts = exposed(clip, &[Rect::new(6, 2, 20, 20)]);
+        assert_eq!(parts.iter().map(|r| r.area()).sum::<u32>(), 40 - 8);
+        assert!(parts.iter().all(|r| !r.intersects(Rect::new(6, 2, 20, 20))));
+        // Through the middle, both sides stay
+        assert_eq!(exposed(Rect::new(0, 0, 10, 1), &[Rect::new(3, 0, 4, 1)]), [Rect::new(0, 0, 3, 1), Rect::new(7, 0, 3, 1)]);
+        assert!(exposed(clip, &[Rect::new(0, 0, 10, 4)]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_sizes_of_a_cover_settle_apart() {
+        let url = serve("200 OK", png(400, 617)).await;
+        let mut covers = covers();
+        covers.picker.set_protocol_type(ProtocolType::Kitty);
+        let grid = card(Rect::new(0, 0, 24, 14), &url);
+        let popup = Placement { layer: 1, ..card(Rect::new(30, 0, 28, 18), &url) };
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        // A popup over the right half of the card
+        let above = [Rect::new(12, 4, 48, 16)];
+        let mut frame = |covers: &mut Covers| {
+            covers.update();
+            terminal
+                .draw(|f| {
+                    covers.draw(f.buffer_mut(), &grid, &above);
+                    covers.draw(f.buffer_mut(), &popup, &[]);
+                })
+                .unwrap()
+                .buffer
+                .clone()
+        };
+        let mut frames = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while frames.last().is_none_or(|b: &Buffer| b.content().iter().any(|c| c.symbol() == "L")) {
+                frames.push(frame(&mut covers));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the two sizes keep replacing each other");
+        assert_eq!(covers.cache.len(), 2);
+
+        // Sent once each, then the same cells draw after draw
+        let (sent, next, last) = (frames.pop().unwrap(), frame(&mut covers), frame(&mut covers));
+        let sends = |b: &Buffer| b.content().iter().filter(|c| c.symbol().contains("a=T")).count();
+        assert_eq!((sends(&next), sends(&last)), (0, 0));
+        assert!(sends(&sent) > 0 && next == last);
+        // The card shows left of the popup, in every row of its image
+        let rows = (0..14).filter(|&y| (0..12).any(|x| next[(x, y)].symbol().contains(kitty::PLACEHOLDER)));
+        assert_eq!(rows.count(), 14);
+        assert!(above[0].intersection(grid.area).positions().all(|p| !next[p].skip && !next[p].symbol().contains(kitty::PLACEHOLDER)));
+    }
+
+    /// The random ids of many covers include both halves of the top byte
+    #[test]
+    fn kitty_cells_name_the_image_that_was_sent() {
+        let mut covers = covers();
+        covers.picker.set_protocol_type(ProtocolType::Kitty);
+        let area = Rect::new(0, 0, 24, 14);
+        let mut high = 0;
+        for i in 0..64 {
+            let url = i.to_string();
+            let mut protocol = covers.picker.new_resize_protocol(DynamicImage::new_luma8(40, 60));
+            if let Some(size) = protocol.needs_resize(&RESIZE, area) {
+                protocol.resize_encode(&RESIZE, size);
+            }
+            covers.cache.insert(key(&url), Cover::Ready(Box::new(protocol)));
+            let mut screen = Buffer::empty(area);
+            covers.draw(&mut screen, &card(area, &url), &[]);
+            let cells: Vec<&str> = screen.content().iter().map(Cell::symbol).filter(|s| s.contains(kitty::PLACEHOLDER)).collect();
+            let sent: u32 = cells[0].split("i=").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+            assert!(cells.iter().all(|cell| kitty::tests::named(cell).0 == sent), "{sent:#x}");
+            high += usize::from(sent >> 24 > 127);
+        }
+        assert!(high > 0);
+    }
+
+    #[test]
+    fn a_kitty_image_with_too_many_rows_says_so() {
+        let mut covers = covers();
+        covers.picker.set_protocol_type(ProtocolType::Kitty);
+        let area = Rect::new(0, 0, 12, 300);
+        let mut protocol = covers.picker.new_resize_protocol(DynamicImage::new_luma8(120, 6000));
+        if let Some(size) = protocol.needs_resize(&RESIZE, area) {
+            protocol.resize_encode(&RESIZE, size);
+        }
+        covers.cache.insert(key("tall"), Cover::Ready(Box::new(protocol)));
+        let mut screen = Buffer::empty(area);
+        covers.draw(&mut screen, &card(area, "tall"), &[]);
+        let text: String = screen.content().iter().map(Cell::symbol).collect();
+        assert!(text.contains("[No Cover]") && !text.contains(kitty::PLACEHOLDER));
     }
 
     #[tokio::test]
@@ -415,11 +598,12 @@ mod tests {
         settle(&mut covers, (24, 14), &url).await;
         let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
         let (full, clip) = (Rect::new(0, 0, 24, 14), Rect::new(0, 0, 24, 5));
-        terminal.draw(|f| covers.draw(f, full, clip, Some(&url))).unwrap();
+        let cut = Placement { clip, ..card(full, &url) };
+        terminal.draw(|f| covers.draw(f.buffer_mut(), &cut, &[])).unwrap();
         let buffer = terminal.backend().buffer();
         assert!((0..24).any(|x| buffer[(x, 4)] != ratatui::buffer::Cell::default()));
         assert!((5..14).all(|y| (0..24).all(|x| buffer[(x, y)] == ratatui::buffer::Cell::default())));
-        assert!(matches!(&covers.cache[&url], Cover::Ready(p) if p.needs_resize(&RESIZE, full).is_none()));
+        assert!(matches!(&covers.cache[&key(&url)], Cover::Ready(p) if p.needs_resize(&RESIZE, full).is_none()));
     }
 
     /// A second scaling would happen while drawing

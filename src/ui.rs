@@ -66,11 +66,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Draw error popup if present
     if let Some(ref err) = app.error_message {
         let popup = draw_error_popup(f, size, err);
-        app.areas.hide_covers(popup);
+        app.areas.popups.push(popup);
     }
 
-    for (area, clip, url) in std::mem::take(&mut app.areas.covers) {
-        app.covers.draw(f, area, clip, url.as_deref());
+    // Without cell by cell images, a popup takes all the covers behind it, not
+    // only those it touches, which would leave a ragged ring of empty cards
+    let clear_behind = app.covers.leaves_artifacts() && !app.areas.popups.is_empty();
+    for place in std::mem::take(&mut app.areas.covers) {
+        let above = &app.areas.popups[place.layer..];
+        if clear_behind && (place.layer == 0 || above.iter().any(|popup| popup.intersects(place.clip))) {
+            continue;
+        }
+        app.covers.draw(f.buffer_mut(), &place, above);
     }
 }
 
@@ -576,7 +583,7 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
 
     let clip = cover.intersection(bounds);
     if !clip.is_empty() {
-        app.areas.covers.push((cover, clip, app.comics[index].thumbnail_url.clone()));
+        app.areas.cover(cover, clip, app.comics[index].thumbnail_url.clone());
     }
 }
 
@@ -735,13 +742,14 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     }
     // As tall as the cover or the text, between the borders and over the buttons
     let content = (lines.len().min(u16::MAX.into()) as u16).max(if has_cover { INFO_COVER_HEIGHT } else { 0 });
-    let height = content.saturating_add(3).min(area.height);
+    // Two borders, a gap, and the buttons
+    let height = content.saturating_add(4).min(area.height);
     let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     app.areas.targets.clear();
     app.areas.popup = popup;
-    app.areas.hide_covers(popup);
+    app.areas.popups.push(popup);
 
-    let overflows = lines.len() > usize::from(height.saturating_sub(3));
+    let overflows = lines.len() > usize::from(height.saturating_sub(4));
     let block = Block::bordered()
         .title(if overflows { " Info (↑↓ scroll) " } else { " Info " })
         .border_style(Style::default().fg(Color::Cyan))
@@ -749,7 +757,8 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
-    let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inside);
+    let [mut body, _, footer] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
     let cover = has_cover.then(|| {
         let cover = take_left(&mut body, INFO_COVER);
         take_left(&mut body, 1);
@@ -771,7 +780,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     draw_buttons(f, &mut app.areas, footer, &buttons);
     info.scroll = scroll;
     if let Some(cover) = cover {
-        app.areas.covers.push((cover, cover, url));
+        app.areas.cover(cover, cover, url);
     }
 }
 
@@ -782,7 +791,7 @@ fn draw_folder(f: &mut Frame, app: &mut App, area: Rect, prompt: &FolderPrompt) 
     let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     app.areas.targets.clear();
     app.areas.popup = popup;
-    app.areas.hide_covers(popup);
+    app.areas.popups.push(popup);
 
     let title = match prompt.comics.len() {
         1 => " Download to folder ".to_string(),
@@ -962,7 +971,7 @@ fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
         .style(Style::default().bg(Color::Black));
     app.areas.targets.clear();
     app.areas.popup = popup;
-    app.areas.hide_covers(popup);
+    app.areas.popups.push(popup);
     let mut close = Rect { height: popup.height.min(1), ..popup };
     take_left(&mut close, MIRRORS_TITLE.width() as u16);
     close.width = close.width.min(11);
@@ -1154,7 +1163,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16)
     let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     app.areas.targets.clear();
     app.areas.popup = popup;
-    app.areas.hide_covers(popup);
+    app.areas.popups.push(popup);
 
     let block = Block::bordered()
         .title(" Help (↑↓ scroll) ")
@@ -1446,6 +1455,35 @@ mod tests {
         // Taller cells need fewer lines
         assert_eq!(card_height(26, (8, 24)), 16);
         assert_eq!(card_height(1, (10, 0)), 5);
+    }
+
+    #[test]
+    fn info_cover_keeps_clear_of_the_buttons() {
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.view_choice = Some(ViewMode::Grid);
+        let comic = ComicResult { title: "Saga".into(), page_url: "u".into(), thumbnail_url: None };
+        app.comics = vec![comic.clone(); 12];
+        let cover = Some("http://127.0.0.1:1/cover".to_string());
+        app.details.insert("u".into(), ComicDetails { title: "Saga".into(), cover_url: cover, ..ComicDetails::default() });
+        app.active_modal = Some(Modal::Info(InfoPane { comic, scroll: 0, error: None }));
+        for (width, height) in [(80, 24), (80, 14), (121, 40), (242, 60)] {
+            // Placements only: fetching needs a runtime
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| {
+                app.areas = LayoutAreas::default();
+                let Some(Modal::Info(mut info)) = app.active_modal.take() else { unreachable!() };
+                draw_info(f, &mut app, f.area(), &mut info);
+                app.active_modal = Some(Modal::Info(info));
+            })
+            .unwrap();
+            let [cover] = &app.areas.covers[..] else { panic!("one cover at {width}x{height}") };
+            let popup = app.areas.popup;
+            let buttons = app.areas.targets.iter().map(|(area, _)| *area).collect::<Vec<_>>();
+            assert!(!buttons.is_empty() && buttons.iter().all(|b| b.y == popup.bottom() - 2));
+            // A blank row between
+            assert!(cover.clip.bottom() < popup.bottom() - 2, "{cover:?} in {popup}");
+            assert_eq!((cover.layer, cover.area), (1, cover.clip));
+        }
     }
 
     #[test]
