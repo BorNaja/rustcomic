@@ -40,6 +40,14 @@ pub struct AppConfig {
     pub comicvine_api_key: String,
     /// Add `ComicInfo.xml` to downloaded `.cbz` files that have none
     pub embed_comicinfo_xml: bool,
+    /// Where `rsync` pushes downloads, as `host:path` or a directory; empty is off
+    pub rsync_destination: String,
+    /// Sync each download as it completes
+    pub rsync_auto_sync: bool,
+    /// Remove the local files once they are synced
+    pub rsync_delete_local: bool,
+    /// More arguments for `rsync`, quoted as for a shell
+    pub rsync_extra_args: String,
 }
 
 impl Default for AppConfig {
@@ -63,6 +71,10 @@ impl Default for AppConfig {
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
             embed_comicinfo_xml: false,
+            rsync_destination: String::new(),
+            rsync_auto_sync: false,
+            rsync_delete_local: false,
+            rsync_extra_args: String::new(),
         }
     }
 }
@@ -232,6 +244,10 @@ mod tests {
             comicvine_enabled: true,
             comicvine_api_key: "k".into(),
             embed_comicinfo_xml: true,
+            rsync_destination: "host:/c".into(),
+            rsync_auto_sync: true,
+            rsync_delete_local: true,
+            rsync_extra_args: r#"-e "ssh -p 2222""#.into(),
         }
     }
 

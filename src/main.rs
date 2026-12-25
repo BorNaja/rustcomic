@@ -12,6 +12,7 @@ mod info;
 mod input;
 mod kitty;
 mod naming;
+mod rsync;
 mod scraper;
 mod ui;
 

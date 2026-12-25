@@ -1,6 +1,7 @@
 use crate::app::{ActiveTab, App, InputFocus, LayoutAreas, Modal, OptionItem, Target, ViewMode};
 use crate::config;
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
+use crate::rsync::SyncState;
 use crate::grid;
 use crate::comicvine::MergedMetadata;
 use crate::info::{FolderPrompt, InfoPane, VineState};
@@ -217,6 +218,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
             OptionItem::OutputDir => Some("Downloads & Organization"),
             OptionItem::DefaultView => Some("Display"),
             OptionItem::ComicVine => Some("Experimental"),
+            OptionItem::RsyncDestination => Some("Rsync"),
             _ => None,
         };
         if let Some(heading) = heading {
@@ -290,6 +292,10 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::ComicVine => "ComicVine metadata",
         OptionItem::ComicVineKey => "ComicVine API key",
         OptionItem::EmbedComicInfo => "Embed ComicInfo.xml",
+        OptionItem::RsyncDestination => "Destination",
+        OptionItem::RsyncAutoSync => "Sync after download",
+        OptionItem::RsyncDeleteLocal => "Delete local after sync",
+        OptionItem::RsyncExtraArgs => "Extra arguments",
     };
     let dim = Style::default().fg(Color::DarkGray);
 
@@ -332,7 +338,14 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         },
         _ => match item.text(&mut app.config) {
             Some(text) if !text.is_empty() => Span::raw(text.clone()),
-            _ => Span::styled("(system temp)", dim),
+            _ => Span::styled(
+                match item {
+                    OptionItem::RsyncDestination => "(off)",
+                    OptionItem::RsyncExtraArgs => "(none)",
+                    _ => "(system temp)",
+                },
+                dim,
+            ),
         },
     };
     let width = usize::from(VALUE_COLUMN) - marker.width();
@@ -373,6 +386,13 @@ fn option_hint(app: &App, item: OptionItem) -> String {
             let off = if app.config.comicvine_enabled { "" } else { " (ComicVine is off)" };
             format!("Add ComicInfo.xml to downloaded .cbz files that have none{off}.")
         }
+        OptionItem::RsyncDestination => "host:path or a directory to push downloads to. Empty is off.".into(),
+        OptionItem::RsyncAutoSync => {
+            let off = if app.config.rsync_destination.is_empty() { " (no destination)" } else { "" };
+            format!("Sync each download as it completes{off}.")
+        }
+        OptionItem::RsyncDeleteLocal => "Remove the local files, and emptied folders, once they are synced.".into(),
+        OptionItem::RsyncExtraArgs => "More rsync arguments, quoted as for a shell, e.g. -e \"ssh -p 2222\".".into(),
         OptionItem::StagingDir => {
             let off = if app.config.use_local_staging { "" } else { " (local staging is off)" };
             let blank = if app.config.staging_dir.trim().is_empty() { "Blank uses " } else { "Work goes into " };
@@ -632,6 +652,13 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
                 (_, Some(files)) => format!("[{} ({files} files)]", task.status),
                 _ => format!("[{}]", task.status),
             };
+            let (sync, sync_color) = match &task.sync {
+                SyncState::None => (String::new(), Color::DarkGray),
+                SyncState::Queued => (" [Sync queued]".into(), Color::DarkGray),
+                SyncState::Syncing => (" [Syncing...]".into(), Color::Cyan),
+                SyncState::Synced => (" [Synced]".into(), Color::Green),
+                SyncState::Failed(why) => (format!(" [Sync failed: {why}]"), Color::Red),
+            };
             let folder = task.saved.as_ref().map_or(String::new(), |s| format!(" {}", s.folder.display()));
 
             let progress = if task.total_bytes > 0 {
@@ -653,7 +680,7 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
             };
 
             // Borders, marker and gap; the title makes room for the status and progress
-            let used = 7 + status.width() + progress.width() + size_info.width() + folder.width();
+            let used = 7 + status.width() + sync.width() + progress.width() + size_info.width() + folder.width();
             let max_title_len = usize::from(area.width).saturating_sub(used).max(12);
             let title = truncate_to_width(&task.title, max_title_len);
 
@@ -670,6 +697,7 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(title, Style::default().fg(Color::White)),
                 Span::raw("  "),
                 Span::styled(status, status_style),
+                Span::styled(sync, Style::default().fg(sync_color)),
                 Span::styled(progress, Style::default().fg(Color::Cyan)),
                 Span::styled(size_info, Style::default().fg(Color::DarkGray)),
                 Span::styled(folder, Style::default().fg(Color::Gray)),
@@ -1057,8 +1085,10 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         }
         (InputFocus::Normal, ActiveTab::Downloads) => vec![
             ("[c] Cancel", KeyCode::Char('c')),
-            ("[d] Clear finished", KeyCode::Char('d')),
+            ("[d] Clear", KeyCode::Char('d')),
             ("[v] Mirrors", KeyCode::Char('v')),
+            ("[s] Sync", KeyCode::Char('s')),
+            ("[S] All", KeyCode::Char('S')),
             ("[Esc] Browse", esc),
             ("[q] Quit", KeyCode::Char('q')),
         ],
@@ -1121,6 +1151,8 @@ const HELP: [HelpGroup; 7] = [
         ("c", "Cancel a download"),
         ("d", "Clear finished"),
         ("v", "Mirrors and URLs"),
+        ("s", "Sync with rsync, or retry"),
+        ("S", "Sync all not yet synced"),
     ]),
     ("Mirror Popup", &[("↑/k ↓/j", "Scroll"), ("v / Esc", "Close")]),
     ("Options", &[

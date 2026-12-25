@@ -154,6 +154,10 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Grid results | 12 | Results per grid page, and per batch added by Scroll (6 to 96, `+`/`-`) |
 | List results | 24 | Results per list page (6 to 96, `+`/`-`) |
 | Max grid columns | 8 | The most columns the grid gets (1 to 16, `+`/`-`) |
+| Rsync: Destination | empty | `host:path` or a directory that downloads are pushed to; empty is off. See [Rsync](#rsync) |
+| Sync after download | off | Sync each download as it completes |
+| Delete local after sync | off | Pass `--remove-source-files`, and remove emptied folders |
+| Extra arguments | empty | More `rsync` arguments, quoted as for a shell |
 | Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 
 | Key or mouse | Action |
@@ -181,6 +185,22 @@ Settings are saved to `$XDG_CONFIG_HOME/rustcomic/config.toml`, or `~/.config/ru
 3. Built-in defaults
 
 A broken file is reported and ignored. Saving over it keeps a copy as `config.toml.bak`.
+
+### Rsync
+
+Finished downloads can be pushed to another machine, or to another or mounted directory, with the system `rsync`, which has to be installed. Set **Destination** in Options (`rsync_destination` in `config.toml`), such as `server:/mnt/comics` or `user@host:/comics/`. Then press `s` on a completed download in Downloads, `S` for all that are not yet synced, or turn on **Sync after download**.
+
+```toml
+rsync_destination = "server:/mnt/comics"
+rsync_auto_sync = true
+rsync_delete_local = false
+rsync_extra_args = '--bwlimit=2000'
+```
+
+- The path under the download directory is kept, so `Void Rivals (2023)/issue.cbz` arrives under that folder. The command is `rsync -aR`, run in the download directory.
+- One `rsync` runs at a time. Quitting stops it; queued syncs are not kept.
+- SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
+- With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
 
 ### Mirrors and fallback
 
@@ -295,6 +315,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `c` | Cancel download or unpacking |
 | | `d` | Clear finished downloads |
 | | `v` | Mirrors and URLs (`v` or `Esc` closes) |
+| | `s` / `S` | Sync with rsync (or retry) / sync all not yet synced |
 | Options | `↑`/`k` `↓`/`j` | Move |
 | | `Space` / `Enter` | Toggle or edit |
 | | `d`, `+`/`-` | Change a search filter |
@@ -323,7 +344,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 
@@ -339,6 +360,7 @@ While drawing, `ui.rs` records the screen area of everything clickable. `app.rs`
 | Zip | `zip` | Unpacking comic packs, writing `.cbz` |
 | Settings | `serde`, `toml` | Saved defaults |
 | ComicVine | `serde_json` | Reading API answers |
+| Rsync arguments | `shlex` | Splitting them as a shell would |
 | HTML | `scraper` | HTML parsing (CSS selectors) |
 | CLI | `clap` | Argument parsing |
 | Errors | `anyhow` | Error handling |

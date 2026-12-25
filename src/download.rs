@@ -3,6 +3,7 @@ use crate::comicinfo;
 use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence};
 use crate::config::AppConfig;
 use crate::naming::{self, safe_filename};
+use crate::rsync::SyncState;
 use crate::scraper::{self, DownloadMirror, SourceType};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -108,6 +109,7 @@ pub struct DownloadTask {
     pub bytes_downloaded: u64,
     pub total_bytes: u64,
     pub error: Option<String>,
+    pub sync: SyncState,
     pub options: DownloadOptions,
 }
 
@@ -124,6 +126,7 @@ impl DownloadTask {
             bytes_downloaded: 0,
             total_bytes: 0,
             error: None,
+            sync: SyncState::None,
             options: DownloadOptions::default(),
         }
     }
@@ -187,6 +190,8 @@ pub struct Saved {
     pub files: Option<usize>,
     /// Why a `.cbr` was not converted
     pub note: Option<String>,
+    /// The files of this download, for syncing
+    pub paths: Vec<PathBuf>,
 }
 
 /// How one attempt on a mirror ended
@@ -419,9 +424,10 @@ async fn try_mirror(
                 report(DownloadEvent::Extracting { size });
             }
             match place(dest, title, options, staging, xml, cancel).await? {
-                Ok(archive::Placed { folder, extracted, note, .. }) => {
+                Ok(archive::Placed { folder, extracted, note, files, .. }) => {
+                    let paths = files.iter().map(|f| folder.join(f)).collect();
                     let note = note.or(warning);
-                    Ok(Attempt::Saved(Saved { size, folder, files: extracted, note }))
+                    Ok(Attempt::Saved(Saved { size, folder, files: extracted, note, paths }))
                 }
                 Err(archive::Failure::Cancelled) => Ok(Attempt::Cancelled),
                 Err(archive::Failure::Invalid(reason)) => Ok(Attempt::Failed(Failure { reason, browser_url })),

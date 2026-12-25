@@ -81,6 +81,8 @@ pub struct Placed {
     pub note: Option<String>,
     /// The name of the comic in `folder`, when the download was a single file
     pub book: Option<std::ffi::OsString>,
+    /// The files this download put into `folder`, relative to it
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -294,7 +296,7 @@ fn pack(dir: &Path, to: &Path, cancelled: &impl Fn() -> bool) -> Result<Option<S
 fn move_into(file: &Path, folder: &Path, name: &Path) -> Result<Placed, Failure> {
     fs::create_dir_all(folder)?;
     fs::rename(file, folder.join(name))?;
-    Ok(Placed { folder: folder.to_path_buf(), extracted: None, note: None, book: Some(name.into()) })
+    Ok(Placed { folder: folder.to_path_buf(), extracted: None, note: None, book: Some(name.into()), files: vec![name.into()] })
 }
 
 fn unpack(
@@ -352,13 +354,19 @@ fn unpack(
     fs::create_dir(&staging)?;
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
         .and_then(|()| convert_all(&staging, rules, limit, cancelled))
-        .and_then(|note| Ok(merge(&staging, folder).map(|()| note)?));
+        .and_then(|note| {
+            // Listed before the merge, as `folder` may hold other files
+            let files = files_under(&staging)?;
+            let files: Vec<PathBuf> = files.iter().filter_map(|f| Some(f.strip_prefix(&staging).ok()?.into())).collect();
+            merge(&staging, folder)?;
+            Ok((note, files))
+        });
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
-    let note = unpacked?;
+    let (note, files) = unpacked?;
     // The comics are in place, so a zip that cannot be removed is no failure
     let _ = fs::remove_file(file);
-    Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None })
+    Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None, files })
 }
 
 /// Convert every `.cbr` of a pack, if asked. Returns why the first one was kept.
@@ -570,6 +578,8 @@ pub mod tests {
         fs::write(dir.join("Pack/old.cbz"), "0").unwrap();
 
         let placed = put(&file, "Pack", RULES, || false).unwrap();
+        // Only the pack's own files, which are all that a sync may send or remove
+        assert_eq!(placed.files, [PathBuf::from("One.cbz"), PathBuf::from("extra/Two.cbr")]);
         assert_eq!((placed.folder, placed.extracted), (dir.join("Pack"), Some(2)));
         assert_eq!(names(&dir), ["Pack/One.cbz", "Pack/extra/Two.cbr", "Pack/old.cbz"]);
         fs::remove_dir_all(root).unwrap();

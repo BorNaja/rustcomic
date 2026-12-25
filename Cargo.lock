@@ -1668,6 +1668,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "shlex",
  "tokio",
  "toml",
  "unicode-width 0.2.0",

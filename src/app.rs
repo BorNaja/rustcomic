@@ -1,3 +1,4 @@
+use crate::rsync::{self, SyncState};
 use crate::archive::Extractor;
 use crate::comicvine::{self, ComicVine, ComicVineMatch};
 use crate::config::{self, AppConfig};
@@ -55,6 +56,11 @@ pub(crate) enum Message {
     Download {
         id: u64,
         event: DownloadEvent,
+    },
+    /// How the rsync of a download ended
+    Synced {
+        id: u64,
+        result: Result<(), String>,
     },
 }
 
@@ -158,11 +164,15 @@ pub enum OptionItem {
     ComicVine,
     ComicVineKey,
     EmbedComicInfo,
+    RsyncDestination,
+    RsyncAutoSync,
+    RsyncDeleteLocal,
+    RsyncExtraArgs,
 }
 
 impl OptionItem {
-    /// In the order shown: the search filters, downloads and organization, then display, then experiments
-    pub const ALL: [OptionItem; 17] = [
+    /// In the order shown: the search filters, downloads and organization, then display, experiments and rsync
+    pub const ALL: [OptionItem; 21] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -180,6 +190,10 @@ impl OptionItem {
         Self::ComicVine,
         Self::ComicVineKey,
         Self::EmbedComicInfo,
+        Self::RsyncDestination,
+        Self::RsyncAutoSync,
+        Self::RsyncDeleteLocal,
+        Self::RsyncExtraArgs,
     ];
 
     /// The setting behind a number changed in steps, with its bounds
@@ -204,6 +218,8 @@ impl OptionItem {
             Self::UseLocalStaging => Some(&mut config.use_local_staging),
             Self::ComicVine => Some(&mut config.comicvine_enabled),
             Self::EmbedComicInfo => Some(&mut config.embed_comicinfo_xml),
+            Self::RsyncAutoSync => Some(&mut config.rsync_auto_sync),
+            Self::RsyncDeleteLocal => Some(&mut config.rsync_delete_local),
             _ => None,
         }
     }
@@ -214,6 +230,8 @@ impl OptionItem {
             Self::OutputDir => Some(&mut config.output_dir),
             Self::StagingDir => Some(&mut config.staging_dir),
             Self::ComicVineKey => Some(&mut config.comicvine_api_key),
+            Self::RsyncDestination => Some(&mut config.rsync_destination),
+            Self::RsyncExtraArgs => Some(&mut config.rsync_extra_args),
             _ => None,
         }
     }
@@ -368,6 +386,8 @@ pub struct App {
     pub(crate) sender: mpsc::UnboundedSender<Message>,
     search: Option<JoinHandle<()>>,
     active_download: Option<ActiveDownload>,
+    /// The one rsync that is running; the others wait as `Queued`
+    active_sync: Option<JoinHandle<()>>,
     /// Last id given to a search or download
     last_id: u64,
     search_id: u64,
@@ -451,6 +471,7 @@ impl App {
             sender,
             search: None,
             active_download: None,
+            active_sync: None,
             last_id: 0,
             search_id: 0,
         })
@@ -502,6 +523,7 @@ impl App {
             // Only after a draw is the view of an "Auto" setting known
             changed |= self.sync_page();
             self.update_downloads();
+            changed |= self.update_syncs();
         }
         Ok(())
     }
@@ -881,7 +903,14 @@ impl App {
         let InputFocus::OptionEdit(edit) = &mut self.input_focus else { return true };
         if let Some(value) = edit.item.text(&mut self.config) {
             // Untouched text stays as written, with its "~"
-            if edit.item == OptionItem::ComicVineKey {
+            use OptionItem::{ComicVineKey, RsyncDestination, RsyncExtraArgs};
+            if matches!(edit.item, ComicVineKey | RsyncDestination | RsyncExtraArgs) {
+                if edit.item == RsyncExtraArgs {
+                    if let Err(why) = rsync::split_args(&edit.text) {
+                        edit.error = Some(why);
+                        return false;
+                    }
+                }
                 *value = edit.text.trim().to_string();
             } else if *value != edit.text {
                 match directory(&edit.text, edit.item == OptionItem::StagingDir) {
@@ -1056,10 +1085,18 @@ impl App {
             KeyCode::Char('d') => {
                 // Remove completed/failed downloads
                 use DownloadStatus::{Downloading, Extracting, Pending};
-                self.downloads.retain(|t| matches!(t.status, Pending | Downloading | Extracting));
+                self.downloads.retain(|t| {
+                    matches!(t.status, Pending | Downloading | Extracting)
+                        || matches!(t.sync, SyncState::Queued | SyncState::Syncing)
+                });
                 let last = self.downloads.len().saturating_sub(1);
                 self.downloads_state.select(Some(selected(&self.downloads_state).min(last)));
             }
+            KeyCode::Char('s') => {
+                let index = selected(&self.downloads_state);
+                self.queue_syncs(index..index.saturating_add(1));
+            }
+            KeyCode::Char('S') => self.queue_syncs(0..self.downloads.len()),
             KeyCode::Char('v') => {
                 // View the URLs of the selected download
                 if selected(&self.downloads_state) < self.downloads.len() {
@@ -1221,6 +1258,7 @@ impl App {
                 }
             }
             Message::Download { id, event } => self.handle_download_event(id, event),
+            Message::Synced { id, result } => self.finish_sync(id, result),
             Message::Details { url, result } => self.show_details(url, result),
             Message::Vine { url, result } => self.show_vine(url, result),
         }
@@ -1338,6 +1376,9 @@ impl App {
                 task.total_bytes = saved.size;
                 task.error = saved.note.clone();
                 task.saved = Some(saved);
+                if self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty() {
+                    task.sync = SyncState::Queued;
+                }
             }
             DownloadEvent::Finished(Ok(Outcome::LinksSaved(path))) => {
                 task.status = DownloadStatus::LinksSaved;
@@ -1360,9 +1401,66 @@ impl App {
         }
     }
 
+    /// Queue the completed downloads in `range` that are neither synced nor on their way
+    fn queue_syncs(&mut self, range: std::ops::Range<usize>) {
+        if self.config.rsync_destination.trim().is_empty() {
+            self.error_message = Some("Set an rsync destination in Options first".into());
+            return;
+        }
+        for (index, task) in self.downloads.iter_mut().enumerate() {
+            if range.contains(&index)
+                && task.status == DownloadStatus::Completed
+                && matches!(task.sync, SyncState::None | SyncState::Failed(_))
+            {
+                task.sync = SyncState::Queued;
+            }
+        }
+    }
+
+    /// Start the next queued rsync if none is running. Returns whether one started.
+    pub(crate) fn update_syncs(&mut self) -> bool {
+        if self.active_sync.is_some() {
+            return false;
+        }
+        let Some(task) = self.downloads.iter_mut().find(|t| t.sync == SyncState::Queued) else {
+            return false;
+        };
+        let Some(saved) = &task.saved else {
+            return false;
+        };
+        task.sync = SyncState::Syncing;
+        let (id, files, sender) = (task.id, saved.paths.clone(), self.sender.clone());
+        let config = self.config.clone();
+        // The download root, unless this one was saved somewhere else
+        let mut root = config.output_path();
+        if !files.iter().all(|f| f.starts_with(&root)) {
+            root = task.options.config.output_path();
+        }
+        self.active_sync = Some(tokio::spawn(async move {
+            let result = rsync::sync(&config, &root, &files).await;
+            // Fails only when the app is quitting
+            let _ = sender.send(Message::Synced { id, result });
+        }));
+        true
+    }
+
+    fn finish_sync(&mut self, id: u64, result: Result<(), String>) {
+        self.active_sync = None;
+        if let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) {
+            task.sync = match result {
+                Ok(()) => SyncState::Synced,
+                Err(why) => SyncState::Failed(why),
+            };
+        }
+    }
+
     /// Stop background tasks, giving a download time to remove its partial file
     async fn shutdown(&mut self) {
         self.cancel_search();
+        // Kills the rsync
+        if let Some(sync) = self.active_sync.take() {
+            sync.abort();
+        }
         if let Some(active) = self.active_download.take() {
             drop(active.cancel);
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, active.handle).await;
@@ -2056,11 +2154,53 @@ mod tests {
         assert_eq!(status(&a), [Extracting]);
         a.active_tab = ActiveTab::Downloads;
         assert!(screen(&mut a).contains("[Extracting...]"));
-        let saved = Saved { size: 5, folder: "/d/Pack".into(), files: Some(5), note: None };
+        let saved = Saved { size: 5, folder: "/d/Pack".into(), files: Some(5), note: None, paths: Vec::new() };
         a.handle_download_event(3, DownloadEvent::Finished(Ok(Outcome::Saved(saved))));
         assert_eq!(status(&a), [Completed]);
         let shown = screen(&mut a);
         assert!(shown.contains("[Completed (5 files)]") && shown.contains("/d/Pack"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn downloads_are_queued_for_rsync() {
+        use DownloadStatus::Completed;
+        let mut a = App::new(Args::parse_from(["x"]), None).unwrap();
+        for id in 1..=2 {
+            a.queue(format!("Comic {id}"), "u".into(), "/d".into());
+        }
+        let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+        let finish = |a: &mut App, id| {
+            let paths = vec!["/d/Comic/c.cbz".into()];
+            let saved = Saved { size: 1, folder: "/d/Comic".into(), files: None, note: None, paths };
+            a.handle_download_event(id, DownloadEvent::Finished(Ok(Outcome::Saved(saved))));
+        };
+        let syncs = |a: &App| a.downloads.iter().map(|t| t.sync.clone()).collect::<Vec<_>>();
+        a.active_tab = ActiveTab::Downloads;
+        a.downloads_state.select(Some(0));
+        let press = |a: &mut App, c| a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+
+        // Off without a destination, automatic or not
+        a.config.rsync_auto_sync = true;
+        finish(&mut a, ids[0]);
+        press(&mut a, 's');
+        assert!(a.error_message.take().is_some());
+        assert_eq!(syncs(&a), [SyncState::None, SyncState::None]);
+
+        a.config.rsync_destination = "host:/c".into();
+        finish(&mut a, ids[1]);
+        assert_eq!(syncs(&a), [SyncState::None, SyncState::Queued]);
+        press(&mut a, 's');
+        assert_eq!(syncs(&a), [SyncState::Queued, SyncState::Queued]);
+
+        a.downloads[0].sync = SyncState::Synced;
+        a.downloads[1].sync = SyncState::Failed("no route".into());
+        assert!(a.downloads.iter().all(|t| t.status == Completed));
+        assert!(screen(&mut a).contains("Sync failed: no route"));
+        press(&mut a, 'S');
+        assert_eq!(syncs(&a), [SyncState::Synced, SyncState::Queued]);
+        // Clearing keeps what has yet to be synced
+        press(&mut a, 'd');
+        assert_eq!(syncs(&a), [SyncState::Queued]);
     }
 
     fn screen(app: &mut App) -> String {
@@ -2092,7 +2232,7 @@ mod tests {
     #[test]
     fn every_toggle_flips_by_key_and_click() {
         let toggles = OptionItem::ALL.into_iter().filter(|i| i.flag(&mut AppConfig::default()).is_some());
-        assert_eq!(toggles.clone().count(), 7);
+        assert_eq!(toggles.clone().count(), 9);
         for item in toggles {
             let mut a = options(&[]);
             let start = flag(&mut a, item);
@@ -2124,7 +2264,7 @@ mod tests {
         }
         keys(&mut a, &[KeyCode::Down, KeyCode::Char('j')]);
         assert_eq!(a.options_cursor, last);
-        keys(&mut a, &[KeyCode::Char('k'); 20]);
+        keys(&mut a, &[KeyCode::Char('k'); OptionItem::ALL.len()]);
         draw(&mut a, 40, 12);
         assert_eq!((a.options_cursor, a.options_state.offset()), (0, 0));
         place(&a, Target::Option(0));
