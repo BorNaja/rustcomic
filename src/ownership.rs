@@ -1,7 +1,7 @@
 //! Whether a GetComics post is already owned: in the Komga library, or else in
 //! the download history. It only informs, so when in doubt the answer is no.
 
-use crate::comicvine;
+use crate::comicvine::{self, BRACKETS, YEAR};
 use crate::history::{Entry, State};
 use crate::naming;
 use regex::Regex;
@@ -36,13 +36,10 @@ struct Comic {
     year: Option<u32>,
 }
 
-static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[{][^)\]}]*[)\]}]").unwrap());
-static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(((?:19|20)\d\d)[^)]*\)").unwrap());
 static VOLUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:volume|vol\.?|v)\s*0*(\d+)\b").unwrap());
 static RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#\s*(\d+)\s*[-–]\s*#?(\d+)").unwrap());
-static COLLECTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(tpb|hc|omnibus|compendium|collection|collected|pack|deluxe)\b").unwrap()
-});
+static COLLECTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(tpb|hc|omnibus|compendium|collection|collected|pack|deluxe)\b").unwrap());
 
 /// Lower case words, without punctuation or a leading "the"
 pub fn normalize(name: &str) -> String {
@@ -88,8 +85,7 @@ fn parse(title: &str) -> Option<Comic> {
             Item::Edition(edition(title) + if range.is_some() { " pack" } else { "" })
         }
     };
-    let year = YEAR.captures_iter(title).last().and_then(|c| c[1].parse().ok());
-    (!series.is_empty()).then_some(Comic { series, item, year })
+    (!series.is_empty()).then_some(Comic { series, item, year: parsed.year })
 }
 
 pub struct Series {
@@ -115,8 +111,7 @@ impl Book {
     fn collected(&self) -> bool {
         let texts = [&self.name, &self.title];
         let volume = |t: &str| VOLUME.captures(t).is_some_and(|c| number(&c[1]) == number(&self.number));
-        texts.iter().any(|t| COLLECTED.is_match(t))
-            || (!texts.iter().any(|t| t.contains('#')) && texts.iter().any(|t| volume(t)))
+        texts.iter().any(|t| COLLECTED.is_match(t)) || (!texts.iter().any(|t| t.contains('#')) && texts.iter().any(|t| volume(t)))
     }
 }
 
@@ -212,8 +207,7 @@ impl Library {
             for book in &shelf.books {
                 let named = edition(&book.title) == name || edition(&book.name) == name;
                 // As in "Saga Omnibus", book 1, for "Saga Omnibus Vol. 1"
-                let filed = COLLECTED.is_match(&shelf.key)
-                    && name == format!("{} vol {}", shelf.key, number(&book.number));
+                let filed = COLLECTED.is_match(&shelf.key) && name == format!("{} vol {}", shelf.key, number(&book.number));
                 let years = match (wanted.year, book.year) {
                     (Some(wanted), Some(released)) => wanted.abs_diff(released) <= 1,
                     (Some(wanted), None) => shelf.start.is_some_and(|start| start == wanted),
@@ -322,7 +316,10 @@ mod tests {
         assert_eq!(normalize("The Amazing Spider-Man: Blue"), "amazing spider man blue");
         assert_eq!(normalize("Marvel's  Cloak & Dagger"), "marvels cloak and dagger");
         assert_eq!(edition("Saga Volume 02 (TPB) (2013)"), "saga vol 2");
-        assert_eq!((number("001"), number("1.0"), number("0"), number("0.5")), ("1".into(), "1".into(), "0".into(), "0.5".into()));
+        assert_eq!(
+            (number("001"), number("1.0"), number("0"), number("0.5")),
+            ("1".into(), "1".into(), "0".into(), "0.5".into())
+        );
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1_798_243_200), "2026-12-26");
     }

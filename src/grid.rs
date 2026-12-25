@@ -31,8 +31,7 @@ pub fn step(cursor: usize, len: usize, columns: usize, step: Step) -> usize {
 
 /// The first row to show, moved from `top` no more than needed to show `row`
 pub fn scroll(top: usize, row: usize, rows: usize, visible_rows: usize) -> usize {
-    top.clamp((row + 1).saturating_sub(visible_rows), row)
-        .min(rows.saturating_sub(visible_rows))
+    top.clamp((row + 1).saturating_sub(visible_rows), row).min(rows.saturating_sub(visible_rows))
 }
 
 #[cfg(test)]

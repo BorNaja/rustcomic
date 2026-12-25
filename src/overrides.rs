@@ -3,12 +3,9 @@
 use crate::comicvine::{ComicVineMatch, ParsedTitle};
 use crate::config;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,13 +17,6 @@ struct Override {
     name: String,
     start_year: Option<u32>,
     publisher: Option<String>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Contents {
-    schema_version: u32,
-    items: Vec<Override>,
 }
 
 /// Without a path, the choices last as long as the session
@@ -49,33 +39,14 @@ fn position(items: &[Override], parsed: &ParsedTitle) -> Option<usize> {
     of(parsed.year).or_else(|| of(None))
 }
 
-/// The entries of the file. A broken file is moved aside, with a warning; an
-/// error means the file must not be written over.
-fn read(path: &PathBuf) -> Result<(Vec<Override>, Option<String>), String> {
-    let name = config::short(path);
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
-        Err(e) => return Err(format!("{name}: {e}")),
-    };
-    match serde_json::from_slice::<Contents>(&bytes) {
-        Ok(contents) if contents.schema_version <= SCHEMA_VERSION => Ok((contents.items, None)),
-        Ok(_) => Err(format!("{name}: written by a newer version")),
-        Err(e) => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            let backup = path.with_extension(format!("corrupt-{now}.json"));
-            fs::rename(path, &backup).map_err(|e| format!("{name} is broken, and cannot be moved aside: {e}"))?;
-            Ok((Vec::new(), Some(format!("{name} was broken ({e}); kept as {}", config::short(&backup)))))
-        }
-    }
+/// The entries of the file, as [`config::read_items`] has them
+fn read(path: &Path) -> Result<(Vec<Override>, Option<String>), String> {
+    config::read_items(path).map_err(|why| format!("{}: {why}", config::short(path)))
 }
 
 /// Wait for a turn to change the file, which lasts until the result is dropped
 fn lock(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    let file = config::lock_file(path)?;
     match file.lock() {
         // Not every file system can lock; going on without is better than losing the choice
         Err(e) if e.kind() != io::ErrorKind::Unsupported => Err(e),
@@ -139,12 +110,8 @@ impl Overrides {
         let _turn = lock(path).map_err(|e| format!("Match not saved, {}: {e}", config::short(path)))?;
         let (mut items, _) = read(path).map_err(|why| format!("Match not saved, {why}"))?;
         apply(&mut items);
-        let contents = Contents { schema_version: SCHEMA_VERSION, items };
-        let written = serde_json::to_vec_pretty(&contents)
-            .map_err(io::Error::from)
-            .and_then(|bytes| config::write_atomic(path, &bytes));
-        written.map_err(|e| format!("Match not saved, {}: {e}", config::short(path)))?;
-        self.items = contents.items;
+        config::write_items(path, &items).map_err(|e| format!("Match not saved, {}: {e}", config::short(path)))?;
+        self.items = items;
         Ok(())
     }
 }
@@ -154,6 +121,7 @@ mod tests {
     use super::*;
     use crate::comicvine::parse_title;
     use crate::download::tests::temp_dir;
+    use std::fs;
 
     fn volume(id: u64) -> ComicVineMatch {
         ComicVineMatch {

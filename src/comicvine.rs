@@ -31,16 +31,13 @@ pub struct ParsedTitle {
     pub issue: Option<String>,
     pub volume: Option<u32>,
     pub year: Option<u32>,
-    pub is_collection: bool,
 }
 
-static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(((?:19|20)\d\d)[^)]*\)").unwrap());
+/// "(2012)" or "(2005-2006)", of which the first year counts
+pub static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(((?:19|20)\d\d)[^)]*\)").unwrap());
 static ISSUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#\s*(\d+(?:\.\d+)?)(\s*[-–]\s*#?\d)?").unwrap());
 static VOLUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:vol\.?|volume|v)\s*(\d+)\b").unwrap());
-static COLLECTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(tpb|hc|omnibus|compendium|collection|collected|pack|deluxe|vol\.?|volume)\b").unwrap()
-});
-static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[{][^)\]}]*[)\]}]").unwrap());
+pub static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[{][^)\]}]*[)\]}]").unwrap());
 static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(#|\b(vol\.?|volume|v)\s*\d+\b).*$").unwrap());
 static BREAKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</(p|li|h\d|tr)>|<br\s*/?>").unwrap());
 
@@ -58,16 +55,12 @@ pub fn parse_title(title: &str) -> ParsedTitle {
         issue: issue.filter(|_| !range).map(|c| c[1].to_string()),
         volume: VOLUME.captures(title).and_then(|c| c[1].parse().ok()),
         year: YEAR.captures_iter(title).last().and_then(|c| c[1].parse().ok()),
-        is_collection: range || COLLECTION.is_match(title),
     }
 }
 
 /// The publisher a comic page is filed under, from its URL
 pub fn publisher_hint(page_url: &str) -> Option<&'static str> {
-    [("/marvel/", "marvel"), ("/dc/", "dc comics")]
-        .into_iter()
-        .find(|(path, _)| page_url.contains(path))
-        .map(|(_, name)| name)
+    [("/marvel/", "marvel"), ("/dc/", "dc comics")].into_iter().find(|(path, _)| page_url.contains(path)).map(|(_, name)| name)
 }
 
 /// A ComicVine volume that may be the comic
@@ -123,11 +116,7 @@ pub struct MergedMetadata {
 }
 
 fn words(name: &str) -> HashSet<String> {
-    name.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && *w != "the")
-        .map(String::from)
-        .collect()
+    name.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && *w != "the").map(String::from).collect()
 }
 
 /// From 0 to 1: the title counts most, then the start year, then the publisher.
@@ -427,15 +416,12 @@ pub mod tests {
     fn parses_titles() {
         let parsed = |t| {
             let p = parse_title(t);
-            (p.series, p.issue, p.volume, p.year, p.is_collection)
+            (p.series, p.issue, p.volume, p.year)
         };
         let s = String::from;
-        assert_eq!(parsed("Saga #3 (2012)"), (s("Saga"), Some(s("3")), None, Some(2012), false));
-        assert_eq!(
-            parsed("Venom Vol. 1 – Behind the Masque (TPB) (2026)"),
-            (s("Venom"), None, Some(1), Some(2026), true)
-        );
-        assert_eq!(parsed("Dark Detective #1 – 6 (2005)"), (s("Dark Detective"), None, None, Some(2005), true));
+        assert_eq!(parsed("Saga #3 (2012)"), (s("Saga"), Some(s("3")), None, Some(2012)));
+        assert_eq!(parsed("Venom Vol. 1 – Behind the Masque (TPB) (2026)"), (s("Venom"), None, Some(1), Some(2026)));
+        assert_eq!(parsed("Dark Detective #1 – 6 (2005)"), (s("Dark Detective"), None, None, Some(2005)));
     }
 
     #[test]
@@ -459,7 +445,10 @@ pub mod tests {
         let meta = vine.metadata(&parsed, &matches[0]).await.unwrap();
         assert!(started.elapsed() >= INTERVAL * 2, "not rate limited");
         assert_eq!(meta.summary, "Marko & Alana run.\nAgain");
-        assert_eq!((meta.writers, meta.pencillers, meta.cover_artists), (vec!["BKV".into()], vec!["Fiona".into()], vec!["Fiona".into()]));
+        assert_eq!(
+            (meta.writers, meta.pencillers, meta.cover_artists),
+            (vec!["BKV".into()], vec!["Fiona".into()], vec!["Fiona".into()])
+        );
         let sent = requests.lock().unwrap().clone();
         assert_eq!(sent.len(), 3);
         assert!(sent[0].contains(&format!("user-agent: {AGENT}")) && sent[0].contains("format=json"));
@@ -490,14 +479,22 @@ pub mod tests {
     #[tokio::test]
     async fn parses_the_top_five_candidates() {
         let volumes: Vec<String> = (1..=7)
-            .map(|i| format!(r#"{{"id":{i},"name":"Saga","start_year":"{}","publisher":{{"name":"Image"}},"count_of_issues":{i}0}}"#, 2000 + i))
+            .map(|i| {
+                format!(
+                    r#"{{"id":{i},"name":"Saga","start_year":"{}","publisher":{{"name":"Image"}},"count_of_issues":{i}0}}"#,
+                    2000 + i
+                )
+            })
             .collect();
         let (vine, _) = mock_search("200 OK", format!("[{}]", volumes.join(","))).await;
         let found = vine.ranked(&parse_title("Saga (2007)"), None).await.unwrap();
         let ids: Vec<u64> = found.iter().map(|m| m.volume_id).collect();
         assert_eq!(ids, [7, 6, 5, 4, 3]);
         let top = &found[0];
-        assert_eq!((top.name.as_str(), top.start_year, top.publisher.as_deref(), top.issue_count), ("Saga", Some(2007), Some("Image"), 70));
+        assert_eq!(
+            (top.name.as_str(), top.start_year, top.publisher.as_deref(), top.issue_count),
+            ("Saga", Some(2007), Some("Image"), 70)
+        );
     }
 
     #[tokio::test]

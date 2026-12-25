@@ -385,7 +385,12 @@ mod tests {
 
     fn draw(covers: &mut Covers, (width, height): (u16, u16), url: &str) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| { let area = f.area(); covers.draw(f.buffer_mut(), &card(area, url), &[]) }).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                covers.draw(f.buffer_mut(), &card(area, url), &[])
+            })
+            .unwrap();
         terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
     }
 
@@ -414,7 +419,9 @@ mod tests {
             let screen = settle(&mut covers, size, &url).await;
             // The image is one color, so what fills its cells depends on ratatui-image
             assert!(!screen.contains("[No Cover]"));
-            assert!(matches!(&covers.cache[&key(&url)], Cover::Ready(p) if p.needs_resize(&RESIZE, Rect::new(0, 0, size.0, size.1)).is_none()));
+            assert!(
+                matches!(&covers.cache[&key(&url)], Cover::Ready(p) if p.needs_resize(&RESIZE, Rect::new(0, 0, size.0, size.1)).is_none())
+            );
         }
     }
 
@@ -548,7 +555,10 @@ mod tests {
         // The card shows left of the popup, in every row of its image
         let rows = (0..14).filter(|&y| (0..12).any(|x| next[(x, y)].symbol().contains(kitty::PLACEHOLDER)));
         assert_eq!(rows.count(), 14);
-        assert!(above[0].intersection(grid.area).positions().all(|p| !next[p].skip && !next[p].symbol().contains(kitty::PLACEHOLDER)));
+        assert!(above[0]
+            .intersection(grid.area)
+            .positions()
+            .all(|p| !next[p].skip && !next[p].symbol().contains(kitty::PLACEHOLDER)));
     }
 
     /// The random ids of many covers include both halves of the top byte

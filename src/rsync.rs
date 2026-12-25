@@ -56,9 +56,7 @@ pub fn split_args(extra: &str) -> Result<Vec<String>, String> {
 fn sets_shell(arg: &str) -> bool {
     match arg.strip_prefix("--") {
         Some(long) => long == "rsh" || long.starts_with("rsh="),
-        None => arg
-            .strip_prefix('-')
-            .is_some_and(|short| short.chars().take_while(char::is_ascii_alphabetic).any(|c| c == 'e')),
+        None => arg.strip_prefix('-').is_some_and(|short| short.chars().take_while(char::is_ascii_alphabetic).any(|c| c == 'e')),
     }
 }
 
@@ -114,7 +112,7 @@ fn reason(stderr: &str) -> Option<&str> {
 }
 
 async fn run(mut command: Command) -> Result<(), String> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     let output = command.output().await.map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "rsync is not installed".to_string(),
         _ => format!("Cannot run rsync: {e}"),

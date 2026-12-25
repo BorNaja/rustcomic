@@ -1,21 +1,19 @@
 use crate::app::{ActiveTab, App, InputFocus, LayoutAreas, Modal, OptionItem, Target, ViewMode};
+use crate::comicvine::{self, MergedMetadata};
 use crate::config::{self, NotifyMode, PageFormat};
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
+use crate::grid;
+use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineState};
+use crate::ownership::Source;
 use crate::peek::{self, Peek};
 use crate::rsync::SyncState;
-use crate::grid;
-use crate::comicvine::{self, MergedMetadata};
-use crate::ownership::Source;
-use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineState};
 use crate::scraper::{ComicDetails, FeedSource, SourceType};
 use crossterm::event::KeyCode;
 use ratatui::{
     layout::{Constraint, Direction, Flex, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
-    },
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 use ratatui_image::ResizeEncodeRender;
@@ -142,12 +140,8 @@ fn draw_header(f: &mut Frame, app: &mut App, mut area: Rect) {
 /// The feeds and the search bar, over the results
 fn draw_browse(f: &mut Frame, app: &mut App, area: Rect) {
     let wide = area.width >= WIDE;
-    let [mut feeds, search, results] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(if wide { 0 } else { 1 }),
-        Constraint::Min(0),
-    ])
-    .areas(area);
+    let [mut feeds, search, results] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(if wide { 0 } else { 1 }), Constraint::Min(0)]).areas(area);
     draw_feeds(f, app, &mut feeds);
     take_left(&mut feeds, 1);
     draw_search_bar(f, app, if wide { feeds } else { search });
@@ -193,15 +187,7 @@ fn draw_search_bar(f: &mut Frame, app: &mut App, mut area: Rect) {
 }
 
 /// A line of text with its cursor, scrolled to keep the cursor in view
-fn draw_input(
-    f: &mut Frame,
-    areas: &mut LayoutAreas,
-    area: Rect,
-    text: &str,
-    cursor: usize,
-    popup: bool,
-    target: Target,
-) {
+fn draw_input(f: &mut Frame, areas: &mut LayoutAreas, area: Rect, text: &str, cursor: usize, popup: bool, target: Target) {
     if area.is_empty() {
         return;
     }
@@ -222,8 +208,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
         9.. => 3,
         _ => 1,
     };
-    let [list_area, hint_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(hint_height)]).areas(area);
+    let [list_area, hint_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(hint_height)]).areas(area);
 
     let item = OptionItem::ALL[app.options_cursor];
     // The option of each row of the list; a heading has none
@@ -431,7 +416,9 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::GroupBySeries => "Save to <output>/<series>/, not /<file name>/. A series folder replaces it.".into(),
         OptionItem::SeriesFolders => "Save to <output>/<Title (Year)>/, named by ComicVine. No double nesting.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
-        OptionItem::ParallelDownloads => "How many comics download at once, 1 to 5. rsync stays one at a time. +/- changes.".into(),
+        OptionItem::ParallelDownloads => {
+            "How many comics download at once, 1 to 5. rsync stays one at a time. +/- changes.".into()
+        }
         OptionItem::VerifyArchives => "Decode every page of each .cbz. A bad one fails the download, which is not synced.".into(),
         OptionItem::StripJunk => "Remove __MACOSX, Thumbs.db, .DS_Store, desktop.ini and empty files from .cbz.".into(),
         OptionItem::OptimizeImages => "Resize and re-encode the pages of downloaded .cbz files. Lossy; off by default.".into(),
@@ -491,11 +478,7 @@ fn filters(app: &App) -> String {
 }
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
-    app.view_mode = app.wanted_view().unwrap_or(if f.area().width >= MIN_GRID_WIDTH {
-        ViewMode::Grid
-    } else {
-        ViewMode::List
-    });
+    app.view_mode = app.wanted_view().unwrap_or(if f.area().width >= MIN_GRID_WIDTH { ViewMode::Grid } else { ViewMode::List });
     app.areas.viewport = area;
 
     if app.comics.is_empty() && (app.is_loading || app.status_message.is_empty()) {
@@ -512,12 +495,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
             format!("No results on this page match the filters{}. {next} for the next page.", filters(app))
         };
         let no_results = Paragraph::new(text)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" No Results ")
-                    .border_style(Style::default().fg(Color::Red)),
-            )
+            .block(Block::default().borders(Borders::ALL).title(" No Results ").border_style(Style::default().fg(Color::Red)))
             .wrap(Wrap { trim: false });
         f.render_widget(no_results, area);
         return;
@@ -589,11 +567,7 @@ fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
             let cursor = app.results_state.selected() == Some(i);
 
             let marker = if cursor { "▶" } else { " " };
-            let (check, check_style) = if selected {
-                ("[✓]", badge())
-            } else {
-                ("[ ]", Style::default().fg(Color::DarkGray))
-            };
+            let (check, check_style) = if selected { ("[✓]", badge()) } else { ("[ ]", Style::default().fg(Color::DarkGray)) };
             let text_style = match (cursor, selected) {
                 (true, _) => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
                 (false, true) => Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
@@ -697,10 +671,7 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
     let borders = if area.height < card.height { Borders::ALL - Borders::BOTTOM } else { Borders::ALL };
     let block = Block::new()
         .borders(borders)
-        .title(Line::from(vec![
-            Span::styled(mark, mark_style),
-            Span::styled(format!(" {} ", index + 1), border),
-        ]))
+        .title(Line::from(vec![Span::styled(mark, mark_style), Span::styled(format!(" {} ", index + 1), border)]))
         .border_type(lines)
         .border_style(border);
     let block = match owned {
@@ -727,24 +698,14 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
 fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
     if app.downloads.is_empty() {
         let no_downloads = Paragraph::new("No active downloads.\n\nFind comics in Browse and press Enter to download them.")
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Downloads ")
-                    .border_style(Style::default().fg(Color::Cyan)),
-            )
+            .block(Block::default().borders(Borders::ALL).title(" Downloads ").border_style(Style::default().fg(Color::Cyan)))
             .wrap(Wrap { trim: false });
         f.render_widget(no_downloads, area);
         return;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
-        .split(area);
+    let chunks =
+        Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(3)]).split(area);
 
     let items: Vec<ListItem> = app
         .downloads
@@ -778,18 +739,10 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let folder = task.saved.as_ref().map_or(String::new(), |s| format!(" {}", s.folder.display()));
 
-            let progress = if task.total_bytes > 0 {
-                format!(" {:.1}%", task.progress_percent())
-            } else {
-                String::new()
-            };
+            let progress = if task.total_bytes > 0 { format!(" {:.1}%", task.progress_percent()) } else { String::new() };
 
             let size_info = if task.total_bytes > 0 {
-                format!(
-                    " {}/{}",
-                    download::format_bytes(task.bytes_downloaded),
-                    download::format_bytes(task.total_bytes)
-                )
+                format!(" {}/{}", download::format_bytes(task.bytes_downloaded), download::format_bytes(task.total_bytes))
             } else if task.bytes_downloaded > 0 {
                 format!(" {}", download::format_bytes(task.bytes_downloaded))
             } else {
@@ -824,12 +777,7 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Downloads ")
-                .border_style(Style::default().fg(Color::Cyan)),
-        );
+        .block(Block::default().borders(Borders::ALL).title(" Downloads ").border_style(Style::default().fg(Color::Cyan)));
 
     f.render_stateful_widget(list, chunks[0], &mut app.downloads_state);
 
@@ -842,11 +790,8 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
     let completed = app.downloads.iter().filter(|t| t.status == DownloadStatus::Completed).count();
     let links = app.downloads.iter().filter(|t| t.status == DownloadStatus::LinksSaved).count();
     let failed = app.downloads.iter().filter(|t| t.status == DownloadStatus::Failed).count();
-    let active = app
-        .downloads
-        .iter()
-        .filter(|t| matches!(t.status, DownloadStatus::Downloading | DownloadStatus::Extracting))
-        .count();
+    let active =
+        app.downloads.iter().filter(|t| matches!(t.status, DownloadStatus::Downloading | DownloadStatus::Extracting)).count();
 
     let summary = Paragraph::new(Line::from(vec![
         Span::styled(" Total: ", Style::default().fg(Color::White)),
@@ -999,8 +944,7 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
-    let [body, _, footer] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
+    let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
 
     // Far enough down to show the cursor
     let end = starts.get(picker.cursor).map_or(0, |(start, len)| start + len);
@@ -1013,11 +957,7 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
     }
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), body);
 
-    let mut buttons = vec![
-        ("[Enter] Use", KeyCode::Enter),
-        ("[x] Auto-match", KeyCode::Char('x')),
-        ("[Esc] Back", KeyCode::Esc),
-    ];
+    let mut buttons = vec![("[Enter] Use", KeyCode::Enter), ("[x] Auto-match", KeyCode::Char('x')), ("[Esc] Back", KeyCode::Esc)];
     if chosen.is_none() {
         buttons.remove(1);
     }
@@ -1037,10 +977,8 @@ fn draw_folder(f: &mut Frame, app: &mut App, area: Rect, prompt: &FolderPrompt) 
         1 => " Download to folder ".to_string(),
         count => format!(" Download {count} comics to folder "),
     };
-    let block = Block::bordered()
-        .title(title)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Black));
+    let block =
+        Block::bordered().title(title).border_style(Style::default().fg(Color::Cyan)).style(Style::default().bg(Color::Black));
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
@@ -1099,12 +1037,9 @@ fn info_lines(
         }
         push("", plain);
     }
-    for (name, value) in [
-        ("Year", &details.year),
-        ("Size", &details.file_size),
-        ("Language", &details.language),
-        ("Format", &details.format),
-    ] {
+    for (name, value) in
+        [("Year", &details.year), ("Size", &details.file_size), ("Language", &details.language), ("Format", &details.format)]
+    {
         if let Some(value) = value {
             push(&format!("{name}: {value}"), plain);
         }
@@ -1380,15 +1315,16 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             ("[q] Quit", KeyCode::Char('q')),
         ],
         (InputFocus::Normal, ActiveTab::Options) => {
-            let mut buttons = vec![
-                ("[Space] Change", KeyCode::Char(' ')),
-                ("[s] Save", KeyCode::Char('s')),
-                ("[r] Reset", KeyCode::Char('r')),
-            ];
+            let mut buttons =
+                vec![("[Space] Change", KeyCode::Char(' ')), ("[s] Save", KeyCode::Char('s')), ("[r] Reset", KeyCode::Char('r'))];
             match OptionItem::ALL[app.options_cursor] {
                 OptionItem::Date => buttons.push(("[d] Next year", KeyCode::Char('d'))),
-                OptionItem::Min | OptionItem::Max | OptionItem::GridResults | OptionItem::ListResults
-                | OptionItem::MaxColumns | OptionItem::ParallelDownloads => {
+                OptionItem::Min
+                | OptionItem::Max
+                | OptionItem::GridResults
+                | OptionItem::ListResults
+                | OptionItem::MaxColumns
+                | OptionItem::ParallelDownloads => {
                     buttons.extend([("[-] Less", KeyCode::Char('-')), ("[+] More", KeyCode::Char('+'))]);
                 }
                 _ => {}
@@ -1403,70 +1339,91 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
 type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
 
 const HELP: [HelpGroup; 8] = [
-    ("Everywhere", &[
-        ("Tab/Shift+Tab", "Next / previous tab"),
-        ("Esc", "Close popup, stop typing, leave search,"),
-        ("", "or go back to Browse, in that order"),
-        ("?", "Show or close this help"),
-        ("q", "Quit"),
-        ("Ctrl+C", "Quit, also while typing"),
-    ]),
-    ("Typing", &[
-        ("←/→", "Move; with Ctrl, or Alt+B/F, by word"),
-        ("Ctrl+A/E", "Start / end of line, as Home / End"),
-        ("Ctrl+W", "Delete word back, as Ctrl/Alt+Backspace"),
-        ("Alt+D", "Delete word forward, as Ctrl+Delete"),
-        ("Ctrl+U/K", "Delete to start / end of line"),
-    ]),
-    ("Browse", &[
-        ("↑/k ↓/j", "Move up / down"),
-        ("←/h →/l", "Move left / right"),
-        ("/", "Type a search; Enter runs it"),
-        ("1 - 5", "Latest, Marvel, DC, Image, Indie"),
-        ("[ ]", "Previous / next feed"),
-        ("n / p", "Next / previous page (list, grid)"),
-        ("v", "List, grid or scroll view"),
-        ("Space", "Select a result"),
-        ("a", "Select all or none"),
-        ("Enter", "Download"),
-        ("D", "Download to a folder"),
-        ("i", "Info: ↑↓ scroll, Enter/D download"),
-        ("R", "Reload the Komga library"),
-        ("m", "Match volume (Info, ComicVine on)"),
-        ("x/Backspace", "Back to auto-match (in the matches)"),
-    ]),
-    ("Downloads", &[
-        ("↑/k ↓/j", "Move up / down"),
-        ("c", "Cancel a download"),
-        ("d", "Clear finished"),
-        ("p", "Page Peek at a finished .cbz"),
-        ("v", "Mirrors and URLs"),
-        ("s", "Sync with rsync, or retry"),
-        ("S", "Sync all not yet synced"),
-    ]),
+    (
+        "Everywhere",
+        &[
+            ("Tab/Shift+Tab", "Next / previous tab"),
+            ("Esc", "Close popup, stop typing, leave search,"),
+            ("", "or go back to Browse, in that order"),
+            ("?", "Show or close this help"),
+            ("q", "Quit"),
+            ("Ctrl+C", "Quit, also while typing"),
+        ],
+    ),
+    (
+        "Typing",
+        &[
+            ("←/→", "Move; with Ctrl, or Alt+B/F, by word"),
+            ("Ctrl+A/E", "Start / end of line, as Home / End"),
+            ("Ctrl+W", "Delete word back, as Ctrl/Alt+Backspace"),
+            ("Alt+D", "Delete word forward, as Ctrl+Delete"),
+            ("Ctrl+U/K", "Delete to start / end of line"),
+        ],
+    ),
+    (
+        "Browse",
+        &[
+            ("↑/k ↓/j", "Move up / down"),
+            ("←/h →/l", "Move left / right"),
+            ("/", "Type a search; Enter runs it"),
+            ("1 - 5", "Latest, Marvel, DC, Image, Indie"),
+            ("[ ]", "Previous / next feed"),
+            ("n / p", "Next / previous page (list, grid)"),
+            ("v", "List, grid or scroll view"),
+            ("Space", "Select a result"),
+            ("a", "Select all or none"),
+            ("Enter", "Download"),
+            ("D", "Download to a folder"),
+            ("i", "Info: ↑↓ scroll, Enter/D download"),
+            ("R", "Reload the Komga library"),
+            ("m", "Match volume (Info, ComicVine on)"),
+            ("x/Backspace", "Back to auto-match (in the matches)"),
+        ],
+    ),
+    (
+        "Downloads",
+        &[
+            ("↑/k ↓/j", "Move up / down"),
+            ("c", "Cancel a download"),
+            ("d", "Clear finished"),
+            ("p", "Page Peek at a finished .cbz"),
+            ("v", "Mirrors and URLs"),
+            ("s", "Sync with rsync, or retry"),
+            ("S", "Sync all not yet synced"),
+        ],
+    ),
     ("Mirror Popup", &[("↑/k ↓/j", "Scroll"), ("v / Esc", "Close")]),
-    ("Page Peek", &[
-        ("h/← l/→", "Previous / next page (or wheel)"),
-        ("g/Home G/End", "First / last page"),
-        ("[ ]", "Previous / next .cbz file"),
-        ("p / q / Esc", "Close"),
-    ]),
-    ("Options", &[
-        ("↑/k ↓/j", "Move up / down"),
-        ("Space/Enter", "Toggle or edit the option"),
-        ("d  +/-", "Change a filter or number"),
-        ("s", "Save as defaults"),
-        ("r", "Reset to built-in defaults"),
-        ("Enter/Esc", "Apply or cancel an edit"),
-    ]),
-    ("Mouse Controls", &[
-        ("Click", "Select, or press a button or tab"),
-        ("Click [×]", "Leave the search"),
-        ("Double-click", "Toggle a result (or click its [ ])"),
-        ("Middle-click", "Info on a result"),
-        ("Wheel", "Scroll lists and popups"),
-        ("Outside", "Click outside a popup to close it"),
-    ]),
+    (
+        "Page Peek",
+        &[
+            ("h/← l/→", "Previous / next page (or wheel)"),
+            ("g/Home G/End", "First / last page"),
+            ("[ ]", "Previous / next .cbz file"),
+            ("p / q / Esc", "Close"),
+        ],
+    ),
+    (
+        "Options",
+        &[
+            ("↑/k ↓/j", "Move up / down"),
+            ("Space/Enter", "Toggle or edit the option"),
+            ("d  +/-", "Change a filter or number"),
+            ("s", "Save as defaults"),
+            ("r", "Reset to built-in defaults"),
+            ("Enter/Esc", "Apply or cancel an edit"),
+        ],
+    ),
+    (
+        "Mouse Controls",
+        &[
+            ("Click", "Select, or press a button or tab"),
+            ("Click [×]", "Leave the search"),
+            ("Double-click", "Toggle a result (or click its [ ])"),
+            ("Middle-click", "Info on a result"),
+            ("Wheel", "Scroll lists and popups"),
+            ("Outside", "Click outside a popup to close it"),
+        ],
+    ),
 ];
 
 /// The shortcuts, those of the current tab first
@@ -1611,11 +1568,7 @@ fn two_lines(text: &str, max: usize) -> [String; 2] {
         })
         .map_or(text.len(), |(i, _)| i);
     // A space right after the part that fits is a good place too
-    let split = if text[fits..].starts_with(' ') {
-        fits
-    } else {
-        text[..fits].rfind(' ').filter(|&i| i > 0).unwrap_or(fits)
-    };
+    let split = if text[fits..].starts_with(' ') { fits } else { text[..fits].rfind(' ').filter(|&i| i > 0).unwrap_or(fits) };
     [text[..split].to_string(), truncate_to_width(text[split..].trim_start(), max)]
 }
 
@@ -1721,9 +1674,8 @@ mod tests {
     fn help_hides_only_the_covers_under_it() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.view_choice = Some(ViewMode::Grid);
-        app.comics = (0..30)
-            .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
-            .collect();
+        app.comics =
+            (0..30).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
         let covers = |app: &mut App| screen_of(app, 200, 40).matches("[No Cover]").count();
         let all = covers(&mut app);
         app.active_modal = Some(Modal::Help { scroll: 0 });
@@ -1763,19 +1715,13 @@ mod tests {
     fn the_next_row_fills_the_room_left_over() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.view_choice = Some(ViewMode::Scroll);
-        app.comics = (0..30)
-            .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
-            .collect();
+        app.comics =
+            (0..30).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
         // At 80 columns a card is 26 by 22
         for (height, shown) in [(24, 3), (29, 6), (40, 6), (51, 9)] {
             screen_of(&mut app, 80, height);
-            let results: Vec<Rect> = app
-                .areas
-                .targets
-                .iter()
-                .filter(|(_, t)| matches!(t, Target::Result(_)))
-                .map(|(area, _)| *area)
-                .collect();
+            let results: Vec<Rect> =
+                app.areas.targets.iter().filter(|(_, t)| matches!(t, Target::Result(_))).map(|(area, _)| *area).collect();
             assert_eq!(results.len(), shown, "height {height}");
             // Down to the border of the results, and not over it or the footer
             let bottom = app.areas.viewport.bottom() - 1;
@@ -1804,13 +1750,14 @@ mod tests {
         for (width, height) in [(80, 24), (80, 14), (121, 40), (242, 60)] {
             // Placements only: fetching needs a runtime
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|f| {
-                app.areas = LayoutAreas::default();
-                let Some(Modal::Info(mut info)) = app.active_modal.take() else { unreachable!() };
-                draw_info(f, &mut app, f.area(), &mut info);
-                app.active_modal = Some(Modal::Info(info));
-            })
-            .unwrap();
+            terminal
+                .draw(|f| {
+                    app.areas = LayoutAreas::default();
+                    let Some(Modal::Info(mut info)) = app.active_modal.take() else { unreachable!() };
+                    draw_info(f, &mut app, f.area(), &mut info);
+                    app.active_modal = Some(Modal::Info(info));
+                })
+                .unwrap();
             let [cover] = &app.areas.covers[..] else { panic!("one cover at {width}x{height}") };
             let popup = app.areas.popup;
             let buttons = app.areas.targets.iter().map(|(area, _)| *area).collect::<Vec<_>>();
@@ -1846,9 +1793,8 @@ mod tests {
     #[test]
     fn selected_results_stand_out_in_every_view() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
-        app.comics = (0..3)
-            .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
-            .collect();
+        app.comics =
+            (0..3).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
         // Cursor and selected, selected only, neither
         app.selected_indices = vec![0, 1];
         let draw_at = |app: &mut App| {
@@ -1902,7 +1848,9 @@ mod tests {
     fn results_draw_at_any_width_and_scroll() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.comics = (0..30)
-            .map(|i| ComicResult { title: format!("T{i} – Long – Title – Here"), page_url: String::new(), thumbnail_url: None })
+            .map(|i| ComicResult {
+                title: format!("T{i} – Long – Title – Here"), page_url: String::new(), thumbnail_url: None
+            })
             .collect();
         for view in [ViewMode::List, ViewMode::Grid, ViewMode::Scroll] {
             app.view_choice = Some(view);

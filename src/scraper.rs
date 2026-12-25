@@ -167,9 +167,7 @@ where
             break;
         }
         batch.next += 1;
-        batch
-            .comics
-            .extend(found.into_iter().filter(|c| keep(c) && (c.page_url.is_empty() || seen.insert(c.page_url.clone()))));
+        batch.comics.extend(found.into_iter().filter(|c| keep(c) && (c.page_url.is_empty() || seen.insert(c.page_url.clone()))));
     }
     Ok(batch)
 }
@@ -311,12 +309,7 @@ fn parse_details(body: &str) -> ComicDetails {
 }
 
 async fn fetch_page(client: &Client, url: &str) -> Result<(StatusCode, String)> {
-    let response = client
-        .get(url)
-        .timeout(PAGE_TIMEOUT)
-        .send()
-        .await
-        .context("Failed to fetch page")?;
+    let response = client.get(url).timeout(PAGE_TIMEOUT).send().await.context("Failed to fetch page")?;
     let status = response.status();
     let body = response.text().await.context("Failed to read response body")?;
     Ok((status, body))
@@ -334,10 +327,7 @@ fn parse_search_page(body: &str) -> Vec<ComicResult> {
         .select(&article_sel)
         .filter_map(|article| {
             // Try h1.post-title first, then fall back to any h1
-            let title_el = article
-                .select(&post_title_sel)
-                .next()
-                .or_else(|| article.select(&h1_sel).next())?;
+            let title_el = article.select(&post_title_sel).next().or_else(|| article.select(&h1_sel).next())?;
             let href = title_el.select(&a_sel).next()?.value().attr("href")?;
             Some(ComicResult {
                 title: title_el.text().collect::<String>().trim().to_string(),
@@ -389,9 +379,10 @@ fn parse_mirrors(body: &str) -> Vec<DownloadMirror> {
 
 fn in_comments(element: ElementRef) -> bool {
     const CLASSES: [&str; 5] = ["comment", "comment-body", "comment-content", "comment-list", "comments-area"];
-    element.ancestors().filter_map(ElementRef::wrap).any(|e| {
-        e.value().attr("id") == Some("comments") || e.value().classes().any(|c| CLASSES.contains(&c))
-    })
+    element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(|e| e.value().attr("id") == Some("comments") || e.value().classes().any(|c| CLASSES.contains(&c)))
 }
 
 /// The mirror a link stands for, or None if it is not a download link.
@@ -463,16 +454,11 @@ fn classify_link(a: ElementRef) -> Option<DownloadMirror> {
         Some(text.trim()).filter(|t| !t.is_empty()).unwrap_or(host).to_string()
     };
 
-    Some(DownloadMirror {
-        label,
-        url: url.into(),
-        source_type: if direct { SourceType::Direct } else { SourceType::External },
-    })
+    Some(DownloadMirror { label, url: url.into(), source_type: if direct { SourceType::Direct } else { SourceType::External } })
 }
 
 fn on_domain(host: &str, domain: &str) -> bool {
-    host.strip_suffix(domain)
-        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    host.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// Whether a URL is on the site's own file servers
@@ -482,9 +468,7 @@ pub fn is_file_server(url: &Url) -> bool {
 
 /// Whether a URL is on a host that a direct download cannot use
 pub fn needs_browser(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        on_domain(host, "pixeldrain.com") || EXTERNAL_HOSTS.iter().any(|(_, d)| on_domain(host, d))
-    })
+    url.host_str().is_some_and(|host| on_domain(host, "pixeldrain.com") || EXTERNAL_HOSTS.iter().any(|(_, d)| on_domain(host, d)))
 }
 
 /// The download URL for a Pixeldrain file page, `/u/<id>`
@@ -511,9 +495,8 @@ mod tests {
     async fn gathers_pages_until_enough() {
         let comic = |id: u32| ComicResult { title: id.to_string(), page_url: id.to_string(), thumbnail_url: None };
         // Three pages of five, each repeating the last of the one before
-        let fetch = |page: u32| async move {
-            Ok(if page > 3 { Vec::new() } else { (page * 4 - 4..=page * 4).map(comic).collect() })
-        };
+        let fetch =
+            |page: u32| async move { Ok(if page > 3 { Vec::new() } else { (page * 4 - 4..=page * 4).map(comic).collect() }) };
         let batch = gather(1, 7, HashSet::new(), |_| true, fetch).await.unwrap();
         assert_eq!((batch.comics.len(), batch.next, batch.end), (9, 3, false));
         let batch = gather(1, 99, HashSet::new(), |_| true, fetch).await.unwrap();
@@ -532,13 +515,9 @@ mod tests {
     #[test]
     fn builds_feed_urls() {
         use FeedSource::*;
-        for (feed, path) in [
-            (Latest, ""),
-            (Marvel, "/cat/marvel"),
-            (DC, "/cat/dc"),
-            (Image, "/tag/image-comics"),
-            (Indie, "/cat/other-comics"),
-        ] {
+        for (feed, path) in
+            [(Latest, ""), (Marvel, "/cat/marvel"), (DC, "/cat/dc"), (Image, "/tag/image-comics"), (Indie, "/cat/other-comics")]
+        {
             assert_eq!(feed.url(1), format!("https://getcomics.org{path}/"));
             assert_eq!(feed.url(3), format!("https://getcomics.org{path}/page/3/"));
         }
@@ -624,10 +603,7 @@ mod tests {
     #[test]
     fn rewrites_only_pixeldrain_file_pages() {
         let api = |url: &str| pixeldrain_api_url(&Url::parse(url).unwrap()).map(String::from);
-        assert_eq!(
-            api("https://pixeldrain.com/u/Ab3-_x"),
-            Some("https://pixeldrain.com/api/file/Ab3-_x?download".into())
-        );
+        assert_eq!(api("https://pixeldrain.com/u/Ab3-_x"), Some("https://pixeldrain.com/api/file/Ab3-_x?download".into()));
         for url in [
             "https://pixeldrain.com/l/Ab3",
             "https://pixeldrain.com/u/",

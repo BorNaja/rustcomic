@@ -7,12 +7,10 @@ use crate::download::{DownloadStatus, DownloadTask, Resume, Saved};
 use crate::naming;
 use crate::rsync::SyncState;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-pub const SCHEMA_VERSION: u32 = 1;
 
 /// What is known of the comic itself, for matching it later
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -178,13 +176,6 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Contents {
-    schema_version: u32,
-    items: Vec<Entry>,
-}
-
 /// Without a path, nothing is read or written
 #[derive(Debug, Default)]
 pub struct History {
@@ -206,10 +197,7 @@ fn now() -> u64 {
 }
 
 fn lock(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    let file = config::lock_file(path)?;
     file.try_lock().map_err(io::Error::from)?;
     Ok(file)
 }
@@ -225,26 +213,9 @@ impl History {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return unrecorded("in use by another rustcomic".into()),
             Err(e) => return unrecorded(e.to_string()),
         };
-        let mut history = Self { path: Some(path.clone()), entries: Vec::new(), unwritten: false, _lock: Some(held) };
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (history, None),
-            Err(e) => return unrecorded(e.to_string()),
-        };
-        match serde_json::from_slice::<Contents>(&bytes) {
-            Ok(contents) if contents.schema_version <= SCHEMA_VERSION => {
-                history.entries = contents.items;
-                (history, None)
-            }
-            Ok(_) => unrecorded("written by a newer version".into()),
-            Err(e) => {
-                let backup = path.with_extension(format!("corrupt-{}.json", now()));
-                if let Err(e) = fs::rename(&path, &backup) {
-                    return unrecorded(format!("broken, and cannot be moved aside: {e}"));
-                }
-                let warning = format!("{name} was broken ({e}); kept as {}", config::short(&backup));
-                (history, Some(warning))
-            }
+        match config::read_items(&path) {
+            Ok((entries, warning)) => (Self { path: Some(path), entries, unwritten: false, _lock: Some(held) }, warning),
+            Err(why) => unrecorded(why),
         }
     }
 
@@ -270,9 +241,8 @@ impl History {
         if self.entries == before && !self.unwritten {
             return Ok(());
         }
-        let contents = Contents { schema_version: SCHEMA_VERSION, items: self.entries.clone() };
         self.unwritten = true;
-        config::write_atomic(path, &serde_json::to_vec_pretty(&contents)?)?;
+        config::write_items(path, &self.entries)?;
         self.unwritten = false;
         Ok(())
     }
@@ -282,6 +252,7 @@ impl History {
 mod tests {
     use super::*;
     use crate::download::tests::temp_dir;
+    use std::fs;
 
     fn task(id: u64, status: DownloadStatus) -> DownloadTask {
         let mut task = DownloadTask::new(id, format!("Saga #{id} (2012)"), "https://page/".into());

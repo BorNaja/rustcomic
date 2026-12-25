@@ -1,6 +1,7 @@
 //! Reads a `.cbz`: its pages in reading order, what each one is, and whether
 //! they all decode.
 
+use crate::naming::has_extension;
 use anyhow::{bail, Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::cmp::Ordering;
@@ -62,7 +63,7 @@ impl Cbz {
 
     /// The bytes of a page, with their checksum checked
     pub fn read(&mut self, page: &Page) -> Result<Vec<u8>> {
-        read_page(self.archive.by_index(page.index)?)
+        read_entry(&mut self.archive, page)
     }
 
     #[cfg(test)]
@@ -76,11 +77,11 @@ impl Cbz {
         if self.pages.is_empty() {
             bail!("no images in it");
         }
-        for page in self.pages.clone() {
+        for page in &self.pages {
             if cancelled() {
                 bail!("cancelled");
             }
-            let checked = self.read(&page).and_then(|data| {
+            let checked = read_entry(&mut self.archive, page).and_then(|data| {
                 // By content too: an AVIF is often named ".jpg"
                 let known = image::guess_format(&data).map_or(true, |f| f.reading_enabled());
                 if known && !has_extension(&page.name, &UNDECODABLE) {
@@ -100,6 +101,10 @@ pub fn header(data: &[u8]) -> Result<PageInfo> {
     let format = reader.format().context("unknown image format")?;
     let (width, height) = reader.into_dimensions()?;
     Ok(PageInfo { width, height, format })
+}
+
+fn read_entry(archive: &mut ZipArchive<BufReader<File>>, page: &Page) -> Result<Vec<u8>> {
+    read_page(archive.by_index(page.index)?)
 }
 
 /// All of a page's entry, unless it is far larger than any page
@@ -143,9 +148,10 @@ fn jpeg_is_complete(data: &[u8]) -> bool {
     let mut at = 2;
     loop {
         // The next marker, past stuffed and restart markers within a scan
-        let Some(found) = data.get(at..).and_then(|rest| {
-            rest.windows(2).position(|w| w[0] == 0xFF && !matches!(w[1], 0x00 | 0x01 | 0xD0..=0xD8 | 0xFF))
-        }) else {
+        let Some(found) = data
+            .get(at..)
+            .and_then(|rest| rest.windows(2).position(|w| w[0] == 0xFF && !matches!(w[1], 0x00 | 0x01 | 0xD0..=0xD8 | 0xFF)))
+        else {
             return false;
         };
         at += found;
@@ -156,10 +162,6 @@ fn jpeg_is_complete(data: &[u8]) -> bool {
         let Some(length) = data.get(at + 2..at + 4) else { return false };
         at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
     }
-}
-
-fn has_extension(name: &str, extensions: &[&str]) -> bool {
-    Path::new(name).extension().is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub fn is_image(name: &str) -> bool {
@@ -230,11 +232,31 @@ pub mod tests {
 
     #[test]
     fn orders_pages_naturally() {
-        let mut names =
-            ["page10.jpg", "Page2.jpg", "page1.png", "page02b.jpg", "b/1.jpg", "a/10.jpg", "a/9.jpg", "a b/1.jpg", "1.5.png", "1.png"];
+        let mut names = [
+            "page10.jpg",
+            "Page2.jpg",
+            "page1.png",
+            "page02b.jpg",
+            "b/1.jpg",
+            "a/10.jpg",
+            "a/9.jpg",
+            "a b/1.jpg",
+            "1.5.png",
+            "1.png",
+        ];
         names.sort_by(|a, b| natural_cmp(a, b));
-        let sorted =
-            ["1.png", "1.5.png", "a/9.jpg", "a/10.jpg", "a b/1.jpg", "b/1.jpg", "page1.png", "Page2.jpg", "page02b.jpg", "page10.jpg"];
+        let sorted = [
+            "1.png",
+            "1.5.png",
+            "a/9.jpg",
+            "a/10.jpg",
+            "a b/1.jpg",
+            "b/1.jpg",
+            "page1.png",
+            "Page2.jpg",
+            "page02b.jpg",
+            "page10.jpg",
+        ];
         assert_eq!(names, sorted);
     }
 
@@ -243,12 +265,7 @@ pub mod tests {
         let dir = temp_dir();
         let path = dir.join("a.cbz");
         let (jpg, png) = (page(30, 40, ImageFormat::Jpeg), page(8, 9, ImageFormat::Png));
-        let zip = zip_of(&[
-            ("10.jpg", &jpg),
-            ("2.png", &png),
-            ("ComicInfo.xml", b"<ComicInfo/>"),
-            ("__MACOSX/._2.png", b"junk"),
-        ]);
+        let zip = zip_of(&[("10.jpg", &jpg), ("2.png", &png), ("ComicInfo.xml", b"<ComicInfo/>"), ("__MACOSX/._2.png", b"junk")]);
         fs::write(&path, zip).unwrap();
         let mut cbz = Cbz::open(&path).unwrap();
         let pages = cbz.pages().to_vec();

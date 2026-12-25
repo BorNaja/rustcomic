@@ -2,8 +2,8 @@
 //! of its ComicVine volume.
 
 use crate::app::{directory, App, Message, Modal};
-use crate::input::edit_text;
 use crate::comicvine::{self, ComicVineMatch, MergedMetadata};
+use crate::input::edit_text;
 use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -424,12 +424,8 @@ mod tests {
         app.details.insert("http://127.0.0.1:1/".into(), long);
         screen(&mut app, 100, 30);
         assert!(app.areas.targets.iter().all(|(_, t)| matches!(t, Target::Key(_))));
-        let click = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        };
+        let click =
+            MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE };
         app.handle_mouse(click, std::time::Instant::now());
         assert!(app.active_modal.is_none());
 

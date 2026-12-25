@@ -2,11 +2,9 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 // "(1995)" or "(2006-2007)"
-static YEARS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\((\d{4})(?:\s*[-–]\s*(\d{4}))?\)").unwrap());
+static YEARS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})(?:\s*[-–]\s*(\d{4}))?\)").unwrap());
 // "#16" or "#1 – 6"
-static ISSUES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"#(\d+)(?:\s*[-–]\s*#?(\d+))?").unwrap());
+static ISSUES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)(?:\s*[-–]\s*#?(\d+))?").unwrap());
 
 /// Whether a result title passes the filters. All bounds are inclusive, and a
 /// range such as "#1 – 6" passes if any part of it does. A title that does not
@@ -18,9 +16,10 @@ pub fn matches(title: &str, from_year: Option<u32>, min: Option<u32>, max: Optio
         years.and_then(range).is_some_and(|(_, last)| last >= from)
     });
     let issue_ok = (min.is_none() && max.is_none())
-        || ISSUES.captures(title).and_then(range).is_some_and(|(first, last)| {
-            min.is_none_or(|min| last >= min) && max.is_none_or(|max| first <= max)
-        });
+        || ISSUES
+            .captures(title)
+            .and_then(range)
+            .is_some_and(|(first, last)| min.is_none_or(|min| last >= min) && max.is_none_or(|max| first <= max));
     year_ok && issue_ok
 }
 

@@ -6,6 +6,7 @@ use crate::cbz::{self, Cbz};
 use crate::config::{AppConfig, PageFormat};
 use anyhow::{bail, Result};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageEncoder, ImageFormat};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Write};
@@ -54,7 +55,7 @@ impl Optimize {
         if !matches!(image::guess_format(data), Ok(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP)) {
             return Ok(None);
         }
-        let cbz::Decoded { mut image, icc, .. } = cbz::decode(data)?;
+        let cbz::Decoded { mut image, icc } = cbz::decode(data)?;
         let max = self.max_dimension;
         let resized = image.width() > max || image.height() > max;
         if resized {
@@ -84,9 +85,9 @@ fn jpeg(image: &DynamicImage, icc: Option<Vec<u8>>, quality: u8) -> Result<Vec<u
                     *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha)) / 255) as u8;
                 }
             }
-            DynamicImage::ImageRgba8(rgba)
+            Cow::Owned(DynamicImage::ImageRgba8(rgba))
         }
-        false => image.clone(),
+        false => Cow::Borrowed(image),
     };
     let gray = !image.color().has_color();
     let pixels = match gray {
@@ -155,8 +156,8 @@ fn rewrite(path: &Path, strip: bool, optimize: Option<Optimize>, cancelled: &imp
                     PageFormat::Webp => "webp",
                 };
                 let current = name.rsplit_once('.').map_or("", |(_, e)| e);
-                let fits = current.eq_ignore_ascii_case(extension)
-                    || (extension == "jpg" && current.eq_ignore_ascii_case("jpeg"));
+                let fits =
+                    current.eq_ignore_ascii_case(extension) || (extension == "jpg" && current.eq_ignore_ascii_case("jpeg"));
                 // A new name must not be that of another page
                 if fits || stems[&stem(name).to_lowercase()] == 1 {
                     if let Some(smaller) = optimize.shrink(&data).map_err(|e| e.context(name.clone()))? {
@@ -250,12 +251,8 @@ mod tests {
             let (large, small) = (page(900, 600, ImageFormat::Png), page(40, 60, ImageFormat::Png));
             let zip = zip_of(&[("2.png", &large), ("10.png", &small), ("ComicInfo.xml", b"<ComicInfo/>")]);
             fs::write(&path, zip).unwrap();
-            let config = AppConfig {
-                optimize_images: true,
-                optimize_format: format,
-                optimize_max_dimension: 600,
-                ..AppConfig::default()
-            };
+            let config =
+                AppConfig { optimize_images: true, optimize_format: format, optimize_max_dimension: 600, ..AppConfig::default() };
             assert_eq!(process(&path, &config, &|| false).unwrap(), None);
 
             let (first, second) = (format!("2.{extension}"), format!("10.{extension}"));

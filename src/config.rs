@@ -3,10 +3,11 @@
 use crate::app::ViewMode;
 use crate::Args;
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::fs;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -294,7 +295,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
     // The file may hold an API key, so only its owner may read it
-    let mut options = fs::File::options();
+    let mut options = File::options();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -310,6 +311,49 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write().inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
+}
+
+/// Bumped when an older version could not read `history.json` or
+/// `comicvine_overrides.json` any more
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Contents<T> {
+    schema_version: u32,
+    items: T,
+}
+
+/// The items of a JSON file, none without one. A broken file is moved aside,
+/// with a warning; an error means the file must not be written over.
+pub fn read_items<T: DeserializeOwned>(path: &Path) -> Result<(Vec<T>, Option<String>), String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(e.to_string()),
+    };
+    match serde_json::from_slice::<Contents<Vec<T>>>(&bytes) {
+        Ok(contents) if contents.schema_version <= SCHEMA_VERSION => Ok((contents.items, None)),
+        Ok(_) => Err("written by a newer version".into()),
+        Err(e) => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let backup = path.with_extension(format!("corrupt-{now}.json"));
+            fs::rename(path, &backup).map_err(|e| format!("broken, and cannot be moved aside: {e}"))?;
+            Ok((Vec::new(), Some(format!("{} was broken ({e}); kept as {}", short(path), short(&backup)))))
+        }
+    }
+}
+
+pub fn write_items<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(&Contents { schema_version: SCHEMA_VERSION, items })?)
+}
+
+/// The file whose lock guards `path`, not locked yet
+pub fn lock_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"))
 }
 
 #[cfg(test)]
@@ -419,9 +463,8 @@ mod tests {
         assert_eq!(AppConfig::default().max_concurrent_downloads, 2);
         // A file from before the setting
         assert_eq!(toml::from_str::<AppConfig>("").unwrap().concurrent_downloads(), 2);
-        let clamped = |max_concurrent_downloads| {
-            AppConfig { max_concurrent_downloads, ..AppConfig::default() }.concurrent_downloads()
-        };
+        let clamped =
+            |max_concurrent_downloads| AppConfig { max_concurrent_downloads, ..AppConfig::default() }.concurrent_downloads();
         assert_eq!([0, 1, 3, 5, 99].map(clamped), [1, 1, 3, 5, 5]);
     }
 

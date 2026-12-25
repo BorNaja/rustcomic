@@ -6,6 +6,7 @@ pub const PLACEHOLDER: char = '\u{10EEEE}';
 
 /// The marks that number a row, a column, or the top byte of an image id: all of
 /// Kitty's rowcolumn-diacritics.txt, which a test compares with `ratatui-image`
+#[rustfmt::skip]
 const DIACRITICS: [char; 297] = [
     '\u{305}', '\u{30D}', '\u{30E}', '\u{310}', '\u{312}', '\u{33D}', '\u{33E}', '\u{33F}',
     '\u{346}', '\u{34A}', '\u{34B}', '\u{34C}', '\u{350}', '\u{351}', '\u{352}', '\u{357}',

@@ -1,27 +1,25 @@
 //! File and folder names, made from what servers and page titles say.
 
 use regex::Regex;
+use std::path::Path;
 use std::sync::LazyLock;
 
 static INVALID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|\x00-\x1f]"#).unwrap());
 // "(Digital)" or "[GetComics]", with the space before it
 static GROUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*[(\[{]([^()\[\]{}]*)[)\]}]").unwrap());
 /// What a release was made from; the scanner's name follows it
-static SOURCE_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(digital([ -]?(rip|hd))?|web[ -]?rip|c2c|hd|hybrid|no ?ads|scan(ned)?)$").unwrap()
-});
+static SOURCE_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(digital([ -]?(rip|hd))?|web[ -]?rip|c2c|hd|hybrid|no ?ads|scan(ned)?)$").unwrap());
 /// Scanner and site tags that show up without a source tag
-static SCANNER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(digital|web-?rip|getcomics|-empire$|-dcp$|^dcp$|minutemen)").unwrap()
-});
+static SCANNER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(digital|web-?rip|getcomics|-empire$|-dcp$|^dcp$|minutemen)").unwrap());
 /// Parts of a title that must survive cleaning, also after a source tag
 static KEPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(\d{4}([-–]\d{4})?|of \d+)$").unwrap());
 // "#16" and all that follows
 static ISSUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*#\s*\d.*$").unwrap());
 // "Vol. 2", "v02" or a bare issue number at the end
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s+((vol\.?|volume|v)\s*\d+|\d{1,3}|0\d+|1[01]\d\d|of \d+)$").unwrap()
-});
+static NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s+((vol\.?|volume|v)\s*\d+|\d{1,3}|0\d+|1[01]\d\d|of \d+)$").unwrap());
 
 /// A release holding a week's comics, which belong to no one series
 static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
@@ -31,6 +29,11 @@ static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
 /// Most bytes of a name, which file systems cap at 255: leaves room for what
 /// staging, a year or a number adds
 const MAX_TITLE: usize = 200;
+
+/// Whether the extension of `path` is one of these, in any case
+pub fn has_extension(path: impl AsRef<Path>, extensions: &[&str]) -> bool {
+    path.as_ref().extension().is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
 
 pub fn is_weekly_pack(title: &str) -> bool {
     WEEKLY.is_match(title)
@@ -85,7 +88,11 @@ pub fn clean_name(name: &str) -> String {
         let inside = group[1].trim();
         released |= SOURCE_TAG.is_match(inside);
         let noise = !KEPT.is_match(inside) && (released || SCANNER.is_match(inside));
-        if noise { String::new() } else { group[0].to_string() }
+        if noise {
+            String::new()
+        } else {
+            group[0].to_string()
+        }
     });
     // Decoding may have brought back separators
     let stem = INVALID.replace_all(&stem, "").split_whitespace().collect::<Vec<_>>().join(" ");

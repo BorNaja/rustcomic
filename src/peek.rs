@@ -5,6 +5,7 @@
 use crate::app::{App, Message, Modal};
 use crate::cbz::{self, Cbz, Page, PageInfo};
 use crate::download::DownloadStatus;
+use crate::naming::has_extension;
 use crossterm::event::KeyCode;
 use image::imageops::FilterType;
 use ratatui::layout::Rect;
@@ -56,7 +57,18 @@ pub struct Peek {
 
 impl Peek {
     fn new(title: String, files: Vec<PathBuf>, id: u64) -> Self {
-        Self { title, files, file: 0, id, book: None, pages: Vec::new(), page: 0, error: None, cache: HashMap::new(), area: Rect::ZERO }
+        Self {
+            title,
+            files,
+            file: 0,
+            id,
+            book: None,
+            pages: Vec::new(),
+            page: 0,
+            error: None,
+            cache: HashMap::new(),
+            area: Rect::ZERO,
+        }
     }
 
     /// Scale pages to `area`; those of another size are done again
@@ -98,7 +110,7 @@ impl App {
             self.error_message = Some("Page Peek needs a completed download".into());
             return;
         };
-        let is_cbz = |p: &&PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"));
+        let is_cbz = |p: &&PathBuf| has_extension(p, &["cbz"]);
         let mut files: Vec<PathBuf> = saved.paths.iter().filter(is_cbz).cloned().collect();
         if files.is_empty() {
             self.error_message = Some("No .cbz in this download to peek at".into());

@@ -43,9 +43,8 @@ impl DiskCache {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = self.dir.join(format!("{}-{n}.tmp", std::process::id()));
-        let written = fs::create_dir_all(&self.dir)
-            .and_then(|()| fs::write(&temp, bytes))
-            .and_then(|()| fs::rename(&temp, self.path(key)));
+        let written =
+            fs::create_dir_all(&self.dir).and_then(|()| fs::write(&temp, bytes)).and_then(|()| fs::rename(&temp, self.path(key)));
         if written.is_err() {
             let _ = fs::remove_file(&temp);
         }

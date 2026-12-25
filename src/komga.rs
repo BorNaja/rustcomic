@@ -131,7 +131,9 @@ pub mod tests {
                 let content = match (request.contains("/api/v1/series"), first) {
                     (true, true) => r#"[{"id":"a","name":"Saga (2012)","metadata":{"title":"Saga"}}]"#,
                     (true, false) => r#"[{"id":"b","name":"Batman (1940)","metadata":{"title":"Batman"}}]"#,
-                    (false, true) => r#"[{"seriesId":"a","name":"Saga 060","metadata":{"title":"Saga #60","number":"60","releaseDate":"2022-01-26"}}]"#,
+                    (false, true) => {
+                        r#"[{"seriesId":"a","name":"Saga 060","metadata":{"title":"Saga #60","number":"60","releaseDate":"2022-01-26"}}]"#
+                    }
                     (false, false) => r#"[{"seriesId":"b","name":"Batman 001","metadata":{"title":"Batman #1","number":"1"}}]"#,
                 };
                 seen.lock().unwrap().push(request);
@@ -176,14 +178,8 @@ pub mod tests {
             let sent = requests.lock().unwrap().clone();
             let get = |what: &str, page: u32| format!("GET /api/v1/{what}?page={page}&size=500 HTTP/1.1");
             // One refused POST for each listing, then only GET
-            let expected = [
-                post("series", 0),
-                get("series", 0),
-                get("series", 1),
-                post("books", 0),
-                get("books", 0),
-                get("books", 1),
-            ];
+            let expected =
+                [post("series", 0), get("series", 0), get("series", 1), post("books", 0), get("books", 0), get("books", 1)];
             assert_eq!(lines(&sent), expected);
             assert!(sent.iter().all(|r| r.contains("x-api-key: secretkey1234")));
         }
@@ -191,7 +187,9 @@ pub mod tests {
 
     #[tokio::test]
     async fn errors_are_plain_and_never_hold_the_key() {
-        for (status, expected) in [("401 No", "refused"), ("403 No", "refused"), ("500 Oops", "HTTP 500"), ("302 Found", "HTTP 302")] {
+        for (status, expected) in
+            [("401 No", "refused"), ("403 No", "refused"), ("500 Oops", "HTTP 500"), ("302 Found", "HTTP 302")]
+        {
             let (url, _) = mock(status).await;
             let error = fetch(&url, "secretkey1234").await.unwrap_err();
             assert!(error.contains(expected) && !error.contains("secretkey"), "{error}");

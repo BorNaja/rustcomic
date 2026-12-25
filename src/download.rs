@@ -3,7 +3,7 @@ use crate::comicinfo;
 use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle};
 use crate::config::AppConfig;
 use crate::history::Metadata;
-use crate::naming::{self, safe_filename};
+use crate::naming::{self, has_extension, safe_filename};
 use crate::postprocess;
 use crate::rsync::SyncState;
 use crate::scraper::{self, DownloadMirror, SourceType};
@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest wait for the next piece of data
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -245,14 +246,25 @@ pub enum DownloadEvent {
     /// The mirrors found on the comic's page
     Mirrors(Vec<DownloadMirror>),
     /// What happened to the mirror at this index
-    Mirror { index: usize, state: MirrorState },
-    Progress { downloaded: u64, total: u64 },
+    Mirror {
+        index: usize,
+        state: MirrorState,
+    },
+    Progress {
+        downloaded: u64,
+        total: u64,
+    },
     /// A file is being written: where to, from where, and how much of it is there
-    Started { resume: Resume, offset: u64 },
+    Started {
+        resume: Resume,
+        offset: u64,
+    },
     /// What ComicVine knows of the comic
     Matched(Metadata),
     /// A download of this many bytes is about to be unpacked or checked
-    Extracting { size: u64 },
+    Extracting {
+        size: u64,
+    },
     Finished(Result<Outcome>),
 }
 
@@ -350,11 +362,8 @@ async fn download_from_mirrors(
     report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Outcome> {
     let mut failures = Vec::new();
-    let mut links: Vec<(&str, String)> = mirrors
-        .iter()
-        .filter(|m| m.source_type == SourceType::External)
-        .map(|m| (m.label.as_str(), m.url.clone()))
-        .collect();
+    let mut links: Vec<(&str, String)> =
+        mirrors.iter().filter(|m| m.source_type == SourceType::External).map(|m| (m.label.as_str(), m.url.clone())).collect();
 
     let mut resume = options.resume.clone().filter(|r| r.staged(&options.config).is_some() && r.part.is_file());
     let mut direct: Vec<_> = mirrors.iter().enumerate().filter(|(_, m)| m.source_type == SourceType::Direct).collect();
@@ -510,10 +519,7 @@ async fn try_mirror(
     let from = Resume { part: temp_path.clone(), url: url.into(), total };
     report(DownloadEvent::Started { resume: from, offset });
     let written = match write_body(response, &temp_path, offset, cancel, report).await {
-        Ok(Some(size)) => tokio::fs::rename(&temp_path, &dest)
-            .await
-            .map(|()| Some(size))
-            .context("Failed to finalize download"),
+        Ok(Some(size)) => tokio::fs::rename(&temp_path, &dest).await.map(|()| Some(size)).context("Failed to finalize download"),
         stopped => stopped,
     };
     if matches!(written, Ok(None)) && options.keep_partial.load(Ordering::Relaxed) {
@@ -524,10 +530,9 @@ async fn try_mirror(
     }
     match written {
         Ok(Some(size)) => {
-            let is_cbr = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbr"));
-            let will_be_cbz = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-                || (config.auto_unzip && archive::is_zip(&dest))
-                || (config.convert_cbr && is_cbr);
+            let is_cbr = has_extension(&dest, &["cbr"]);
+            let will_be_cbz =
+                has_extension(&dest, &["cbz"]) || (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr);
             // A failed lookup costs the tags, never the download
             let mut xml = None;
             let mut warning = None;
@@ -644,7 +649,7 @@ fn put_away(
     // Checked and tagged while still in staging, which is removed if a check fails
     placed = placed.and_then(|mut placed| {
         for name in &placed.files {
-            if name.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz")) {
+            if has_extension(name, &["cbz"]) {
                 let note = postprocess::process(&placed.folder.join(name), config, &cancelled)?;
                 placed.note = placed.note.take().or(note);
             }
@@ -653,7 +658,7 @@ fn put_away(
     });
     if let (Ok(placed), Some(xml)) = (&mut placed, xml) {
         let book = placed.book.as_ref().map(|name| placed.folder.join(name));
-        if let Some(book) = book.filter(|b| b.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))) {
+        if let Some(book) = book.filter(|b| has_extension(b, &["cbz"])) {
             if let Err(e) = comicinfo::inject(&book, xml) {
                 placed.note = Some(format!("no ComicInfo.xml: {e:#}"));
             }
@@ -743,16 +748,12 @@ async fn open_download(
         break response;
     };
 
-    let is_html = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"text/html"));
+    let is_html =
+        response.headers().get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"text/html"));
     // A redirect to a web page on another host is likely a file host we do not know
-    let landing_page = is_html
-        && response.url().host_str() != requested_host.as_deref()
-        && !scraper::is_file_server(response.url());
-    let browser_url = viewer
-        .or_else(|| Some(response.url().clone()).filter(|u| landing_page || scraper::needs_browser(u)));
+    let landing_page =
+        is_html && response.url().host_str() != requested_host.as_deref() && !scraper::is_file_server(response.url());
+    let browser_url = viewer.or_else(|| Some(response.url().clone()).filter(|u| landing_page || scraper::needs_browser(u)));
     let reason = if !response.status().is_success() {
         format!("HTTP {}", response.status().as_u16())
     } else if is_html {
@@ -805,9 +806,7 @@ async fn write_body(
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.context("Error while downloading chunk")?;
-        file.write_all(&chunk)
-            .await
-            .context("Failed to write chunk to file")?;
+        file.write_all(&chunk).await.context("Failed to write chunk to file")?;
         downloaded += chunk.len() as u64;
         head.extend(chunk.iter().take(SNIFF_LEN - head.len()));
 
@@ -852,9 +851,7 @@ fn comic_filename(url: &Url, disposition: Option<&str>, title: &str) -> String {
         let mut params = disposition?.split(';').map(str::trim);
         comic_name(params.find_map(|p| p.strip_prefix("filename="))?.trim_matches('"'))
     };
-    from_url()
-        .or_else(from_header)
-        .unwrap_or_else(|| format!("{}.cbz", safe_filename(title)))
+    from_url().or_else(from_header).unwrap_or_else(|| format!("{}.cbz", safe_filename(title)))
 }
 
 /// Format bytes into human-readable string
@@ -909,10 +906,7 @@ pub mod tests {
             assert_eq!(Path::new(&name).components().count(), 1, "{path} gave {name}");
             assert!(!name.contains(['/', '\\']) && name.ends_with(".cbz"), "{path} gave {name}");
         }
-        assert_eq!(
-            comic_filename(&Url::parse("https://h/..%2F..%2F.config%2Fevil.cbz").unwrap(), None, "T"),
-            "evil.cbz"
-        );
+        assert_eq!(comic_filename(&Url::parse("https://h/..%2F..%2F.config%2Fevil.cbz").unwrap(), None, "T"), "evil.cbz");
     }
 
     #[test]
@@ -1061,7 +1055,8 @@ pub mod tests {
 
     #[tokio::test]
     async fn resumes_a_partial_file_or_starts_over() {
-        let partly = |range: &str, body: &str| response("206 Partial Content", &format!("Content-Range: bytes {range}\r\n"), body);
+        let partly =
+            |range: &str, body: &str| response("206 Partial Content", &format!("Content-Range: bytes {range}\r\n"), body);
         let whole = response("200 OK", "", "PK12345");
         let refused = response("416 Range Not Satisfiable", "", "");
         // What the server says to a Range request, how many requests it takes, and the file
@@ -1285,16 +1280,9 @@ pub mod tests {
 
     #[tokio::test]
     async fn saves_external_links_when_direct_mirrors_fail() {
-        let page = detail_page(&[
-            TWO_MIRRORS[0],
-            TWO_MIRRORS[1],
-            ("Mediafire", "https://www.mediafire.com/file/abc"),
-        ]);
-        let routes = [
-            ("/", page.as_str()),
-            ("/one", &response("403 Forbidden", "", "")),
-            ("/two", &response("404 Not Found", "", "")),
-        ];
+        let page = detail_page(&[TWO_MIRRORS[0], TWO_MIRRORS[1], ("Mediafire", "https://www.mediafire.com/file/abc")]);
+        let routes =
+            [("/", page.as_str()), ("/one", &response("403 Forbidden", "", "")), ("/two", &response("404 Not Found", "", ""))];
         let (url, _) = serve_routes(&routes, None).await;
         let (result, files) = download(&http_client().unwrap(), &url).await;
 
@@ -1310,11 +1298,8 @@ pub mod tests {
     #[tokio::test]
     async fn total_failure_names_every_mirror() {
         let page = detail_page(&TWO_MIRRORS);
-        let routes = [
-            ("/", page.as_str()),
-            ("/one", &response("403 Forbidden", "", "")),
-            ("/two", &response("404 Not Found", "", "")),
-        ];
+        let routes =
+            [("/", page.as_str()), ("/one", &response("403 Forbidden", "", "")), ("/two", &response("404 Not Found", "", ""))];
         let (url, _) = serve_routes(&routes, None).await;
         let (result, files) = download(&http_client().unwrap(), &url).await;
         assert_eq!(result.unwrap_err().to_string(), "All 2 mirrors failed (Main Server: HTTP 403; Mirror: HTTP 404)");
@@ -1508,9 +1493,7 @@ pub mod tests {
             std::fs::create_dir_all(out.join("p")).unwrap();
             std::fs::write(out.join("p/old.cbz"), "0").unwrap();
 
-            let Outcome::Saved(saved) = download_with("p.zip", &zip, &options).await.unwrap() else {
-                panic!("not saved")
-            };
+            let Outcome::Saved(saved) = download_with("p.zip", &zip, &options).await.unwrap() else { panic!("not saved") };
             assert_eq!((saved.folder, saved.files), (out.join("p"), Some(1)));
             let names: Vec<String> = files_in(&out).into_iter().map(|(name, _)| name).collect();
             assert_eq!(names, ["p/One.cbz", "p/old.cbz"]);
@@ -1536,10 +1519,7 @@ pub mod tests {
         options.config.auto_unzip = false;
         download_with("Pack.zip", &zip_of(&[("One.cbz", b"1")]), &options).await.unwrap();
         let names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
-        assert_eq!(
-            names,
-            ["Pack/Pack.zip", "Saga 003 (Digital)/Saga 003 (Digital).cbz", "Saga/Saga 002.cbz"]
-        );
+        assert_eq!(names, ["Pack/Pack.zip", "Saga 003 (Digital)/Saga 003 (Digital).cbz", "Saga/Saga 002.cbz"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1596,11 +1576,9 @@ pub mod tests {
 
     #[tokio::test]
     async fn downloads_into_the_series_folder() {
-        for (staged, status, expected) in [
-            (false, "200 OK", "Saga (2012)/x.cbz"),
-            (true, "200 OK", "Saga (2012)/x.cbz"),
-            (true, "500 Oops", "x/x.cbz"),
-        ] {
+        for (staged, status, expected) in
+            [(false, "200 OK", "Saga (2012)/x.cbz"), (true, "200 OK", "Saga (2012)/x.cbz"), (true, "500 Oops", "x/x.cbz")]
+        {
             let root = temp_dir();
             let out = root.join("out");
             let mut options = into_dir(&out);

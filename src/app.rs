@@ -1,38 +1,34 @@
-use crate::notify::{self, Notice};
-use crate::peek::{self, Peek};
-use crate::rsync::{self, SyncState};
 use crate::archive::Extractor;
 use crate::comicvine::{self, ComicVine};
 use crate::config::{self, AppConfig, NotifyMode, PageFormat};
 use crate::covers::{Covers, Placement};
-use crate::download::{
-    self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Lookup, Outcome,
-};
+use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Lookup, MirrorState, Outcome};
 use crate::filter;
 use crate::grid::{self, Step};
 use crate::history::{History, Metadata};
-use crate::komga;
-use crate::ownership::{Ledger, Library, Owned};
-use crate::overrides::Overrides;
-use crate::naming;
 use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineAnswer, VineState};
 use crate::input::edit_text;
+use crate::komga;
+use crate::naming;
+use crate::notify::{self, Notice};
+use crate::overrides::Overrides;
+use crate::ownership::{Ledger, Library, Owned};
+use crate::peek::{self, Peek};
+use crate::rsync::{self, SyncState};
 use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
-use crate::Args;
 use crate::ui;
+use crate::Args;
 use anyhow::Result;
-use futures_util::future::join_all;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::{execute, style::Print};
-use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use futures_util::future::join_all;
 use ratatui::{
     layout::{Position, Rect},
     widgets::ListState,
     DefaultTerminal,
 };
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -54,11 +50,12 @@ pub(crate) enum Message {
         url: String,
         result: Result<ComicDetails>,
     },
-    /// What ComicVine said about the comic of a page
+    /// The Komga library, or why it could not be listed
     Komga {
         id: u64,
         result: Result<Library, String>,
     },
+    /// What ComicVine said about the comic of a page
     Vine {
         request: u64,
         url: String,
@@ -531,11 +528,7 @@ impl App {
         let mut config = saved_config.clone();
         config.apply(&args);
         let search_query = args.query.clone().unwrap_or_default();
-        let active_feed = if search_query.is_empty() {
-            FeedSource::Latest
-        } else {
-            FeedSource::Search(search_query.clone())
-        };
+        let active_feed = if search_query.is_empty() { FeedSource::Latest } else { FeedSource::Search(search_query.clone()) };
 
         let (sender, messages) = mpsc::unbounded_channel();
         let client = download::http_client()?;
@@ -921,13 +914,11 @@ impl App {
             // A click dismisses an error, and nothing under it reacts
             MouseEventKind::Down(MouseButton::Left) if self.error_message.is_some() => self.error_message = None,
             // The buttons of a modal work; a click outside of it closes it
-            MouseEventKind::Down(MouseButton::Left) if self.active_modal.is_some() => {
-                match self.areas.hit(position) {
-                    Some((area, target)) => self.click(area, target, mouse.column, now),
-                    None if !self.areas.popup.contains(position) => self.close_modal(),
-                    None => return false,
-                }
-            }
+            MouseEventKind::Down(MouseButton::Left) if self.active_modal.is_some() => match self.areas.hit(position) {
+                Some((area, target)) => self.click(area, target, mouse.column, now),
+                None if !self.areas.popup.contains(position) => self.close_modal(),
+                None => return false,
+            },
             MouseEventKind::Down(MouseButton::Middle) if !popup => match self.areas.hit(position) {
                 Some((_, Target::Result(index) | Target::ResultMark(index))) => {
                     self.blur_search();
@@ -1206,11 +1197,7 @@ impl App {
             self.error_message = Some("Cannot save: there is no home directory".into());
             return;
         };
-        let backup = if self.broken_config {
-            std::fs::copy(path, path.with_extension("toml.bak")).map(drop)
-        } else {
-            Ok(())
-        };
+        let backup = if self.broken_config { std::fs::copy(path, path.with_extension("toml.bak")).map(drop) } else { Ok(()) };
         match backup.map_err(Into::into).and_then(|()| config::save(path, &self.config)) {
             Ok(()) => {
                 self.saved_config = self.config.clone();
@@ -1242,11 +1229,8 @@ impl App {
             KeyCode::Char(' ') => self.toggle_selected(selected(&self.results_state)),
             KeyCode::Char('a') => {
                 // Select all, or nothing when all are
-                self.selected_indices = if self.selected_indices.len() == self.comics.len() {
-                    Vec::new()
-                } else {
-                    (0..self.comics.len()).collect()
-                };
+                self.selected_indices =
+                    if self.selected_indices.len() == self.comics.len() { Vec::new() } else { (0..self.comics.len()).collect() };
             }
             KeyCode::Char('n') if self.view_mode != ViewMode::Scroll => self.next_page(),
             KeyCode::Char('p') if self.view_mode != ViewMode::Scroll => {
@@ -1277,11 +1261,8 @@ impl App {
 
     /// The selected results, or the one under the cursor without a selection
     fn chosen_comics(&self) -> Vec<ComicResult> {
-        let indices = if self.selected_indices.is_empty() {
-            vec![selected(&self.results_state)]
-        } else {
-            self.selected_indices.clone()
-        };
+        let indices =
+            if self.selected_indices.is_empty() { vec![selected(&self.results_state)] } else { self.selected_indices.clone() };
         indices.iter().filter_map(|&i| self.comics.get(i).cloned()).collect()
     }
 
@@ -1325,11 +1306,7 @@ impl App {
 
     /// How to look up the comic of a page, if ComicVine can be asked
     pub(crate) fn lookup(&self, url: &str) -> Option<Lookup> {
-        self.vine_client().map(|vine| Lookup {
-            vine,
-            hint: comicvine::publisher_hint(url),
-            picked: None,
-        })
+        self.vine_client().map(|vine| Lookup { vine, hint: comicvine::publisher_hint(url), picked: None })
     }
 
     /// A client with the current key, if ComicVine is enabled and there is a key
@@ -1955,10 +1932,7 @@ mod tests {
     }
 
     fn comics(titles: &[&str]) -> Vec<ComicResult> {
-        titles
-            .iter()
-            .map(|t| ComicResult { title: t.to_string(), page_url: String::new(), thumbnail_url: None })
-            .collect()
+        titles.iter().map(|t| ComicResult { title: t.to_string(), page_url: String::new(), thumbnail_url: None }).collect()
     }
 
     /// Draw the app in a terminal of this size, as the event loop does before each event
@@ -2045,9 +2019,7 @@ mod tests {
 
     /// Comics named by their place in the feed
     fn numbered(count: usize) -> Vec<ComicResult> {
-        (0..count)
-            .map(|i| ComicResult { title: i.to_string(), page_url: i.to_string(), thumbnail_url: None })
-            .collect()
+        (0..count).map(|i| ComicResult { title: i.to_string(), page_url: i.to_string(), thumbnail_url: None }).collect()
     }
 
     fn shown(a: &App) -> (&str, usize) {
@@ -2193,13 +2165,8 @@ mod tests {
         show(&mut a, q(), 1, comics(&["T"; 60]));
         // Cards on the first row, after checking that all of them are on screen
         let first_row = |a: &App, width: u16, height: u16| {
-            let cards: Vec<Rect> = a
-                .areas
-                .targets
-                .iter()
-                .filter(|(_, t)| matches!(t, Target::Result(_)))
-                .map(|(area, _)| *area)
-                .collect();
+            let cards: Vec<Rect> =
+                a.areas.targets.iter().filter(|(_, t)| matches!(t, Target::Result(_))).map(|(area, _)| *area).collect();
             assert!(cards.iter().all(|c| c.right() < width && c.bottom() < height && c.width >= 24));
             cards.iter().filter(|c| c.y == cards[0].y).count()
         };
@@ -2513,11 +2480,7 @@ mod tests {
 
     #[test]
     fn tracks_mirrors_and_shows_them() {
-        let mirror = |label: &str, url: &str, source_type| DownloadMirror {
-            label: label.into(),
-            url: url.into(),
-            source_type,
-        };
+        let mirror = |label: &str, url: &str, source_type| DownloadMirror { label: label.into(), url: url.into(), source_type };
         let mut a = app(&[]);
         a.active_tab = ActiveTab::Downloads;
         a.downloads = vec![DownloadTask::new(1, "T".into(), "https://page/".into())];
@@ -2559,9 +2522,7 @@ mod tests {
     async fn downloads_run_one_at_a_time_and_cancel() {
         let mut a = app(&[]);
         a.config.max_concurrent_downloads = 1;
-        a.downloads = (1..=3)
-            .map(|id| DownloadTask::new(id, "T".into(), "http://127.0.0.1:1/".into()))
-            .collect();
+        a.downloads = (1..=3).map(|id| DownloadTask::new(id, "T".into(), "http://127.0.0.1:1/".into())).collect();
         let status = |a: &App| a.downloads.iter().map(|t| t.status.clone()).collect::<Vec<_>>();
         use DownloadStatus::*;
 
@@ -2761,13 +2722,9 @@ mod tests {
 
     fn finished(ok: bool) -> DownloadEvent {
         DownloadEvent::Finished(match ok {
-            true => Ok(Outcome::Saved(download::Saved {
-                size: 1,
-                folder: "/d".into(),
-                files: None,
-                note: None,
-                paths: Vec::new(),
-            })),
+            true => {
+                Ok(Outcome::Saved(download::Saved { size: 1, folder: "/d".into(), files: None, note: None, paths: Vec::new() }))
+            }
             false => Err(anyhow::anyhow!("no mirror worked")),
         })
     }

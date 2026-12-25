@@ -2,7 +2,7 @@
 //! repacking `.cbr` files as asked.
 
 use crate::cbz::is_junk;
-use crate::naming;
+use crate::naming::{self, has_extension};
 use anyhow::{anyhow, Context};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -105,18 +105,12 @@ impl From<io::Error> for Failure {
 }
 
 pub fn is_zip(file: &Path) -> bool {
-    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    has_extension(file, &["zip"])
 }
 
 /// Move `file` into `folder`, unpacking and converting it as `rules` say.
 /// `stem` names a zip of pages. `cancelled` is asked while working. Blocks.
-pub fn place(
-    file: &Path,
-    folder: &Path,
-    stem: &str,
-    rules: Rules,
-    cancelled: impl Fn() -> bool,
-) -> Result<Placed, Failure> {
+pub fn place(file: &Path, folder: &Path, stem: &str, rules: Rules, cancelled: impl Fn() -> bool) -> Result<Placed, Failure> {
     place_within(file, folder, stem, rules, MAX_UNPACKED, cancelled)
 }
 
@@ -140,10 +134,6 @@ fn place_within(
     })
 }
 
-fn has(path: &Path, extensions: &[&str]) -> bool {
-    path.extension().is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
-}
-
 fn convert_and_move(
     file: &Path,
     folder: &Path,
@@ -151,7 +141,7 @@ fn convert_and_move(
     limit: u64,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Placed, Failure> {
-    let (file, note) = if rules.convert_cbr && has(file, &["cbr"]) {
+    let (file, note) = if rules.convert_cbr && has_extension(file, &["cbr"]) {
         convert_cbr(file, rules.extractor, limit, cancelled)?
     } else {
         (file.to_path_buf(), None)
@@ -341,8 +331,8 @@ fn unpack(
     }
 
     // Pages and no comics inside: this is a comic book under the wrong extension
-    if entries.iter().any(|(_, p)| has(p, &PAGE_EXTENSIONS))
-        && entries.iter().all(|(_, p)| has(p, &PAGE_EXTENSIONS) || has(p, &METADATA_EXTENSIONS))
+    if entries.iter().any(|(_, p)| has_extension(p, &PAGE_EXTENSIONS))
+        && entries.iter().all(|(_, p)| has_extension(p, &PAGE_EXTENSIONS) || has_extension(p, &METADATA_EXTENSIONS))
     {
         return move_into(file, folder, format!("{stem}.cbz").as_ref());
     }
@@ -359,9 +349,7 @@ fn unpack(
     fs::create_dir(&staging)?;
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
         .and_then(|()| convert_all(&staging, rules, limit, cancelled))
-        .and_then(|note| {
-            Ok((note, merge(&staging, folder)?))
-        });
+        .and_then(|note| Ok((note, merge(&staging, folder)?)));
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
     let (note, files) = unpacked?;
@@ -371,15 +359,10 @@ fn unpack(
 }
 
 /// Convert every `.cbr` of a pack, if asked. Returns why the first one was kept.
-fn convert_all(
-    dir: &Path,
-    rules: Rules,
-    limit: u64,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Option<String>, Failure> {
+fn convert_all(dir: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool) -> Result<Option<String>, Failure> {
     let mut note = None;
     if rules.convert_cbr {
-        for file in files_under(dir)?.into_iter().filter(|f| has(f, &["cbr"])) {
+        for file in files_under(dir)?.into_iter().filter(|f| has_extension(f, &["cbr"])) {
             let why = convert_cbr(&file, rules.extractor, limit, cancelled)?.1;
             note = note.or(why);
         }
@@ -396,9 +379,11 @@ fn extract(
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), Failure> {
     // A single folder around everything adds nothing
-    let wrapper = entries[0].1.components().next().filter(|first| {
-        entries.iter().all(|(_, p)| p.components().count() > 1 && p.components().next() == Some(*first))
-    });
+    let wrapper = entries[0]
+        .1
+        .components()
+        .next()
+        .filter(|first| entries.iter().all(|(_, p)| p.components().count() > 1 && p.components().next() == Some(*first)));
     let relative_to_wrapper = |path: &Path| match wrapper {
         Some(w) => path.strip_prefix(w).unwrap_or(path).to_path_buf(),
         None => path.to_path_buf(),
@@ -410,7 +395,7 @@ fn extract(
     let mut left = limit;
     for (index, path) in entries {
         let mut relative = relative_to_wrapper(path);
-        if clean && has(&relative, &BOOK_EXTENSIONS) {
+        if clean && has_extension(&relative, &BOOK_EXTENSIONS) {
             let name = relative.file_name().unwrap_or_default().to_string_lossy();
             let cleaned = relative.with_file_name(naming::clean_name(&name));
             if !names.contains(&cleaned) && !staging.join(&cleaned).exists() {
@@ -732,10 +717,7 @@ pub mod tests {
         ]);
         let file = download(&dir, "Pack.zip", &zip);
         put(&file, "Pack", RULES, || false).unwrap();
-        assert_eq!(
-            names(&dir),
-            ["Pack/A (2020) (Webrip).cbz", "Pack/A (2020).cbz", "Pack/B (Digital).cbz", "Pack/B.cbz"]
-        );
+        assert_eq!(names(&dir), ["Pack/A (2020) (Webrip).cbz", "Pack/A (2020).cbz", "Pack/B (Digital).cbz", "Pack/B.cbz"]);
         fs::remove_dir_all(root).unwrap();
     }
 
