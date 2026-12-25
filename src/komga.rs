@@ -3,7 +3,7 @@
 //! The API key goes in a header, and is never part of an error message.
 
 use crate::ownership::{Book, Library, Series};
-use reqwest::header::{HeaderValue, ACCEPT};
+use reqwest::header::{HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::{redirect, Client};
 use serde_json::Value;
 use std::time::Duration;
@@ -51,17 +51,27 @@ pub async fn fetch(url: &str, key: &str) -> Result<Library, String> {
 /// The `content` of every page of one listing
 async fn pages(client: &Client, url: &str, key: &HeaderValue, what: &str) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
+    // Komga before 1.19.0 has no "list" routes
+    let mut legacy = false;
     for page in 0..MAX_PAGES {
-        let response = client
-            .get(format!("{url}/api/v1/{what}?page={page}&size={PAGE_SIZE}"))
-            .header("X-API-Key", key.clone())
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| {
-                let why = if e.is_timeout() { "timed out" } else { "cannot be reached" };
-                format!("Komga {why}")
-            })?;
+        let query = format!("page={page}&size={PAGE_SIZE}");
+        let send = |legacy: bool| {
+            let request = if legacy {
+                client.get(format!("{url}/api/v1/{what}?{query}"))
+            } else {
+                client.post(format!("{url}/api/v1/{what}/list?{query}")).header(CONTENT_TYPE, "application/json").body("{}")
+            };
+            request.header("X-API-Key", key.clone()).header(ACCEPT, "application/json").send()
+        };
+        let failed = |e: reqwest::Error| {
+            let why = if e.is_timeout() { "timed out" } else { "cannot be reached" };
+            format!("Komga {why}")
+        };
+        let mut response = send(legacy).await.map_err(failed)?;
+        if !legacy && matches!(response.status().as_u16(), 404 | 405) {
+            legacy = true;
+            response = send(legacy).await.map_err(failed)?;
+        }
         match response.status().as_u16() {
             401 | 403 => return Err("Komga refused the API key".into()),
             _ if !response.status().is_success() => return Err(format!("Komga: HTTP {}", response.status())),
@@ -90,6 +100,11 @@ pub mod tests {
 
     /// A Komga with two pages of series and of books
     pub async fn mock(status: &'static str) -> (String, Requests) {
+        serve(status, None).await
+    }
+
+    /// As `mock`, but answering every POST with `post_status`, if given
+    async fn serve(status: &'static str, post_status: Option<&'static str>) -> (String, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Requests::default();
@@ -97,9 +112,21 @@ pub mod tests {
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = [0; 4096];
-                let n = socket.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let (mut buffer, mut n) = ([0; 4096], 0);
+                // The body of a POST may come on its own
+                let request = loop {
+                    let read = socket.read(&mut buffer[n..]).await.unwrap();
+                    n += read;
+                    let request = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    let whole = match request.starts_with("POST") {
+                        true => request.ends_with("\r\n\r\n{}"),
+                        false => request.ends_with("\r\n\r\n"),
+                    };
+                    if whole || read == 0 {
+                        break request;
+                    }
+                };
+                let status = post_status.filter(|_| request.starts_with("POST")).unwrap_or(status);
                 let first = request.contains("page=0&");
                 let content = match (request.contains("/api/v1/series"), first) {
                     (true, true) => r#"[{"id":"a","name":"Saga (2012)","metadata":{"title":"Saga"}}]"#,
@@ -125,10 +152,40 @@ pub mod tests {
         }
         let sent = requests.lock().unwrap().clone();
         assert_eq!(sent.len(), 4);
+        assert_eq!(lines(&sent), [post("series", 0), post("series", 1), post("books", 0), post("books", 1)]);
         for request in &sent {
-            let line = request.lines().next().unwrap();
-            assert!(line.contains("size=500") && !line.contains("secretkey"), "{line}");
             assert!(request.contains("x-api-key: secretkey1234"));
+            assert!(request.contains("content-type: application/json") && request.ends_with("\r\n\r\n{}"), "{request}");
+        }
+    }
+
+    fn lines(requests: &[String]) -> Vec<&str> {
+        requests.iter().map(|r| r.lines().next().unwrap()).collect()
+    }
+
+    fn post(what: &str, page: u32) -> String {
+        format!("POST /api/v1/{what}/list?page={page}&size=500 HTTP/1.1")
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_get_on_an_older_server() {
+        for refusal in ["404 Not Found", "405 Method Not Allowed"] {
+            let (url, requests) = serve("200 OK", Some(refusal)).await;
+            let library = fetch(&url, "secretkey1234").await.unwrap();
+            assert!(library.find("Batman #1 (1940)").is_some(), "{refusal}");
+            let sent = requests.lock().unwrap().clone();
+            let get = |what: &str, page: u32| format!("GET /api/v1/{what}?page={page}&size=500 HTTP/1.1");
+            // One refused POST for each listing, then only GET
+            let expected = [
+                post("series", 0),
+                get("series", 0),
+                get("series", 1),
+                post("books", 0),
+                get("books", 0),
+                get("books", 1),
+            ];
+            assert_eq!(lines(&sent), expected);
+            assert!(sent.iter().all(|r| r.contains("x-api-key: secretkey1234")));
         }
     }
 
