@@ -19,6 +19,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 - **Archives:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
 - **Verification:** strips junk files and decodes every page before a `.cbz` is tagged or synced ([archive verification](#archive-verification))
 - **Page Peek:** look through the pages of a finished `.cbz` in the terminal with `p` ([Page Peek](#page-peek))
+- **Notifications:** says when the queue, or each download, is done ([notifications](#notifications))
 - **Image optimization:** optionally scales down and re-encodes pages as JPEG or WebP ([image optimization](#image-optimization); off by default)
 
 ### Sync
@@ -205,6 +206,9 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Sync after download | off | Sync each download as it completes |
 | Delete local after sync | off | Pass `--remove-source-files`, and remove emptied folders |
 | Extra arguments | empty | More `rsync` arguments, quoted as for a shell |
+| Notifications | on | Say when downloads are done; see [Notifications](#notifications) |
+| Notify | When the queue is done | `notify_mode = "queue_complete"` or `"per_download"` |
+| Notify via terminal | off | Use the bell and OSC 9 instead of the desktop, `notify_terminal` in `config.toml` |
 
 | Key or mouse | Action |
 |--------------|--------|
@@ -253,6 +257,17 @@ rsync_extra_args = '--bwlimit=2000'
 - One `rsync` runs at a time. Quitting stops it. On the next start an unfinished sync is queued again with **Sync after download**, and else shows as `Sync failed: Interrupted`, to retry with `s`.
 - SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
+
+### Notifications
+
+With **Notifications** on (the default), `rustcomic` says when downloads are done:
+
+- **When the queue is done:** one summary, such as `3 downloads finished & synced`, `2 finished, 1 failed` or `3 finished (1 sync failed)`, once nothing is downloading or waiting.
+- **After each download:** one for every finished or failed download.
+
+With **Sync after download** and a destination set, both wait for the `rsync`, so that they say how it went. A download that only saved browser links counts as failed. Cancelled downloads are not counted, and cancelling everything says nothing.
+
+On Linux this runs `notify-send` (from `libnotify`), on macOS `osascript`. If that is missing or fails, or with **Notify via terminal** on, the terminal gets a bell and an OSC 9 notification; which of the two it shows depends on the terminal. `tmux` passes on only the bell. Notifications are sent only while `rustcomic` is running.
 
 ### Page Peek
 
@@ -442,7 +457,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, `notify.rs` sends notifications, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 

@@ -6,6 +6,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Changes
 
+- **Notifications:** when the queue or each download is done, after its sync (on by default)
 - **Page Peek:** `p` on a completed download shows its pages in the terminal
 - **Archive verification:** every downloaded `.cbz` is decoded page by page; a corrupt one fails and is not synced
 - **Junk stripping:** `__MACOSX`, `Thumbs.db`, `.DS_Store`, `desktop.ini` and empty files are removed

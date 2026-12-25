@@ -1,5 +1,5 @@
 use crate::app::{ActiveTab, App, InputFocus, LayoutAreas, Modal, OptionItem, Target, ViewMode};
-use crate::config::{self, PageFormat};
+use crate::config::{self, NotifyMode, PageFormat};
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
 use crate::peek::{self, Peek};
 use crate::rsync::SyncState;
@@ -237,6 +237,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
             OptionItem::ComicVine => Some("Experimental"),
             OptionItem::KomgaUrl => Some("Komga"),
             OptionItem::RsyncDestination => Some("Rsync"),
+            OptionItem::Notifications => Some("Notifications"),
             _ => None,
         };
         if let Some(heading) = heading {
@@ -324,6 +325,9 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::RsyncAutoSync => "Sync after download",
         OptionItem::RsyncDeleteLocal => "Delete local after sync",
         OptionItem::RsyncExtraArgs => "Extra arguments",
+        OptionItem::Notifications => "Notifications",
+        OptionItem::NotifyMode => "Notify",
+        OptionItem::NotifyTerminal => "Notify via terminal",
     };
     let dim = Style::default().fg(Color::DarkGray);
 
@@ -363,6 +367,10 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::ListResults => Span::raw(app.config.page_size(ViewMode::List).to_string()),
         OptionItem::MaxColumns => Span::raw(app.config.grid_columns().to_string()),
         OptionItem::ParallelDownloads => Span::raw(app.config.concurrent_downloads().to_string()),
+        OptionItem::NotifyMode => Span::raw(match app.config.notify_mode {
+            NotifyMode::QueueComplete => "When the queue is done",
+            NotifyMode::PerDownload => "After each download",
+        }),
         OptionItem::OptimizeFormat => Span::raw(match app.config.optimize_format {
             PageFormat::Jpeg => "JPEG",
             PageFormat::Webp => "WebP",
@@ -449,6 +457,9 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         }
         OptionItem::RsyncDeleteLocal => "Remove the local files, and emptied folders, once they are synced.".into(),
         OptionItem::RsyncExtraArgs => "More rsync arguments, quoted as for a shell, e.g. -e \"ssh -p 2222\".".into(),
+        OptionItem::Notifications => "Say when downloads are done, after their automatic sync if it is on.".into(),
+        OptionItem::NotifyMode => "One summary for the whole queue, or one notification per download. Enter changes.".into(),
+        OptionItem::NotifyTerminal => "Use the terminal's bell and OSC 9, e.g. over SSH. Also used if the desktop fails.".into(),
         OptionItem::StagingDir => {
             let off = if app.config.use_local_staging { "" } else { " (local staging is off)" };
             let blank = if app.config.staging_dir.trim().is_empty() { "Blank uses " } else { "Work goes into " };

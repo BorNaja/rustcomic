@@ -1,8 +1,9 @@
+use crate::notify::{self, Notice};
 use crate::peek::{self, Peek};
 use crate::rsync::{self, SyncState};
 use crate::archive::Extractor;
 use crate::comicvine::{self, ComicVine};
-use crate::config::{self, AppConfig, PageFormat};
+use crate::config::{self, AppConfig, NotifyMode, PageFormat};
 use crate::covers::{Covers, Placement};
 use crate::download::{
     self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Lookup, Outcome,
@@ -21,6 +22,7 @@ use crate::Args;
 use crate::ui;
 use anyhow::Result;
 use futures_util::future::join_all;
+use crossterm::{execute, style::Print};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -76,6 +78,8 @@ pub(crate) enum Message {
         id: u64,
         answer: peek::Answer,
     },
+    /// No desktop notifier showed this
+    Unnotified(Notice),
     /// How the rsync of a download ended
     Synced {
         id: u64,
@@ -225,11 +229,14 @@ pub enum OptionItem {
     RsyncAutoSync,
     RsyncDeleteLocal,
     RsyncExtraArgs,
+    Notifications,
+    NotifyMode,
+    NotifyTerminal,
 }
 
 impl OptionItem {
-    /// In the order shown: the search filters, downloads and organization, then display, experiments, Komga and rsync
-    pub const ALL: [OptionItem; 31] = [
+    /// In the order shown: the search filters, downloads and organization, then display, experiments, Komga, rsync and notifications
+    pub const ALL: [OptionItem; 34] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -261,6 +268,9 @@ impl OptionItem {
         Self::RsyncAutoSync,
         Self::RsyncDeleteLocal,
         Self::RsyncExtraArgs,
+        Self::Notifications,
+        Self::NotifyMode,
+        Self::NotifyTerminal,
     ];
 
     /// The setting behind a number changed in steps, with its bounds
@@ -297,6 +307,8 @@ impl OptionItem {
             Self::EmbedComicInfo => Some(&mut config.embed_comicinfo_xml),
             Self::RsyncAutoSync => Some(&mut config.rsync_auto_sync),
             Self::RsyncDeleteLocal => Some(&mut config.rsync_delete_local),
+            Self::Notifications => Some(&mut config.notifications),
+            Self::NotifyTerminal => Some(&mut config.notify_terminal),
             _ => None,
         }
     }
@@ -486,6 +498,11 @@ pub struct App {
     pub(crate) sender: mpsc::UnboundedSender<Message>,
     search: Option<JoinHandle<()>>,
     active_downloads: Vec<ActiveDownload>,
+    /// What became of the downloads since the queue was last empty
+    batch: notify::Batch,
+    /// Notifications to send, and escape codes to write between draws
+    notices: Vec<Notice>,
+    terminal_out: String,
     /// A job of Page Peek is running
     pub(crate) peek_busy: bool,
     /// The one rsync that is running; the others wait as `Queued`
@@ -581,6 +598,9 @@ impl App {
             sender,
             search: None,
             active_downloads: Vec::new(),
+            batch: notify::Batch::default(),
+            notices: Vec::new(),
+            terminal_out: String::new(),
             peek_busy: false,
             active_sync: None,
             last_id: 0,
@@ -737,6 +757,8 @@ impl App {
             self.update_downloads();
             changed |= self.update_syncs();
             self.pump_peek();
+            self.settle_batch();
+            self.send_notices();
         }
         Ok(())
     }
@@ -1090,6 +1112,11 @@ impl App {
         if let Some((count, steps)) = item.count(&mut self.config) {
             // Up a step, and round to the lowest after the highest
             count.set(if count.get() >= steps.max { steps.min } else { steps.next(count.get(), true) });
+        } else if item == OptionItem::NotifyMode {
+            self.config.notify_mode = match self.config.notify_mode {
+                NotifyMode::QueueComplete => NotifyMode::PerDownload,
+                NotifyMode::PerDownload => NotifyMode::QueueComplete,
+            };
         } else if item == OptionItem::OptimizeFormat {
             self.config.optimize_format = match self.config.optimize_format {
                 PageFormat::Jpeg => PageFormat::Webp,
@@ -1532,6 +1559,7 @@ impl App {
     pub(crate) fn handle_message(&mut self, message: Message) {
         match message {
             Message::Peek { id, answer } => self.show_peek(id, answer),
+            Message::Unnotified(notice) => self.terminal_out += &notify::terminal(&notice),
             Message::Search { id, load, result } => {
                 if id == self.search_id {
                     self.search = None;
@@ -1614,6 +1642,8 @@ impl App {
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else {
             return;
         };
+        // Whether this event ends the download, and well
+        let mut ended = None;
         match event {
             DownloadEvent::Mirrors(mirrors) => {
                 task.mirrors = mirrors
@@ -1670,6 +1700,7 @@ impl App {
             }
             // Also when cancelled too late: the file is there, so say so
             DownloadEvent::Finished(Ok(Outcome::Saved(saved))) => {
+                ended = Some(true);
                 task.status = DownloadStatus::Completed;
                 task.bytes_downloaded = saved.size;
                 task.total_bytes = saved.size;
@@ -1681,6 +1712,8 @@ impl App {
                 }
             }
             DownloadEvent::Finished(Ok(Outcome::LinksSaved(path))) => {
+                // Nothing was downloaded
+                ended = Some(false);
                 task.status = DownloadStatus::LinksSaved;
                 task.bytes_downloaded = 0;
                 task.total_bytes = 0;
@@ -1696,12 +1729,68 @@ impl App {
             }
             DownloadEvent::Finished(Err(e)) => {
                 if task.status != DownloadStatus::Cancelled {
+                    ended = Some(false);
                     task.status = DownloadStatus::Failed;
                     task.error = Some(format!("{:#}", e));
                 }
             }
         }
+        if let Some(ok) = ended {
+            let will_sync = ok && task.sync == SyncState::Queued;
+            self.batch.downloaded(id, ok, will_sync);
+            if !will_sync {
+                self.notify_download(id, ok, None);
+            }
+        }
         self.record_history(&[]);
+    }
+
+    fn notify_download(&mut self, id: u64, ok: bool, synced: Option<bool>) {
+        if !self.config.notifications || self.config.notify_mode != NotifyMode::PerDownload {
+            return;
+        }
+        if let Some(task) = self.downloads.iter().find(|t| t.id == id) {
+            self.notices.push(notify::item(&task.title, ok, synced));
+        }
+    }
+
+    /// Sum up the downloads once none is running or waiting, and their
+    /// automatic syncs have ended
+    fn settle_batch(&mut self) {
+        use DownloadStatus::{Downloading, Extracting, Pending};
+        let busy = !self.active_downloads.is_empty()
+            || self.batch.is_syncing()
+            || self.downloads.iter().any(|t| matches!(t.status, Pending | Downloading | Extracting));
+        if busy {
+            return;
+        }
+        let summary = self.batch.take();
+        if self.config.notifications && self.config.notify_mode == NotifyMode::QueueComplete {
+            self.notices.extend(summary);
+        }
+    }
+
+    /// Hand the notices to the desktop, or else to the terminal. Only for the
+    /// event loop: it writes to the screen's terminal.
+    fn send_notices(&mut self) {
+        for notice in std::mem::take(&mut self.notices) {
+            if self.config.notify_terminal {
+                self.terminal_out += &notify::terminal(&notice);
+                continue;
+            }
+            let sender = self.sender.clone();
+            tokio::spawn(async move {
+                if !notify::run(notify::desktop(&notice)).await {
+                    // Fails only when the app is quitting
+                    let _ = sender.send(Message::Unnotified(notice));
+                }
+            });
+        }
+        if !self.terminal_out.is_empty() {
+            let out = std::mem::take(&mut self.terminal_out);
+            // Nothing to do if the terminal is gone
+            let _ = execute!(std::io::stdout(), Print(out));
+        }
     }
 
     /// Queue the completed downloads in `range` that are neither synced nor on their way
@@ -1747,6 +1836,10 @@ impl App {
 
     fn finish_sync(&mut self, id: u64, result: Result<(), String>) {
         self.active_sync = None;
+        let ok = result.is_ok();
+        if self.batch.synced(id, ok) {
+            self.notify_download(id, true, Some(ok));
+        }
         if let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) {
             task.sync = match result {
                 Ok(()) => SyncState::Synced,
@@ -2598,6 +2691,110 @@ mod tests {
         assert!(screen(&mut a).contains("Parallel downloads 1"));
     }
 
+    fn finished(ok: bool) -> DownloadEvent {
+        DownloadEvent::Finished(match ok {
+            true => Ok(Outcome::Saved(download::Saved {
+                size: 1,
+                folder: "/d".into(),
+                files: None,
+                note: None,
+                paths: Vec::new(),
+            })),
+            false => Err(anyhow::anyhow!("no mirror worked")),
+        })
+    }
+
+    /// An app with `count` downloads waiting, and its ids
+    fn batch(count: usize, mode: NotifyMode, auto_sync: bool) -> (App, Vec<u64>) {
+        let mut a = app(&[]);
+        a.config.notify_mode = mode;
+        a.config.rsync_auto_sync = auto_sync;
+        a.config.rsync_destination = "nas:/comics".into();
+        for n in 1..=count {
+            a.queue(format!("Saga #{n}"), "u".into(), "/d".into(), None);
+        }
+        let ids = a.downloads.iter().map(|t| t.id).collect();
+        (a, ids)
+    }
+
+    /// The bodies of the notices since the last call
+    fn notices(a: &mut App) -> Vec<String> {
+        a.settle_batch();
+        std::mem::take(&mut a.notices).into_iter().map(|n| n.body).collect()
+    }
+
+    #[test]
+    fn one_summary_once_the_queue_and_syncs_drain() {
+        let (mut a, ids) = batch(3, NotifyMode::QueueComplete, true);
+        a.handle_download_event(ids[0], finished(true));
+        a.handle_download_event(ids[1], finished(true));
+        a.finish_sync(ids[0], Ok(()));
+        assert!(notices(&mut a).is_empty(), "one still waits");
+        a.handle_download_event(ids[2], finished(false));
+        assert!(notices(&mut a).is_empty(), "a sync still waits");
+        a.finish_sync(ids[1], Err("no route".into()));
+        assert_eq!(notices(&mut a), ["2 finished, 1 failed (1 sync failed)"]);
+        assert!(notices(&mut a).is_empty());
+
+        // A retry of the sync by hand is no download
+        a.finish_sync(ids[1], Ok(()));
+        assert!(notices(&mut a).is_empty());
+
+        // The counts start again
+        a.queue("Saga #4".into(), "u".into(), "/d".into(), None);
+        let id = a.downloads[3].id;
+        a.handle_download_event(id, finished(true));
+        a.finish_sync(id, Ok(()));
+        assert_eq!(notices(&mut a), ["1 download finished & synced"]);
+
+        let (mut a, ids) = batch(1, NotifyMode::QueueComplete, false);
+        a.handle_download_event(ids[0], finished(true));
+        assert_eq!(notices(&mut a), ["1 download finished"]);
+    }
+
+    #[test]
+    fn cancelled_downloads_alone_say_nothing() {
+        for mode in [NotifyMode::QueueComplete, NotifyMode::PerDownload] {
+            let (mut a, ids) = batch(2, mode, false);
+            a.active_tab = ActiveTab::Downloads;
+            a.downloads[1].status = DownloadStatus::Downloading;
+            for row in 0..2 {
+                a.downloads_state.select(Some(row));
+                a.handle_key(KeyEvent::from(KeyCode::Char('c')));
+            }
+            // What the running one reports once stopped
+            a.handle_download_event(ids[1], finished(false));
+            assert!(notices(&mut a).is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn each_download_is_told_of_after_its_sync() {
+        let (mut a, ids) = batch(3, NotifyMode::PerDownload, true);
+        a.handle_download_event(ids[0], finished(true));
+        assert!(notices(&mut a).is_empty(), "not synced yet");
+        a.finish_sync(ids[0], Ok(()));
+        a.handle_download_event(ids[1], finished(false));
+        a.handle_download_event(ids[2], finished(true));
+        a.finish_sync(ids[2], Err("no route".into()));
+        a.settle_batch();
+        let sent: Vec<(String, String)> = std::mem::take(&mut a.notices).into_iter().map(|n| (n.title, n.body)).collect();
+        let sent: Vec<(&str, &str)> = sent.iter().map(|(t, b)| (t.as_str(), b.as_str())).collect();
+        let expected = [
+            ("Download finished & synced", "Saga #1"),
+            ("Download failed", "Saga #2"),
+            ("Download finished, sync failed", "Saga #3"),
+        ];
+        assert_eq!(sent, expected);
+
+        for mode in [NotifyMode::QueueComplete, NotifyMode::PerDownload] {
+            let (mut a, ids) = batch(1, mode, false);
+            a.config.notifications = false;
+            a.handle_download_event(ids[0], finished(true));
+            assert!(notices(&mut a).is_empty(), "{mode:?}");
+        }
+    }
+
     #[tokio::test]
     async fn downloads_are_queued_for_rsync() {
         use DownloadStatus::Completed;
@@ -2748,7 +2945,7 @@ mod tests {
     #[test]
     fn every_toggle_flips_by_key_and_click() {
         let toggles = OptionItem::ALL.into_iter().filter(|i| i.flag(&mut AppConfig::default()).is_some());
-        assert_eq!(toggles.clone().count(), 13);
+        assert_eq!(toggles.clone().count(), 15);
         for item in toggles {
             let mut a = options(&[]);
             let start = flag(&mut a, item);

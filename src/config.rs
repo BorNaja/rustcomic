@@ -65,6 +65,11 @@ pub struct AppConfig {
     pub rsync_delete_local: bool,
     /// More arguments for `rsync`, quoted as for a shell
     pub rsync_extra_args: String,
+    /// Say when downloads are done
+    pub notifications: bool,
+    pub notify_mode: NotifyMode,
+    /// Notify with the terminal's bell and OSC 9, not through the desktop
+    pub notify_terminal: bool,
 }
 
 impl Default for AppConfig {
@@ -102,6 +107,9 @@ impl Default for AppConfig {
             rsync_auto_sync: false,
             rsync_delete_local: false,
             rsync_extra_args: String::new(),
+            notifications: true,
+            notify_mode: NotifyMode::QueueComplete,
+            notify_terminal: false,
         }
     }
 }
@@ -112,6 +120,15 @@ impl Default for AppConfig {
 pub enum PageFormat {
     Jpeg,
     Webp,
+}
+
+/// When a notification is sent
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMode {
+    /// Once, when nothing is left to download or sync
+    QueueComplete,
+    PerDownload,
 }
 
 /// Bounds and step of the result counts
@@ -330,6 +347,9 @@ mod tests {
             rsync_auto_sync: true,
             rsync_delete_local: true,
             rsync_extra_args: r#"-e "ssh -p 2222""#.into(),
+            notifications: false,
+            notify_mode: NotifyMode::PerDownload,
+            notify_terminal: true,
         }
     }
 
@@ -344,6 +364,9 @@ mod tests {
         }
         // Missing keys keep their defaults
         fs::write(&path, "auto_unzip = false\n").unwrap();
+        let old = load(&path).unwrap().unwrap();
+        assert!(old.notifications && !old.notify_terminal);
+        assert_eq!(old.notify_mode, NotifyMode::QueueComplete);
         assert_eq!(load(&path).unwrap(), Some(AppConfig { auto_unzip: false, ..AppConfig::default() }));
         assert_eq!(load(&path).unwrap().unwrap().max_grid_columns, 8);
         assert!(load(&path).unwrap().unwrap().organize_series_folders);

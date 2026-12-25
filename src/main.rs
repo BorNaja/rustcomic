@@ -15,6 +15,7 @@ mod input;
 mod kitty;
 mod komga;
 mod naming;
+mod notify;
 mod overrides;
 mod ownership;
 mod peek;
