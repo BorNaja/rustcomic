@@ -1,23 +1,35 @@
 # rustcomic
 
-A terminal UI for searching and downloading comics from [getcomics.org](https://getcomics.org/), rewritten in Rust from the original [Python version](https://github.com/UlucKaymak/getcomics-downloader).
+A terminal UI for [getcomics.org](https://getcomics.org/): browse covers, download several comics at once, file them by series and push them to your server. Written in Rust, after the original [Python version](https://github.com/UlucKaymak/getcomics-downloader); the Linux release binaries are statically linked.
+
+**New in v0.4.0:** parallel downloads, a queue that survives restarts, `rsync` push, `Title (Year)` series folders and clearer multi-select. See the [changelog](CHANGELOG.md).
 
 ## Features
 
-- Opens on the latest releases, with tabs for Marvel, DC, Image and Indie
-- Info pane (`i`) with synopsis, size, contents and mirrors
-- Covers cached on disk between runs
-- Experimental: ComicVine metadata and `ComicInfo.xml` tagging
-- Search getcomics.org and page through the results
-- Browse results as a cover grid, a list, or one scrollable grid of all pages
-- Keyboard and mouse control
-- Background download queue, up to 5 downloads at once (2 by default), with progress and cancel
-- Falls back to the next mirror when one fails, and saves links that need a browser to a text file
-- Saves each comic in a folder for it or its series, with cleaned file names
-- Unpacks `.zip` packs and can repack `.cbr` files as `.cbz`
-- Search filters and download settings can be saved as defaults
+### Download
 
-Interrupted downloads are not resumed: the partial file is removed.
+- **Parallel downloads:** 1 to 5 at once (2 by default). Each has its own progress, cancel (`c`) and staging and unpack folder
+- **A queue that survives restarts:** unfinished downloads start again on launch and resume with HTTP `Range` where the server allows it ([history and resume](#history-and-resume))
+- **Mirror fallback:** the next mirror is tried when one fails; links that need a browser are saved to a text file
+
+### Organize
+
+- **Series folders:** `Void Rivals (2023)/`, named from ComicVine and filled into the `D` prompt ([series folders](#series-folders); experimental, needs a free API key)
+- **`ComicInfo.xml`:** optionally embedded in downloaded `.cbz` files, also through ComicVine
+- **Archive pipeline:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
+
+### Sync
+
+- **`rsync` push:** send finished downloads to a server or NAS, such as the library folder that Komga or Kavita reads, by key or automatically ([rsync](#rsync))
+- **Safe by default:** one transfer at a time, no hanging password prompts over SSH, and deleting the local copy is opt-in
+
+### Browse
+
+- **Latest, Marvel, DC, Image and Indie** on keys `1`-`5`, plus search
+- **Cover grid, list or endless scroll,** with covers cached on disk
+- **Multi-select you can see:** `[✓]` and `✓ SELECTED` badges and an `N selected` counter
+- **Info pane** (`i`) with synopsis, size, contents and mirrors
+- **Keyboard and mouse** control, with filters and settings saved as defaults
 
 ## Terminal support
 
@@ -93,7 +105,7 @@ rustcomic
 
 A key in the settings wins over the variable. It is saved in `config.toml` (readable by its owner only), shown as `••••abcd` in Options, and never part of an error message.
 
-ComicVine is asked only when the Info pane is open, to name a series folder (at download time or in the `D` prompt, waiting at most 5 seconds), or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts, and `m` cycles through up to five matches; the choice is kept until you quit. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
+ComicVine is asked only when the Info pane is open, to name a series folder (at download time or in the `D` prompt, one lookup at a time, each given at most 5 seconds), or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts, and `m` cycles through up to five matches; the choice is kept until you quit. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
 
 With **Embed ComicInfo.xml** also on, a single downloaded comic that ends up as `.cbz` gets a `ComicInfo.xml`, unless it has one already. A High or Medium match is needed, or one you chose with `m`. Packs of several files, `.cbr` and `.pdf` files are not tagged. A failed lookup never fails a download; the list says why there are no tags.
 
@@ -153,6 +165,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | ComicVine metadata | off | Experimental, see above |
 | ComicVine API key | empty | Blank uses `COMICVINE_API_KEY` |
 | Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
+| Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 | Grid results | 12 | Results per grid page, and per batch added by Scroll (6 to 96, `+`/`-`) |
 | List results | 24 | Results per list page (6 to 96, `+`/`-`) |
 | Max grid columns | 8 | The most columns the grid gets (1 to 16, `+`/`-`) |
@@ -160,7 +173,6 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Sync after download | off | Sync each download as it completes |
 | Delete local after sync | off | Pass `--remove-source-files`, and remove emptied folders |
 | Extra arguments | empty | More `rsync` arguments, quoted as for a shell |
-| Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 
 | Key or mouse | Action |
 |--------------|--------|
@@ -174,9 +186,9 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | `r` | Restore the built-in defaults; the file changes only on the next save |
 | `Esc` | Back to Browse |
 
-`~` and `~/...` are expanded in directories. `(unsaved)` shows while the settings differ from the saved ones. A change applies to downloads queued after it; queued and running downloads keep their settings.
+`~` and `~/...` are expanded in directories. `(unsaved)` shows while the settings differ from the saved ones. A change applies to downloads queued after it; queued and running downloads keep their settings. **Parallel downloads** and the rsync settings apply right away.
 
-The default staging directory is on disk, as many Linux systems hold `/tmp` in memory. Only if no cache or home directory can be found is `rustcomic-staging` in the system temp directory used. A killed run can leave `rustcomic-*` folders in the staging directory (in the output directory with Local staging off), and the cache is not cleared on reboot, so delete them by hand. A download that could not be moved is kept there too; the error names it.
+The default staging directory is on disk, as many Linux systems hold `/tmp` in memory. Only if no cache or home directory can be found is `rustcomic-staging` in the system temp directory used. Interrupted downloads keep their partial files in `rustcomic-*` folders in the staging directory (in the output directory with Local staging off) until they resume. A killed run can leave others behind, and the cache is not cleared on reboot: delete them by hand once nothing is waiting to resume. A download that could not be moved is kept there too; the error names it.
 
 ### Saved defaults
 
@@ -227,7 +239,7 @@ Press `v` on a download to see every mirror, its URL and what happened to it.
 
 ### History and resume
 
-The Downloads list is kept between sessions in `history.json`, in `~/.local/share/rustcomic/` on Linux (`$XDG_DATA_HOME` if set) and the platform's data directory elsewhere. A download that was running or waiting when the app quit starts again, and goes on from its partial file if the server supports HTTP `Range` and the file is still the same size. Otherwise it starts over. `c` removes the partial file.
+The Downloads list is kept between sessions in `history.json`, replaced as a whole on each save so that it is never left half written. It is in `~/.local/share/rustcomic/` on Linux (`$XDG_DATA_HOME` if set) and the platform's data directory elsewhere. A download that was running or waiting when the app quit starts again, and goes on from its partial file if the server supports HTTP `Range` and the file is still the same size. Otherwise it starts over. `c` removes the partial file.
 
 `d` hides finished, failed and cancelled downloads from the list. Their records stay in the file. A broken `history.json` is renamed to `history.corrupt-<time>.json`, and the app starts with an empty list. A second `rustcomic` running at the same time records nothing.
 
@@ -238,7 +250,7 @@ The Downloads list is kept between sessions in `history.json`, in `~/.local/shar
 | `Saga 1.cbz` (also `.cbr`, `.pdf`, `.rar`) | `Saga 1/Saga 1.cbz` |
 | `Saga Pack.zip` holding comics | `Saga Pack/<files from the zip>` |
 | `Saga 2.zip` holding only page images | `Saga 2/Saga 2.cbz` (renamed, not unpacked) |
-| Links for a browser | `<Title>_links.txt`, in no subfolder |
+| Links for a browser | `<Title>_links.txt`, in the series folder if there is one, else in no subfolder |
 
 The table shows the default settings. With Group by series, the folder is the series name.
 
@@ -282,7 +294,7 @@ Covers are drawn with the best method the terminal supports, detected at startup
 | Click a feed, the search bar or `[×]` | Show the feed, type a search, leave it |
 | Click a result or download | Move the cursor to it |
 | Click an option | Flip its checkbox or edit its directory |
-| Double-click a result, or click its `[ ]` / `✓ SELECTED` | Toggle selection |
+| Double-click a result, or click its `[ ]`, `[✓]` or `✓ SELECTED` | Toggle selection |
 | Click in the search box | Place the text cursor |
 | Scroll wheel over results, downloads or options | Move the cursor and scroll; one row of covers per step in the grid |
 | Middle click a result | Open its Info pane |
