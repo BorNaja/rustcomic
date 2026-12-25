@@ -13,6 +13,7 @@ mod info;
 mod input;
 mod kitty;
 mod naming;
+mod overrides;
 mod rsync;
 mod scraper;
 mod ui;
@@ -58,6 +59,7 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(args, config::path())?;
     if let Some(path) = history::path() {
+        app.load_overrides(path.with_file_name("comicvine_overrides.json"));
         app.load_history(path);
     }
 

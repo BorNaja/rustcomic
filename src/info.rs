@@ -1,4 +1,5 @@
-//! The Info pane: details of one comic, fetched when asked for.
+//! The Info pane: details of one comic, fetched when asked for, and the picker
+//! of its ComicVine volume.
 
 use crate::app::{directory, App, Message, Modal};
 use crate::input::edit_text;
@@ -37,21 +38,26 @@ impl FolderPrompt {
 /// What is known from ComicVine about one page, kept for the session
 #[derive(Default)]
 pub struct VineState {
+    /// The chosen or best one first
     pub matches: Vec<ComicVineMatch>,
-    pub chosen: usize,
-    /// The user chose it, so tagging may use it whatever its confidence
-    pub picked: bool,
-    /// Of the chosen match
+    /// Of the first match
     pub meta: Option<MergedMetadata>,
     pub loading: bool,
     /// Why there is nothing, in a few words
     pub note: Option<String>,
+    /// Only the answer to the last request counts
+    pub request: u64,
 }
 
 pub struct VineAnswer {
     pub matches: Vec<ComicVineMatch>,
-    pub chosen: usize,
     pub meta: Option<MergedMetadata>,
+}
+
+/// The candidates of the Info pane's comic, to choose its volume from
+pub struct MatchPicker {
+    pub back: InfoPane,
+    pub cursor: usize,
 }
 
 pub struct InfoPane {
@@ -67,6 +73,7 @@ impl App {
         match &mut self.active_modal {
             Some(Modal::Info(info)) => Some(info),
             Some(Modal::Folder(prompt)) => prompt.back.as_mut(),
+            Some(Modal::Matches(picker)) => Some(&mut picker.back),
             _ => None,
         }
     }
@@ -78,8 +85,7 @@ impl App {
         let url = comic.page_url.clone();
         // Again after a failure, not after an answer
         if !self.vine_states.get(&url).is_some_and(|s| s.loading || s.meta.is_some()) {
-            let chosen = self.vine_states.get(&url).map_or(0, |s| s.chosen);
-            self.ask_vine(chosen);
+            self.ask_vine();
         }
         if self.details.contains_key(&url) || !self.fetching_details.insert(url.clone()) {
             return;
@@ -92,66 +98,96 @@ impl App {
         });
     }
 
-    /// Fetch the matches of the shown comic, and the details of the one at `chosen`
-    fn ask_vine(&mut self, chosen: usize) {
-        let Some(Modal::Info(info)) = &self.active_modal else { return };
+    /// The comic of the Info pane, also while the picker is over it
+    fn vine_comic(&self) -> Option<&ComicResult> {
+        match &self.active_modal {
+            Some(Modal::Info(info)) => Some(&info.comic),
+            Some(Modal::Matches(picker)) => Some(&picker.back.comic),
+            _ => None,
+        }
+    }
+
+    /// Fetch the matches of the shown comic, and the details of the first
+    fn ask_vine(&mut self) {
         let Some(vine) = self.vine_client() else { return };
-        let (url, title) = (info.comic.page_url.clone(), info.comic.title.clone());
+        let Some(comic) = self.vine_comic() else { return };
+        let (url, title) = (comic.page_url.clone(), comic.title.clone());
+        self.last_id += 1;
+        let request = self.last_id;
         let state = self.vine_states.entry(url.clone()).or_default();
-        state.loading = true;
-        state.chosen = chosen;
-        state.meta = None;
-        state.note = None;
-        let mut matches = state.matches.clone();
+        *state = VineState { matches: std::mem::take(&mut state.matches), loading: true, request, meta: None, note: None };
         let sender = self.sender.clone();
         tokio::spawn(async move {
             let result = async {
                 let parsed = comicvine::parse_title(&title);
-                if matches.is_empty() {
-                    matches = vine.search(&parsed, comicvine::publisher_hint(&url)).await?;
-                }
-                let meta = match matches.get(chosen) {
+                let matches = vine.ranked(&parsed, comicvine::publisher_hint(&url)).await?;
+                let meta = match matches.first() {
                     Some(found) => Some(vine.metadata(&parsed, found).await?),
                     None => None,
                 };
-                Ok(VineAnswer { matches, chosen, meta })
+                Ok(VineAnswer { matches, meta })
             }
             .await;
-            let _ = sender.send(Message::Vine { url, result });
+            let _ = sender.send(Message::Vine { url, request, result });
         });
     }
 
-    pub(crate) fn show_vine(&mut self, url: String, result: Result<VineAnswer>) {
-        let Some(state) = self.vine_states.get_mut(&url) else { return };
+    pub(crate) fn show_vine(&mut self, url: String, request: u64, result: Result<VineAnswer>) {
+        // Not one asked for before the last
+        let Some(state) = self.vine_states.get_mut(&url).filter(|s| s.request == request) else { return };
+        state.loading = false;
         match result {
-            // Not the one asked for last
-            Ok(answer) if answer.chosen != state.chosen => {}
             Ok(answer) => {
-                state.loading = false;
                 state.note = answer.matches.is_empty().then(|| "No ComicVine match".to_string());
                 state.matches = answer.matches;
                 state.meta = answer.meta;
             }
-            Err(e) => {
-                state.loading = false;
-                state.note = Some(format!("{e:#}"));
-            }
+            Err(e) => state.note = Some(format!("{e:#}")),
         }
     }
 
-    /// `m`: the next of the matches, or another try after a failure
-    fn next_match(&mut self) {
-        let Some(Modal::Info(info)) = &self.active_modal else { return };
-        let Some(state) = self.vine_states.get_mut(&info.comic.page_url) else {
-            return self.ask_vine(0);
-        };
-        let next = match state.matches.len() {
-            0 => 0,
-            count if state.meta.is_some() || state.loading => (state.chosen + 1) % count,
-            _ => state.chosen,
-        };
-        state.picked = !state.matches.is_empty();
-        self.ask_vine(next);
+    /// `m`: choose the volume; also another try after a failure
+    fn open_matches(&mut self) {
+        if self.vine_client().is_none() {
+            return;
+        }
+        let Some(Modal::Info(info)) = self.active_modal.take() else { return };
+        let answered = self.vine_states.get(&info.comic.page_url).is_some_and(|s| s.loading || s.meta.is_some());
+        self.active_modal = Some(Modal::Matches(MatchPicker { back: info, cursor: 0 }));
+        if !answered {
+            self.ask_vine();
+        }
+    }
+
+    pub(crate) fn handle_matches(&mut self, code: KeyCode) {
+        let Some(Modal::Matches(picker)) = &mut self.active_modal else { return };
+        let state = self.vine_states.get(&picker.back.comic.page_url).filter(|s| !s.loading);
+        let count = state.map_or(0, |s| s.matches.len());
+        let parsed = comicvine::parse_title(&picker.back.comic.title);
+        match code {
+            KeyCode::Esc | KeyCode::Char('m') => self.close_modal(),
+            KeyCode::Up | KeyCode::Char('k') => picker.cursor = picker.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => picker.cursor = (picker.cursor + 1).min(count.saturating_sub(1)),
+            KeyCode::Enter => {
+                let Some(found) = state.and_then(|s| s.matches.get(picker.cursor)).cloned() else { return };
+                let saved = self.vine.overrides.lock().unwrap_or_else(|e| e.into_inner()).set(&parsed, &found);
+                self.refresh_vine(saved);
+                self.close_modal();
+            }
+            KeyCode::Char('x') | KeyCode::Backspace if self.vine.chosen(&parsed).is_some() => {
+                picker.cursor = 0;
+                let saved = self.vine.overrides.lock().unwrap_or_else(|e| e.into_inner()).clear(&parsed);
+                self.refresh_vine(saved);
+            }
+            _ => {}
+        }
+    }
+
+    /// After a choice: what was known of any page may be of the wrong volume
+    fn refresh_vine(&mut self, saved: Result<(), String>) {
+        self.error_message = saved.err();
+        self.vine_states.clear();
+        self.ask_vine();
     }
 
     pub(crate) fn show_details(&mut self, url: String, result: Result<ComicDetails>) {
@@ -182,7 +218,7 @@ impl App {
                     info.scroll = info.scroll.saturating_add(1);
                 }
             }
-            KeyCode::Char('m') => self.next_match(),
+            KeyCode::Char('m') => self.open_matches(),
             KeyCode::Enter => {
                 if let Some(Modal::Info(info)) = self.active_modal.take() {
                     self.download(vec![info.comic], self.config.output_dir.clone());
@@ -282,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merges_comicvine_and_cycles_matches() {
+    async fn merges_comicvine_and_picks_a_match() {
         let (vine, requests) = crate::comicvine::tests::mock("200 OK").await;
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.vine = vine;
@@ -306,17 +342,32 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let shown = screen(&mut app, 100, 40);
-        for part in ["GetComics + ComicVine [Experimental]", "Match 1/2", "High", "BKV", "[m] ComicVine match"] {
+        for part in ["GetComics + ComicVine [Experimental]", "Match: Saga (2012)", "High", "BKV", "[m] Match volume"] {
             assert!(shown.contains(part), "{part} is not shown");
         }
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        let shown = screen(&mut app, 100, 40);
+        for part in ["Saga (2012) · Image · 70 issues", "Swamp Thing (1982) · ? · 45 issues", "auto", "[Enter] Use"] {
+            assert!(shown.contains(part), "{part} is not shown");
+        }
+        // The second becomes the match, and tags and names the download
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.active_modal, Some(Modal::Info(_))));
         while !wait(&mut app) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(screen(&mut app, 100, 40).contains("Match 2/2"));
+        assert!(screen(&mut app, 100, 40).contains("Match: Saga of the Swamp Thing (1982) - chosen by you"));
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));
-        assert_eq!(app.vine_states["http://127.0.0.1:1/"].chosen, 0);
-        assert!(app.vine_states["http://127.0.0.1:1/"].picked);
+        let shown = screen(&mut app, 100, 40);
+        assert!(shown.contains("saved") && shown.contains("[x] Auto-match"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        while !wait(&mut app) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(app.vine_states["http://127.0.0.1:1/"].matches[0].volume_id, 1);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.active_modal, Some(Modal::Info(_))));
     }
 
     #[tokio::test]

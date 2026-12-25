@@ -1,6 +1,6 @@
 use crate::rsync::{self, SyncState};
 use crate::archive::Extractor;
-use crate::comicvine::{self, ComicVine, ComicVineMatch};
+use crate::comicvine::{self, ComicVine};
 use crate::config::{self, AppConfig};
 use crate::covers::{Covers, Placement};
 use crate::download::{
@@ -9,7 +9,9 @@ use crate::download::{
 use crate::filter;
 use crate::grid::{self, Step};
 use crate::history::{History, Metadata};
-use crate::info::{FolderPrompt, InfoPane, VineAnswer, VineState};
+use crate::overrides::Overrides;
+use crate::naming;
+use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineAnswer, VineState};
 use crate::input::edit_text;
 use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
 use crate::Args;
@@ -29,6 +31,7 @@ use ratatui::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -48,6 +51,7 @@ pub(crate) enum Message {
     },
     /// What ComicVine said about the comic of a page
     Vine {
+        request: u64,
         url: String,
         result: Result<VineAnswer>,
     },
@@ -114,6 +118,7 @@ pub enum Modal {
     Info(InfoPane),
     Mirrors { scroll: u16 },
     Folder(FolderPrompt),
+    Matches(MatchPicker),
 }
 
 /// Who gets the typed characters when no modal is open
@@ -282,6 +287,8 @@ pub enum Target {
     /// The selection indicator of a result
     ResultMark(usize),
     Download(usize),
+    /// A candidate of the match picker
+    Match(usize),
 }
 
 /// Where things were last drawn, to find out what the mouse points at
@@ -383,7 +390,7 @@ pub struct App {
     pub details: HashMap<String, ComicDetails>,
     pub(crate) fetching_details: HashSet<String>,
     pub vine: ComicVine,
-    /// ComicVine matches and the chosen one, by page URL
+    /// ComicVine matches, by page URL
     pub vine_states: HashMap<String, VineState>,
 
     // Error / status
@@ -492,6 +499,13 @@ impl App {
             last_id: 0,
             search_id: 0,
         })
+    }
+
+    /// Bring back the ComicVine volumes chosen earlier
+    pub fn load_overrides(&mut self, path: PathBuf) {
+        let (overrides, warning) = Overrides::load(path);
+        self.vine.overrides = Arc::new(Mutex::new(overrides));
+        self.error_message = warning.or(self.error_message.take());
     }
 
     /// Bring back the downloads of earlier sessions, and record this one's
@@ -641,6 +655,7 @@ impl App {
         match &mut self.active_modal {
             Some(Modal::Info(_)) => self.handle_info(code),
             Some(Modal::Folder(_)) => self.handle_folder(key),
+            Some(Modal::Matches(_)) => self.handle_matches(code),
             Some(Modal::Help { scroll } | Modal::Mirrors { scroll }) => match code {
                 // The draw keeps this within the text
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
@@ -658,6 +673,7 @@ impl App {
     pub(crate) fn close_modal(&mut self) {
         self.active_modal = match self.active_modal.take() {
             Some(Modal::Folder(prompt)) => prompt.back.map(Modal::Info),
+            Some(Modal::Matches(picker)) => Some(Modal::Info(picker.back)),
             _ => None,
         };
     }
@@ -840,6 +856,11 @@ impl App {
                 self.toggle_selected(index);
             }
             Target::Download(index) => self.downloads_state.select(Some(index)),
+            Target::Match(index) => {
+                if let Some(Modal::Matches(picker)) = &mut self.active_modal {
+                    picker.cursor = index;
+                }
+            }
         }
     }
 
@@ -1090,7 +1111,8 @@ impl App {
         self.last_id += 1;
         let mut task = DownloadTask::new(self.last_id, title, page_url);
         task.meta = Metadata::from_title(&task.title);
-        if let Some(found) = self.picked_match(&task.url) {
+        let chosen = self.vine_client().and_then(|v| v.chosen(&comicvine::parse_title(&task.title)));
+        if let Some(found) = chosen.filter(|_| !naming::is_weekly_pack(&task.title)) {
             task.meta.matched(&found);
             task.meta.picked = true;
         }
@@ -1112,7 +1134,7 @@ impl App {
         self.vine_client().map(|vine| Lookup {
             vine,
             hint: comicvine::publisher_hint(url),
-            picked: self.picked_match(url),
+            picked: None,
         })
     }
 
@@ -1120,12 +1142,6 @@ impl App {
     pub(crate) fn vine_client(&self) -> Option<ComicVine> {
         let key = self.config.comicvine_key();
         (self.config.comicvine_enabled && !key.is_empty()).then(|| self.vine.with_key(key))
-    }
-
-    /// The match the user chose for a page with `m`
-    fn picked_match(&self, url: &str) -> Option<ComicVineMatch> {
-        let state = self.vine_states.get(url).filter(|s| s.picked)?;
-        state.matches.get(state.chosen).cloned()
     }
 
     fn step_results(&mut self, step: Step) {
@@ -1361,7 +1377,7 @@ impl App {
             Message::Download { id, event } => self.handle_download_event(id, event),
             Message::Synced { id, result } => self.finish_sync(id, result),
             Message::Details { url, result } => self.show_details(url, result),
-            Message::Vine { url, result } => self.show_vine(url, result),
+            Message::Vine { url, request, result } => self.show_vine(url, request, result),
             Message::Folders { id, folders } => self.show_folders(id, folders),
         }
     }

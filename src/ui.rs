@@ -3,8 +3,8 @@ use crate::config;
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
 use crate::rsync::SyncState;
 use crate::grid;
-use crate::comicvine::MergedMetadata;
-use crate::info::{FolderPrompt, InfoPane, VineState};
+use crate::comicvine::{self, MergedMetadata};
+use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineState};
 use crate::scraper::{ComicDetails, FeedSource, SourceType};
 use crossterm::event::KeyCode;
 use ratatui::{
@@ -68,6 +68,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 draw_info(f, app, size, info);
             }
             draw_folder(f, app, size, prompt);
+        }
+        Some(Modal::Matches(picker)) => {
+            draw_info(f, app, size, &mut picker.back);
+            draw_matches(f, app, size, picker);
         }
         None => {}
     }
@@ -802,7 +806,8 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let text_width = inner_width - if has_cover { INFO_COVER + 1 } else { 0 };
     let vine_on = app.vine_client().is_some();
     let vine = app.vine_states.get(&info.comic.page_url).filter(|_| vine_on);
-    let mut lines = info_lines(info, details, vine, text_width.into());
+    let chosen = app.vine.chosen(&comicvine::parse_title(&info.comic.title)).is_some();
+    let mut lines = info_lines(info, details, vine, chosen, text_width.into());
     if app.config.comicvine_enabled && !vine_on {
         let why = "ComicVine is on but has no API key (Options, or COMICVINE_API_KEY)";
         lines.extend(wrap(why, text_width.into()).into_iter().map(Line::from));
@@ -838,7 +843,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let mut buttons = vec![
         ("[Enter] Download", KeyCode::Enter),
         ("[D] Download to folder", KeyCode::Char('D')),
-        ("[m] ComicVine match", KeyCode::Char('m')),
+        ("[m] Match volume", KeyCode::Char('m')),
         ("[Esc] Close", KeyCode::Esc),
     ];
     if !vine_on {
@@ -849,6 +854,92 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     if let Some(cover) = cover {
         app.areas.cover(cover, cover, url);
     }
+}
+
+/// The ComicVine volumes the comic may be of
+fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) {
+    let comic = &picker.back.comic;
+    let chosen = app.vine.chosen(&comicvine::parse_title(&comic.title));
+    let state = app.vine_states.get(&comic.page_url);
+    let width = 76.min(area.width);
+    let inner_width = usize::from(width.saturating_sub(2));
+    let mut rows = Vec::new();
+    let mut note = None;
+    match state {
+        Some(state) if state.loading => note = Some("⏳ Asking ComicVine...".to_string()),
+        Some(state) => {
+            note = state.note.clone();
+            for (index, found) in state.matches.iter().enumerate() {
+                // The first is the one in use
+                let mark = match (index, &chosen) {
+                    (0, Some(_)) => "saved",
+                    (0, None) => "auto",
+                    _ => "",
+                };
+                let year = found.start_year.map_or("?".into(), |y| y.to_string());
+                let publisher = found.publisher.as_deref().unwrap_or("?");
+                let issues = match found.issue_count {
+                    0 => "?".into(),
+                    count => count.to_string(),
+                };
+                let cursor = if index == picker.cursor { "▶" } else { " " };
+                let text = format!("{cursor} {mark:<5} {} ({year}) · {publisher} · {issues} issues", found.name);
+                rows.push(wrap(&text, inner_width));
+            }
+        }
+        None => {}
+    }
+    let mut lines = Vec::new();
+    let mut starts = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let style = if index == picker.cursor {
+            Style::default().fg(Color::Black).bg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        starts.push((lines.len(), row.len()));
+        lines.extend(row.into_iter().map(|line| Line::styled(line, style)));
+    }
+    if let Some(note) = note {
+        lines.extend(wrap(&note, inner_width).into_iter().map(|l| Line::styled(l, Style::default().fg(Color::Yellow))));
+    }
+
+    // Two borders, a gap, and the buttons
+    let height = (lines.len() as u16).saturating_add(4).min(area.height);
+    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+    app.areas.targets.clear();
+    app.areas.popup = popup;
+    app.areas.popups.push(popup);
+    let block = Block::bordered()
+        .title(" Match volume ")
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Black));
+    let inside = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let [body, _, footer] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
+
+    // Far enough down to show the cursor
+    let end = starts.get(picker.cursor).map_or(0, |(start, len)| start + len);
+    let scroll = end.saturating_sub(body.height.into());
+    for (index, (start, len)) in starts.into_iter().enumerate() {
+        for line in (start..start + len).filter(|l| (scroll..scroll + usize::from(body.height)).contains(l)) {
+            let row = Rect::new(body.x, body.y + (line - scroll) as u16, body.width, 1);
+            app.areas.add(row, Target::Match(index));
+        }
+    }
+    f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), body);
+
+    let mut buttons = vec![
+        ("[Enter] Use", KeyCode::Enter),
+        ("[x] Auto-match", KeyCode::Char('x')),
+        ("[Esc] Back", KeyCode::Esc),
+    ];
+    if chosen.is_none() {
+        buttons.remove(1);
+    }
+    draw_buttons(f, &mut app.areas, footer, &buttons);
 }
 
 /// The folder for the next download
@@ -887,6 +978,7 @@ fn info_lines(
     info: &InfoPane,
     details: Option<&ComicDetails>,
     vine: Option<&VineState>,
+    chosen: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -913,15 +1005,12 @@ fn info_lines(
         } else if let Some(why) = &vine.note {
             push(&format!("{why}. Showing GetComics only; m tries again."), note);
         }
-        if let (Some(meta), Some(found)) = (&vine.meta, vine.matches.get(vine.chosen)) {
+        if let (Some(meta), Some(found)) = (&vine.meta, vine.matches.first()) {
             push("", plain);
             push("GetComics + ComicVine [Experimental]", head);
-            let confidence = found.confidence();
+            let how = if chosen { "chosen by you".to_string() } else { format!("{:?} confidence", found.confidence()) };
             let year = found.start_year.map(|y| format!(" ({y})")).unwrap_or_default();
-            push(
-                &format!("Match {}/{}: {}{year} - {confidence:?} confidence", vine.chosen + 1, vine.matches.len(), found.name),
-                note,
-            );
+            push(&format!("Match: {}{year} - {how}", found.name), note);
             for (name, value) in vine_fields(meta) {
                 push(&format!("{name}: {value}"), plain);
             }
@@ -1183,7 +1272,8 @@ const HELP: [HelpGroup; 7] = [
         ("Enter", "Download"),
         ("D", "Download to a folder"),
         ("i", "Info: ↑↓ scroll, Enter/D download"),
-        ("m", "Next ComicVine match (Info, if enabled)"),
+        ("m", "Match volume (Info, ComicVine on)"),
+        ("x/Backspace", "Back to auto-match (in the matches)"),
     ]),
     ("Downloads", &[
         ("↑/k ↓/j", "Move up / down"),

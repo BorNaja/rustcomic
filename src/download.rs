@@ -116,7 +116,7 @@ pub struct Lookup {
     pub vine: ComicVine,
     /// The publisher the comic's page is filed under
     pub hint: Option<&'static str>,
-    /// The match the user chose in the Info pane
+    /// The match chosen when the download was queued, kept in the history
     pub picked: Option<ComicVineMatch>,
 }
 
@@ -126,8 +126,8 @@ const FOLDER_TIMEOUT: Duration = Duration::from_secs(5);
 impl Lookup {
     /// The user's choice, or else the best match, unless that one is doubtful
     async fn find(&self, parsed: &ParsedTitle) -> Result<Option<ComicVineMatch>> {
-        if let Some(found) = &self.picked {
-            return Ok(Some(found.clone()));
+        if let Some(found) = self.vine.chosen(parsed).or_else(|| self.picked.clone()) {
+            return Ok(Some(found));
         }
         let best = self.vine.search(parsed, self.hint).await?.into_iter().next();
         Ok(best.filter(|m| m.confidence() != Confidence::Low))
@@ -1549,8 +1549,17 @@ pub mod tests {
             url: String::new(),
             score: 0.0,
         };
-        let lookup = Lookup { picked: Some(picked), ..lookup };
+        let lookup = Lookup { picked: Some(picked.clone()), ..lookup };
         assert_eq!(lookup.folder("Saga #3 (2015)").await.as_deref(), Some("Saga (2012)"));
+
+        // A saved override beats that too, in the folder and in ComicInfo.xml
+        let title = "Saga #3 (2015)";
+        let saved = ComicVineMatch { volume_id: 7, name: "Mine".into(), start_year: Some(1999), ..picked };
+        lookup.vine.overrides.lock().unwrap().set(&comicvine::parse_title(title), &saved).unwrap();
+        assert_eq!(lookup.folder(title).await.as_deref(), Some("Mine (1999)"));
+        let mut known = Metadata::default();
+        assert!(lookup.xml(title, &mut known).await.unwrap().contains("<Series>Mine</Series>"));
+        assert_eq!(known.volume_id, Some(7));
     }
 
     #[tokio::test]

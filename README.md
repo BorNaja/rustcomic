@@ -105,7 +105,9 @@ rustcomic
 
 A key in the settings wins over the variable. It is saved in `config.toml` (readable by its owner only), shown as `••••abcd` in Options, and never part of an error message.
 
-ComicVine is asked only when the Info pane is open, to name a series folder (at download time or in the `D` prompt, one lookup at a time, each given at most 5 seconds), or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts, and `m` cycles through up to five matches; the choice is kept until you quit. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
+ComicVine is asked only when the Info pane is open, to name a series folder (at download time or in the `D` prompt, one lookup at a time, each given at most 5 seconds), or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
+
+**Wrong match?** Press `m` in the Info pane to see up to five volumes, with start year, publisher and issue count; `auto` or `saved` marks the one in use. `Enter` saves your choice, `x` or `Backspace` returns to auto-matching. A choice is kept in `comicvine_overrides.json`, beside `history.json`, for the series name and the year in the title, and is used for the pane, series folders and `ComicInfo.xml`. An issue dated another year needs its own choice.
 
 With **Embed ComicInfo.xml** also on, a single downloaded comic that ends up as `.cbz` gets a `ComicInfo.xml`, unless it has one already. A High or Medium match is needed, or one you chose with `m`. Packs of several files, `.cbr` and `.pdf` files are not tagged. A failed lookup never fails a download; the list says why there are no tags.
 
@@ -202,7 +204,7 @@ A broken file is reported and ignored. Saving over it keeps a copy as `config.to
 
 ### Series folders
 
-With **Organize into series folders** (on by default) and ComicVine on, a download goes to `<output>/<Title (Year)>/`, such as `Void Rivals (2023)/`, and a `.zip` pack is unpacked right into it. It replaces **Group by series**, never nests with it. Without a High or Medium match (or one chosen with `m`), after 5 seconds, or for a weekly pack, **Group by series** or the file name decides as usual.
+With **Organize into series folders** (on by default) and ComicVine on, a download goes to `<output>/<Title (Year)>/`, such as `Void Rivals (2023)/`, and a `.zip` pack is unpacked right into it. It replaces **Group by series**, never nests with it. Without a High or Medium match (or a volume chosen with `m`), after 5 seconds, or for a weekly pack, **Group by series** or the file name decides as usual.
 
 `D` fills the series folder into the prompt when all chosen comics share one and you have not typed yet. The files then go directly into the folder shown, even if you edit it. A folder you type yourself gets no series folder.
 
@@ -335,7 +337,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `i` | Info pane |
 | Info pane | `↑`/`k` `↓`/`j` | Scroll |
 | | `Enter` / `D` | Download / download to a folder |
-| | `m` | Next ComicVine match |
+| | `m` | Match the ComicVine volume |
 | | `i` / `Esc` | Close |
 | Downloads | `↑`/`k` `↓`/`j` | Move |
 | | `c` | Cancel download or unpacking |
@@ -370,7 +372,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 
