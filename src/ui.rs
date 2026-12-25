@@ -396,28 +396,30 @@ fn option_hint(app: &App, item: OptionItem) -> String {
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     let [buttons_area, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    draw_buttons(
-        f,
-        &mut app.areas,
-        buttons_area,
-        &[
-            ("[v] List | Grid", KeyCode::Char('v')),
-            ("[p] Prev", KeyCode::Char('p')),
-            ("[n] Next", KeyCode::Char('n')),
-            ("[Enter] Download", KeyCode::Enter),
-            ("[a] All", KeyCode::Char('a')),
-            ("[Esc] Back", KeyCode::Esc),
-        ],
-    );
     app.view_mode = app.view_choice.unwrap_or(if f.area().width >= MIN_GRID_WIDTH {
         ViewMode::Grid
     } else {
         ViewMode::List
     });
-    let active = match app.view_mode {
-        ViewMode::List => Rect::new(buttons_area.x + 5, buttons_area.y, 4, 1),
-        ViewMode::Grid => Rect::new(buttons_area.x + 12, buttons_area.y, 4, 1),
+    let mut buttons = vec![
+        ("[v] List | Grid | Scroll", KeyCode::Char('v')),
+        ("[p] Prev", KeyCode::Char('p')),
+        ("[n] Next", KeyCode::Char('n')),
+        ("[Enter] Download", KeyCode::Enter),
+        ("[a] All", KeyCode::Char('a')),
+        ("[Esc] Back", KeyCode::Esc),
+    ];
+    // Scrolling turns the pages
+    if app.view_mode == ViewMode::Scroll {
+        buttons.retain(|(_, key)| !matches!(key, KeyCode::Char('p' | 'n')));
+    }
+    draw_buttons(f, &mut app.areas, buttons_area, &buttons);
+    let (column, width) = match app.view_mode {
+        ViewMode::List => (5, 4),
+        ViewMode::Grid => (12, 4),
+        ViewMode::Scroll => (19, 6),
     };
+    let active = Rect::new(buttons_area.x + column, buttons_area.y, width, 1);
     f.buffer_mut().set_style(
         active.intersection(buttons_area),
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
@@ -425,7 +427,9 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     app.areas.viewport = area;
 
     if app.comics.is_empty() {
-        let no_results = Paragraph::new("No results on this page match the filters. Press n for the next page.")
+        let next = if app.view_mode == ViewMode::Scroll { "Scroll down" } else { "Press n" };
+        let text = format!("No results on this page match the filters. {next} for the next page.");
+        let no_results = Paragraph::new(text)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -436,10 +440,12 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let title = format!(
-        " Results: {} (Page {}) - Space: select ",
-        app.results_query, app.current_page
-    );
+    let pages = if app.first_page == app.current_page {
+        format!("Page {}", app.current_page)
+    } else {
+        format!("Pages {}-{}", app.first_page, app.current_page)
+    };
+    let title = format!(" Results: {} ({pages}) - Space: select ", app.results_query);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -449,7 +455,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 
     match app.view_mode {
         ViewMode::List => draw_results_list(f, app, inner(area)),
-        ViewMode::Grid => draw_results_grid(f, app, inner(area)),
+        ViewMode::Grid | ViewMode::Scroll => draw_results_grid(f, app, inner(area)),
     }
 }
 
@@ -511,6 +517,8 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
     let card_width = area.width / columns as u16;
     let first = app.grid_scroll_row * columns;
     let visible = first..app.comics.len().min(first + visible_rows * columns);
+    let on_screen: Vec<&str> = app.comics[visible.clone()].iter().filter_map(|c| c.thumbnail_url.as_deref()).collect();
+    app.covers.trim(&on_screen);
     for (position, index) in visible.enumerate() {
         let card = Rect {
             x: area.x + (position % columns) as u16 * card_width,
@@ -826,8 +834,8 @@ fn draw_help_overlay(f: &mut Frame, area: Rect) {
         Line::from("    ?            Toggle this help"),
         Line::from(""),
         Line::from("  Results Screen:"),
-        Line::from("    v            Switch between list and grid"),
-        Line::from("    ←/h, →/l     Move cursor left/right (grid)"),
+        Line::from("    v            Switch between list, grid and scroll"),
+        Line::from("    ←/h, →/l     Move cursor left/right (grid, scroll)"),
         Line::from("    Space        Toggle selection"),
         Line::from("    a            Select all"),
         Line::from("    n            Next page"),
@@ -1037,7 +1045,7 @@ mod tests {
         app.comics = (0..30)
             .map(|i| ComicResult { title: format!("T{i} – Long – Title – Here"), page_url: String::new(), thumbnail_url: None })
             .collect();
-        for view in [ViewMode::List, ViewMode::Grid] {
+        for view in [ViewMode::List, ViewMode::Grid, ViewMode::Scroll] {
             app.view_choice = Some(view);
             app.results_state.select(Some(0));
             for width in 1..120 {

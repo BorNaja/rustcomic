@@ -5,7 +5,7 @@ A terminal UI for searching and downloading comics from [getcomics.org](https://
 ## Features
 
 - Search getcomics.org and page through the results
-- Browse results as a cover grid or a list
+- Browse results as a cover grid, a list, or one scrollable grid of all pages
 - Keyboard and mouse control
 - Background download queue, one download at a time, with progress and cancel
 - Falls back to the next mirror when one fails, and saves links that need a browser to a text file
@@ -139,7 +139,9 @@ Only `.zip` files are unpacked, never `.cbz`. A single folder around everything 
 
 ### Results views
 
-Results start as a grid of covers when the terminal is at least 80 columns wide, and as a list otherwise. Press `v`, or click `[v] List | Grid`, to switch at any time; your choice then stays until you quit. The list is the compact view and never loads covers.
+Results start as a grid of covers when the terminal is at least 80 columns wide, and as a list otherwise. Press `v`, or click `[v] List | Grid | Scroll`, to switch at any time; your choice then stays until you quit. The list is the compact view and never loads covers.
+
+Scroll is the grid with all results in it: moving down near the end adds the next page below, until there are no more. It starts at page 1, so switching to it from a later page loads page 1 again and clears the selection. Next and previous page are not used there.
 
 Covers are drawn with the best method the terminal supports, detected at startup:
 
@@ -173,16 +175,16 @@ Covers are drawn with the best method the terminal supports, detected at startup
 |-----|--------|
 | `↑`/`k` | Move cursor up |
 | `↓`/`j` | Move cursor down |
-| `←`/`h`, `→`/`l` | Move cursor left / right (grid) |
+| `←`/`h`, `→`/`l` | Move cursor left / right (grid, scroll) |
 | `Enter` | Confirm / Select |
 | `Esc` | Go back |
 | `Space` | Toggle selection (results), flip a checkbox (options) |
 | `a` | Select all (results) |
-| `n` | Next page |
-| `p` | Previous page |
+| `n` | Next page (list, grid) |
+| `p` | Previous page (list, grid) |
 | `c` | Cancel download or unpacking |
 | `d` | Clear finished downloads |
-| `v` | Switch between list and grid (results), show the download's mirrors and URLs (downloads) |
+| `v` | Switch between list, grid and scroll (results), show the download's mirrors and URLs (downloads) |
 | `s` / `r` | Save / reset the settings (options) |
 | `?` | Toggle help |
 | `q` | Quit (main menu) |

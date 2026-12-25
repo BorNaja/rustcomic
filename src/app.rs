@@ -68,6 +68,8 @@ pub enum Screen {
 pub enum ViewMode {
     List,
     Grid,
+    /// The grid, with each next page added below as the cursor nears the end
+    Scroll,
 }
 
 /// A row of the Options screen
@@ -192,7 +194,11 @@ pub struct App {
     pub view_mode: ViewMode,
     pub grid_columns: usize,
     pub grid_scroll_row: usize,
+    /// The pages in `comics`: only Scroll makes these differ
+    pub first_page: u32,
     pub current_page: u32,
+    /// The page after `current_page` came back empty
+    no_more: bool,
     pub is_loading: bool,
     pub status_message: String,
 
@@ -276,7 +282,9 @@ impl App {
             view_mode: ViewMode::List,
             grid_columns: 1,
             grid_scroll_row: 0,
+            first_page: 1,
             current_page: 1,
+            no_more: false,
             is_loading: false,
             status_message: String::new(),
             options_cursor: 0,
@@ -703,17 +711,26 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.step_results(Step::Down);
             }
-            KeyCode::Left | KeyCode::Char('h') if self.view_mode == ViewMode::Grid => {
+            KeyCode::Left | KeyCode::Char('h') if self.view_mode != ViewMode::List => {
                 self.step_results(Step::Left);
             }
-            KeyCode::Right | KeyCode::Char('l') if self.view_mode == ViewMode::Grid => {
+            KeyCode::Right | KeyCode::Char('l') if self.view_mode != ViewMode::List => {
                 self.step_results(Step::Right);
             }
             KeyCode::Char('v') => {
-                self.view_choice = Some(match self.view_mode {
+                let next = match self.view_mode {
                     ViewMode::List => ViewMode::Grid,
-                    ViewMode::Grid => ViewMode::List,
-                });
+                    ViewMode::Grid => ViewMode::Scroll,
+                    ViewMode::Scroll => ViewMode::List,
+                };
+                self.view_choice = Some(next);
+                if self.view_mode == ViewMode::Scroll {
+                    // A page on its way would replace the list instead of adding to it
+                    self.cancel_search();
+                } else if next == ViewMode::Scroll && self.first_page > 1 {
+                    // All results start at the first page
+                    self.load_page(self.results_query.clone(), 1);
+                }
             }
             KeyCode::Char(' ') => {
                 self.toggle_selected(selected(&self.results_state));
@@ -722,14 +739,14 @@ impl App {
                 // Select all
                 self.selected_indices = (0..self.comics.len()).collect();
             }
-            KeyCode::Char('n') => {
+            KeyCode::Char('n') if self.view_mode != ViewMode::Scroll => {
                 if !self.is_loading {
                     self.load_page(self.results_query.clone(), self.current_page + 1);
                 }
             }
-            KeyCode::Char('p') => {
-                if !self.is_loading && self.current_page > 1 {
-                    self.load_page(self.results_query.clone(), self.current_page - 1);
+            KeyCode::Char('p') if self.view_mode != ViewMode::Scroll => {
+                if !self.is_loading && self.first_page > 1 {
+                    self.load_page(self.results_query.clone(), self.first_page - 1);
                 }
             }
             KeyCode::Enter if !self.comics.is_empty() => {
@@ -762,10 +779,16 @@ impl App {
     fn step_results(&mut self, step: Step) {
         let columns = match self.view_mode {
             ViewMode::List => 1,
-            ViewMode::Grid => self.grid_columns,
+            ViewMode::Grid | ViewMode::Scroll => self.grid_columns,
         };
+        let forward = matches!(step, Step::Down | Step::Right);
         let cursor = grid::step(selected(&self.results_state), self.comics.len(), columns, step);
         self.results_state.select(Some(cursor));
+
+        let near_end = cursor + 2 * columns >= self.comics.len();
+        if self.view_mode == ViewMode::Scroll && forward && near_end && !self.is_loading && !self.no_more {
+            self.load_page(self.results_query.clone(), self.current_page + 1);
+        }
     }
 
     fn handle_downloads(&mut self, key: KeyEvent) {
@@ -852,31 +875,40 @@ impl App {
 
     fn show_page(&mut self, query: String, page: u32, result: Result<Vec<ComicResult>>) {
         self.status_message.clear();
-        let found = match result {
+        let mut found = match result {
             Ok(found) => found,
             Err(e) => {
                 self.error_message = Some(format!("Search failed: {:#}", e));
                 return;
             }
         };
+        let next = query == self.results_query && page == self.current_page + 1;
         if found.is_empty() {
+            self.no_more |= next;
             let message = if page == 1 { "No results found." } else { "No more results." };
             self.status_message = message.to_string();
             return;
         }
 
-        self.covers.start_page();
         let total = found.len();
-        self.comics = found;
-        self.comics
+        found
             .retain(|c| filter::matches(&c.title, self.config.date, self.config.min, self.config.max));
-        self.status_message = if self.comics.len() == total {
+        self.status_message = if found.len() == total {
             format!("Page {} - {} results", page, total)
         } else {
-            format!("Page {} - {} of {} results match the filters", page, self.comics.len(), total)
+            format!("Page {} - {} of {} results match the filters", page, found.len(), total)
         };
-        self.results_query = query;
         self.current_page = page;
+        // Added below what is shown: cursor, selection and screen stay
+        if next && self.view_choice == Some(ViewMode::Scroll) {
+            self.comics.extend(found);
+            return;
+        }
+        self.covers.start_page();
+        self.comics = found;
+        self.results_query = query;
+        self.first_page = page;
+        self.no_more = false;
         self.selected_indices.clear();
         self.last_click = None;
         self.results_state = ListState::default().with_selected(Some(0));
@@ -1134,7 +1166,55 @@ mod tests {
         assert_eq!(a.view_mode, ViewMode::Grid);
         click(&mut a, Target::Key(KeyCode::Char('v')));
         draw(&mut a, 200, 40);
+        assert_eq!(a.view_mode, ViewMode::Scroll);
+        click(&mut a, Target::Key(KeyCode::Char('v')));
+        draw(&mut a, 200, 40);
         assert_eq!(a.view_mode, ViewMode::List);
+    }
+
+    #[tokio::test]
+    async fn scroll_view_adds_pages_below() {
+        // Three columns, so nine cards are three rows
+        let mut a = results(9, 80, 40);
+        let v = KeyEvent::from(KeyCode::Char('v'));
+        a.handle_key(v);
+        draw(&mut a, 80, 40);
+        assert_eq!(a.view_mode, ViewMode::Scroll);
+
+        a.handle_key(KeyEvent::from(KeyCode::Right));
+        assert!(!a.is_loading);
+        a.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        a.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(a.is_loading && a.status_message.contains("page 2"));
+
+        // The page arrives while another screen is up
+        a.screen = Screen::Downloads;
+        a.show_page("q".into(), 2, Ok(comics(&["U"; 3])));
+        assert_eq!((a.comics.len(), a.first_page, a.current_page), (12, 1, 2));
+        assert_eq!((cursor(&a), a.selected_indices.clone()), (4, vec![1]));
+        assert_eq!(a.screen, Screen::Downloads);
+
+        // Past the last page, nothing more is asked for
+        a.screen = Screen::Results;
+        a.cancel_search();
+        a.show_page("q".into(), 3, Ok(Vec::new()));
+        for _ in 0..4 {
+            a.handle_key(KeyEvent::from(KeyCode::Down));
+        }
+        assert!(!a.is_loading);
+
+        // Back to the list, the previous page is the one before the first shown
+        a.handle_key(v);
+        draw(&mut a, 80, 40);
+        a.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        assert!(!a.is_loading);
+
+        // Entering from a later page starts again at page 1
+        a.show_page("q".into(), 5, Ok(comics(&["T"; 9])));
+        a.view_choice = Some(ViewMode::Grid);
+        draw(&mut a, 80, 40);
+        a.handle_key(v);
+        assert!(a.is_loading && a.status_message.contains("page 1"));
     }
 
     #[test]

@@ -30,7 +30,7 @@ const MAX_SIDE: u32 = 10_000;
 const MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest size kept in memory, in pixels; more than a card shows
 const KEPT_SIZE: (u32, u32) = (600, 900);
-/// A new results page empties the cache when it holds more covers than this
+/// Past this many covers, a new page empties the cache, and drawing drops those off screen
 const MAX_CACHED: usize = 60;
 const RESIZE: Resize = Resize::Fit(Some(FilterType::Triangle));
 
@@ -79,6 +79,13 @@ impl Covers {
             self.cache.clear();
         }
         self.cache.retain(|_, cover| matches!(cover, Cover::Ready(_)));
+    }
+
+    /// Bound the memory of a long scroll: keep only `on_screen` once the cache is full
+    pub fn trim(&mut self, on_screen: &[&str]) {
+        if self.cache.len() > MAX_CACHED {
+            self.cache.retain(|url, _| on_screen.contains(&url.as_str()));
+        }
     }
 
     /// Take in finished covers, returning whether there were any
@@ -304,6 +311,19 @@ mod tests {
         assert!(covers.cache.is_empty());
         covers.sender.send(("old".into(), Cover::Failed)).unwrap();
         assert!(!covers.update() && covers.cache.is_empty());
+    }
+
+    #[test]
+    fn a_full_cache_keeps_only_what_is_on_screen() {
+        let mut covers = covers();
+        for i in 0..MAX_CACHED {
+            covers.cache.insert(i.to_string(), Cover::Failed);
+        }
+        covers.trim(&["0"]);
+        assert_eq!(covers.cache.len(), MAX_CACHED);
+        covers.cache.insert("new".into(), Cover::Failed);
+        covers.trim(&["0"]);
+        assert_eq!(covers.cache.keys().collect::<Vec<_>>(), ["0"]);
     }
 
     /// A second scaling would happen while drawing
