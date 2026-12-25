@@ -1,6 +1,7 @@
 use crate::app::{ActiveTab, App, InputFocus, LayoutAreas, Modal, OptionItem, Target, ViewMode};
 use crate::config::{self, PageFormat};
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
+use crate::peek::{self, Peek};
 use crate::rsync::SyncState;
 use crate::grid;
 use crate::comicvine::{self, MergedMetadata};
@@ -9,7 +10,7 @@ use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineState};
 use crate::scraper::{ComicDetails, FeedSource, SourceType};
 use crossterm::event::KeyCode;
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Position, Rect},
+    layout::{Constraint, Direction, Flex, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -17,6 +18,7 @@ use ratatui::{
     },
     Frame,
 };
+use ratatui_image::ResizeEncodeRender;
 use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -74,6 +76,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_info(f, app, size, &mut picker.back);
             draw_matches(f, app, size, picker);
         }
+        Some(Modal::Peek(peek)) => draw_peek(f, app, size, peek),
         None => {}
     }
     app.active_modal = modal;
@@ -1204,6 +1207,82 @@ fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
     f.render_widget(Paragraph::new(lines).scroll((*scroll, 0)).block(block), popup);
 }
 
+/// The page of Page Peek, over everything else: what it is, then the image or
+/// why there is none
+fn draw_peek(f: &mut Frame, app: &mut App, area: Rect, peek: &mut Peek) {
+    app.areas.targets.clear();
+    app.areas.popup = area;
+    app.areas.popups.push(area);
+    let block = Block::bordered()
+        .title(format!(" Page Peek: {} ", truncate_to_width(&peek.title, usize::from(area.width).saturating_sub(16))))
+        .border_style(Style::default().fg(Color::Yellow))
+        .style(Style::default().bg(Color::Black));
+    let inside = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let [header, body, footer] =
+        Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(1)]).areas(inside);
+    peek.fit(body);
+
+    let many = peek.files.len() > 1;
+    let file = peek.files[peek.file].file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let of = if many { format!("  (file {}/{})", peek.file + 1, peek.files.len()) } else { String::new() };
+    let file = truncate_to_width(&file, usize::from(header.width).saturating_sub(of.width()));
+    let shown = peek.cache.get_mut(&peek.page);
+    let mut facts = String::new();
+    if let Some(page) = peek.pages.get(peek.page) {
+        facts = format!("Page {} / {}", peek.page + 1, peek.pages.len());
+        if let Some(info) = shown.as_ref().and_then(|s| s.info) {
+            let format = format!("{:?}", info.format).to_uppercase();
+            facts += &format!(" · {}×{} · {format}", info.width, info.height);
+        }
+        facts += &format!(" · {} · {}", download::format_bytes(page.size), page.name);
+    }
+    let lines = vec![Line::styled(format!("{file}{of}"), Style::default().fg(Color::White)), Line::from(facts)];
+    f.render_widget(Paragraph::new(lines).style(Style::default().fg(Color::Gray)), header);
+
+    let packed = peek.pages.get(peek.page).map_or(0, |p| p.compressed);
+    let (message, color) = match shown {
+        _ if peek.error.is_some() => (peek.error.clone().unwrap_or_default(), Color::Red),
+        None => ("Loading...".to_string(), Color::DarkGray),
+        Some(shown) => match (&shown.error, &mut shown.image) {
+            (Some(why), _) => (format!("This page cannot be shown: {why}"), Color::Red),
+            // An error popup would leave holes in the image
+            (None, Some(_)) if app.error_message.is_some() => (String::new(), Color::Gray),
+            (None, Some(image)) => {
+                let size = image.size_for(peek::RESIZE, body);
+                // ratatui-image moves the cursor wrongly after a Kitty image one column wide
+                if size.width >= 2 {
+                    let [middle] = Layout::horizontal([Constraint::Length(size.width)]).flex(Flex::Center).areas(body);
+                    image.render(Rect { height: size.height, ..middle }, f.buffer_mut());
+                }
+                (String::new(), Color::Gray)
+            }
+            (None, None) => (
+                format!(
+                    "The page decodes, but this terminal has no image protocol (Kitty, Sixel or iTerm2) to show it. {} in the archive.",
+                    download::format_bytes(packed)
+                ),
+                Color::Yellow,
+            ),
+        },
+    };
+    let message = Paragraph::new(message).wrap(Wrap { trim: true }).centered().style(Style::default().fg(color));
+    f.render_widget(message, body);
+
+    let mut buttons = vec![
+        ("[h] ◀", KeyCode::Char('h')),
+        ("[l] ▶", KeyCode::Char('l')),
+        ("[g] First", KeyCode::Char('g')),
+        ("[G] Last", KeyCode::Char('G')),
+        ("[Esc] Close", KeyCode::Esc),
+    ];
+    if many {
+        buttons.extend([("[[] File ◀", KeyCode::Char('[')), ("[]] File ▶", KeyCode::Char(']'))]);
+    }
+    draw_buttons(f, &mut app.areas, footer, &buttons);
+}
+
 const MIRRORS_TITLE: &str = " Mirrors (↑↓ scroll) ";
 
 /// Cut into lines here, so that the number of lines to scroll through is known
@@ -1282,10 +1361,11 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         (InputFocus::Normal, ActiveTab::Downloads) => vec![
             ("[c] Cancel", KeyCode::Char('c')),
             ("[d] Clear", KeyCode::Char('d')),
+            ("[p] Peek", KeyCode::Char('p')),
             ("[v] Mirrors", KeyCode::Char('v')),
             ("[s] Sync", KeyCode::Char('s')),
-            ("[S] All", KeyCode::Char('S')),
             ("[Esc] Browse", esc),
+            ("[S] All", KeyCode::Char('S')),
             ("[q] Quit", KeyCode::Char('q')),
         ],
         (InputFocus::Normal, ActiveTab::Options) => {
@@ -1311,7 +1391,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
 
 type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
 
-const HELP: [HelpGroup; 7] = [
+const HELP: [HelpGroup; 8] = [
     ("Everywhere", &[
         ("Tab/Shift+Tab", "Next / previous tab"),
         ("Esc", "Close popup, stop typing, leave search,"),
@@ -1348,11 +1428,18 @@ const HELP: [HelpGroup; 7] = [
         ("↑/k ↓/j", "Move up / down"),
         ("c", "Cancel a download"),
         ("d", "Clear finished"),
+        ("p", "Page Peek at a finished .cbz"),
         ("v", "Mirrors and URLs"),
         ("s", "Sync with rsync, or retry"),
         ("S", "Sync all not yet synced"),
     ]),
     ("Mirror Popup", &[("↑/k ↓/j", "Scroll"), ("v / Esc", "Close")]),
+    ("Page Peek", &[
+        ("h/← l/→", "Previous / next page (or wheel)"),
+        ("g/Home G/End", "First / last page"),
+        ("[ ]", "Previous / next .cbz file"),
+        ("p / q / Esc", "Close"),
+    ]),
     ("Options", &[
         ("↑/k ↓/j", "Move up / down"),
         ("Space/Enter", "Toggle or edit the option"),
@@ -1376,7 +1463,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16)
     let current = match app.active_tab {
         ActiveTab::Browse => 2,
         ActiveTab::Downloads => 3,
-        ActiveTab::Options => 5,
+        ActiveTab::Options => 6,
     };
     let mut order: Vec<usize> = (0..HELP.len()).collect();
     order.sort_by_key(|&i| i != current);

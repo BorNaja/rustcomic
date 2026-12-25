@@ -17,6 +17,7 @@ mod komga;
 mod naming;
 mod overrides;
 mod ownership;
+mod peek;
 mod postprocess;
 mod rsync;
 mod scraper;

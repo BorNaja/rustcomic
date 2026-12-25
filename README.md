@@ -18,6 +18,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 - **`ComicInfo.xml`:** optionally embedded in downloaded `.cbz` files, also through ComicVine
 - **Archives:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
 - **Verification:** strips junk files and decodes every page before a `.cbz` is tagged or synced ([archive verification](#archive-verification))
+- **Page Peek:** look through the pages of a finished `.cbz` in the terminal with `p` ([Page Peek](#page-peek))
 - **Image optimization:** optionally scales down and re-encodes pages as JPEG or WebP ([image optimization](#image-optimization); off by default)
 
 ### Sync
@@ -253,6 +254,21 @@ rsync_extra_args = '--bwlimit=2000'
 - SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
 
+### Page Peek
+
+Press `p` on a completed download in Downloads to look through its pages before syncing it. The header shows the `.cbz` file, the page number and file name, its pixel size, format and size. A pack with several `.cbz` files opens on the first.
+
+| Key | Action |
+|-----|--------|
+| `h`/`←`, `l`/`→`, wheel | Previous / next page |
+| `g`/`Home`, `G`/`End` | First / last page |
+| `[`, `]` | Previous / next `.cbz` file |
+| `p`, `q`, `Esc` | Close |
+
+Images need a terminal with the Kitty, Sixel or iTerm2 protocol ([terminal support](#terminal-support)); others show what each page is, and whether it decodes. Pages are decoded in the background, and only the few around the one shown are kept, scaled to the screen.
+
+Only `.cbz` files still where the download put them can be opened: not a `.cbr` that was not converted, and nothing removed by **Delete local after sync**.
+
 ### Archive verification
 
 Every `.cbz` a download produces, also each one of a pack, is checked before `ComicInfo.xml` is added and before anything is synced:
@@ -396,6 +412,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `c` | Cancel download or unpacking |
 | | `d` | Clear finished downloads |
 | | `v` | Mirrors and URLs (`v` or `Esc` closes) |
+| | `p` | [Page Peek](#page-peek) |
 | | `s` / `S` | Sync with rsync (or retry) / sync all not yet synced |
 | Options | `↑`/`k` `↓`/`j` | Move |
 | | `Space` / `Enter` | Toggle or edit |
@@ -425,7 +442,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 

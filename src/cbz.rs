@@ -22,16 +22,13 @@ pub struct Page {
     index: usize,
     pub name: String,
     /// Bytes unpacked
-    #[allow(dead_code)] // for Page Peek
     pub size: u64,
     /// Bytes in the archive
-    #[allow(dead_code)] // for Page Peek
     pub compressed: u64,
 }
 
 /// What a page holds, as its header says
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)] // for Page Peek
 pub struct PageInfo {
     pub width: u32,
     pub height: u32,
@@ -59,7 +56,6 @@ impl Cbz {
     }
 
     /// In reading order
-    #[allow(dead_code)] // for Page Peek
     pub fn pages(&self) -> &[Page] {
         &self.pages
     }
@@ -69,14 +65,9 @@ impl Cbz {
         read_page(self.archive.by_index(page.index)?)
     }
 
-    /// Dimensions and format, without decoding the pixels
-    #[allow(dead_code)] // for Page Peek
+    #[cfg(test)]
     pub fn info(&mut self, page: &Page) -> Result<PageInfo> {
-        let data = self.read(page)?;
-        let reader = ImageReader::new(Cursor::new(&data)).with_guessed_format()?;
-        let format = reader.format().context("unknown image format")?;
-        let (width, height) = reader.into_dimensions()?;
-        Ok(PageInfo { width, height, format })
+        header(&self.read(page)?)
     }
 
     /// Fails unless there is a page and every one decodes. `cancelled` is
@@ -99,6 +90,14 @@ impl Cbz {
         }
         Ok(())
     }
+}
+
+/// Dimensions and format, without decoding the pixels
+pub fn header(data: &[u8]) -> Result<PageInfo> {
+    let reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let format = reader.format().context("unknown image format")?;
+    let (width, height) = reader.into_dimensions()?;
+    Ok(PageInfo { width, height, format })
 }
 
 /// All of a page's entry, unless it is far larger than any page

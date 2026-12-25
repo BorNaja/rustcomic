@@ -1,3 +1,4 @@
+use crate::peek::{self, Peek};
 use crate::rsync::{self, SyncState};
 use crate::archive::Extractor;
 use crate::comicvine::{self, ComicVine};
@@ -70,6 +71,11 @@ pub(crate) enum Message {
         id: u64,
         event: DownloadEvent,
     },
+    /// A file opened or a page decoded for Page Peek
+    Peek {
+        id: u64,
+        answer: peek::Answer,
+    },
     /// How the rsync of a download ended
     Synced {
         id: u64,
@@ -125,6 +131,7 @@ pub enum Modal {
     Mirrors { scroll: u16 },
     Folder(FolderPrompt),
     Matches(MatchPicker),
+    Peek(Box<Peek>),
 }
 
 /// Who gets the typed characters when no modal is open
@@ -479,6 +486,8 @@ pub struct App {
     pub(crate) sender: mpsc::UnboundedSender<Message>,
     search: Option<JoinHandle<()>>,
     active_downloads: Vec<ActiveDownload>,
+    /// A job of Page Peek is running
+    pub(crate) peek_busy: bool,
     /// The one rsync that is running; the others wait as `Queued`
     active_sync: Option<JoinHandle<()>>,
     /// Last id given to a search or download
@@ -572,6 +581,7 @@ impl App {
             sender,
             search: None,
             active_downloads: Vec::new(),
+            peek_busy: false,
             active_sync: None,
             last_id: 0,
             search_id: 0,
@@ -697,7 +707,12 @@ impl App {
             if changed {
                 // What was drawn changes completely, and may include images
                 let popup = self.active_modal.as_ref().map(std::mem::discriminant);
-                let scene = (self.active_tab, self.view_choice, popup, self.error_message.is_some());
+                // Each page of Page Peek is another image
+                let page = match &self.active_modal {
+                    Some(Modal::Peek(peek)) => Some((peek.file, peek.page)),
+                    _ => None,
+                };
+                let scene = (self.active_tab, self.view_choice, popup, self.error_message.is_some(), page);
                 if last_scene.as_ref() != Some(&scene) && self.covers.leaves_artifacts() {
                     terminal.clear()?;
                 }
@@ -721,6 +736,7 @@ impl App {
             changed |= self.sync_page();
             self.update_downloads();
             changed |= self.update_syncs();
+            self.pump_peek();
         }
         Ok(())
     }
@@ -777,6 +793,7 @@ impl App {
             Some(Modal::Info(_)) => self.handle_info(code),
             Some(Modal::Folder(_)) => self.handle_folder(key),
             Some(Modal::Matches(_)) => self.handle_matches(code),
+            Some(Modal::Peek(_)) => self.handle_peek(code),
             Some(Modal::Help { scroll } | Modal::Mirrors { scroll }) => match code {
                 // The draw keeps this within the text
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
@@ -1361,6 +1378,7 @@ impl App {
                 self.queue_syncs(index..index.saturating_add(1));
             }
             KeyCode::Char('S') => self.queue_syncs(0..self.downloads.len()),
+            KeyCode::Char('p') => self.open_peek(selected(&self.downloads_state)),
             KeyCode::Char('v') => {
                 // View the URLs of the selected download
                 if selected(&self.downloads_state) < self.downloads.len() {
@@ -1513,6 +1531,7 @@ impl App {
 
     pub(crate) fn handle_message(&mut self, message: Message) {
         match message {
+            Message::Peek { id, answer } => self.show_peek(id, answer),
             Message::Search { id, load, result } => {
                 if id == self.search_id {
                     self.search = None;
