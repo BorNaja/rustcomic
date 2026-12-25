@@ -75,14 +75,12 @@ pub enum FeedSource {
     DC,
     Image,
     Indie,
-    WeeklyPacks,
     Search(String),
 }
 
 impl FeedSource {
     /// The feeds of the tab strip, in the order of the number keys
-    pub const TABS: [FeedSource; 6] =
-        [Self::Latest, Self::Marvel, Self::DC, Self::Image, Self::Indie, Self::WeeklyPacks];
+    pub const TABS: [FeedSource; 5] = [Self::Latest, Self::Marvel, Self::DC, Self::Image, Self::Indie];
 
     pub fn label(&self) -> String {
         match self {
@@ -91,7 +89,6 @@ impl FeedSource {
             Self::DC => "DC".into(),
             Self::Image => "Image".into(),
             Self::Indie => "Indie".into(),
-            Self::WeeklyPacks => "Weekly".into(),
             Self::Search(query) => format!("Search: \"{query}\""),
         }
     }
@@ -103,7 +100,6 @@ impl FeedSource {
             Self::DC => "/cat/dc",
             Self::Image => "/tag/image-comics",
             Self::Indie => "/cat/other-comics",
-            Self::WeeklyPacks => "/tag/weekly-pack",
             Self::Search(query) => return format!("{BASE_URL}/page/{page}?s={}", encode(query)),
         };
         match page {
@@ -115,17 +111,8 @@ impl FeedSource {
 
 /// One page of a feed. An empty list means there are no (more) results.
 pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result<Vec<ComicResult>> {
-    let mut url = feed.url(page);
-    let (mut status, mut body) = fetch_page(client, &url).await?;
-    let mut search = matches!(feed, FeedSource::Search(_));
-
-    // shortcut: the site has no weekly pack tag today, so a 404 there means "search instead".
-    // If the tag comes back, a page past its end would show search results.
-    if status == StatusCode::NOT_FOUND && *feed == FeedSource::WeeklyPacks {
-        url = FeedSource::Search("Weekly Pack".into()).url(page);
-        (status, body) = fetch_page(client, &url).await?;
-        search = true;
-    }
+    let url = feed.url(page);
+    let (status, body) = fetch_page(client, &url).await?;
     // The site answers 404 for pages past the last one
     if status == StatusCode::NOT_FOUND && page > 1 {
         return Ok(Vec::new());
@@ -136,7 +123,7 @@ pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result
 
     let results = parse_search_page(&body);
     // A genuine empty search has this heading; a block page does not
-    if results.is_empty() && !(search && body.contains("You searched for")) {
+    if results.is_empty() && !(matches!(feed, FeedSource::Search(_)) && body.contains("You searched for")) {
         anyhow::bail!("Unexpected page from getcomics.org (blocked, or the site changed)");
     }
     Ok(results)
@@ -551,7 +538,6 @@ mod tests {
             (DC, "/cat/dc"),
             (Image, "/tag/image-comics"),
             (Indie, "/cat/other-comics"),
-            (WeeklyPacks, "/tag/weekly-pack"),
         ] {
             assert_eq!(feed.url(1), format!("https://getcomics.org{path}/"));
             assert_eq!(feed.url(3), format!("https://getcomics.org{path}/page/3/"));

@@ -954,7 +954,7 @@ impl App {
     fn handle_browse(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('/') => self.focus_search(),
-            KeyCode::Char(c @ '1'..='6') => self.open_feed(FeedSource::TABS[c as usize - '1' as usize].clone()),
+            KeyCode::Char(c @ '1'..='5') => self.open_feed(FeedSource::TABS[c as usize - '1' as usize].clone()),
             KeyCode::Char('[') => self.cycle_feed(FeedSource::TABS.len() - 1),
             KeyCode::Char(']') => self.cycle_feed(1),
             KeyCode::Up | KeyCode::Char('k') => self.step_results(Step::Up),
@@ -1715,7 +1715,7 @@ mod tests {
         keys(&mut a, &[KeyCode::Char('['), KeyCode::Char('[')]);
         assert_eq!(loading(&a), FeedSource::Latest);
         keys(&mut a, &[KeyCode::Char('[')]);
-        assert_eq!(loading(&a), FeedSource::WeeklyPacks);
+        assert_eq!(loading(&a), FeedSource::Indie);
         draw(&mut a, 100, 40);
         click(&mut a, Target::Feed(3));
         assert_eq!(loading(&a), FeedSource::Image);

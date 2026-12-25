@@ -4,7 +4,7 @@ A terminal UI for searching and downloading comics from [getcomics.org](https://
 
 ## Features
 
-- Opens on the latest releases, with tabs for Marvel, DC, Image, Indie and weekly packs
+- Opens on the latest releases, with tabs for Marvel, DC, Image and Indie
 - Info pane (`i`) with synopsis, size, contents and mirrors
 - Covers cached on disk between runs
 - Experimental: ComicVine metadata and `ComicInfo.xml` tagging
@@ -76,7 +76,7 @@ The header holds three tabs, **Browse**, **Downloads** and **Options**, and `[?]
 
 ### Feeds and search
 
-A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image**, **Indie** and **Weekly**: click a tab, press `1`-`6`, or cycle with `[` and `]`. Beside it (below it under 100 columns) is the search bar: press `/` or click it, type, and press `Enter`. The feeds stay usable while results show; `[×]`, `Esc` or any feed leaves the search. While typing, every key goes into the bar. getcomics.org has no weekly pack tag at present, so **Weekly** then shows a search for "Weekly Pack". The saved filters apply to feeds as they do to searches, and the results title names those that are set.
+A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image** and **Indie**: click a tab, press `1`-`5`, or cycle with `[` and `]`. Beside it (below it under 100 columns) is the search bar: press `/` or click it, type, and press `Enter`. The feeds stay usable while results show; `[×]`, `Esc` or any feed leaves the search. While typing, every key goes into the bar. The saved filters apply to feeds as they do to searches, and the results title names those that are set.
 
 ### Info pane
 
@@ -300,7 +300,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `Ctrl+C` | Quit, cancelling the running download |
 | Browse | `↑`/`k` `↓`/`j` `←`/`h` `→`/`l` | Move the cursor |
 | | `/` | Type a search |
-| | `1`-`6` | Latest, Marvel, DC, Image, Indie, Weekly |
+| | `1`-`5` | Latest, Marvel, DC, Image, Indie |
 | | `[` / `]` | Previous / next feed |
 | | `n` / `p` | Next / previous page (list, grid) |
 | | `v` | List, grid or scroll view |

@@ -1135,7 +1135,7 @@ const HELP: [HelpGroup; 7] = [
         ("↑/k ↓/j", "Move up / down"),
         ("←/h →/l", "Move left / right"),
         ("/", "Type a search; Enter runs it"),
-        ("1 - 6", "Latest, Marvel, DC, Image, Indie, Weekly"),
+        ("1 - 5", "Latest, Marvel, DC, Image, Indie"),
         ("[ ]", "Previous / next feed"),
         ("n / p", "Next / previous page (list, grid)"),
         ("v", "List, grid or scroll view"),
@@ -1449,7 +1449,7 @@ mod tests {
         for part in ["rustcomic", "Browse", "Downloads", "Options", "[?] Help"] {
             assert!(shown[0].contains(part), "header lacks {part}: {}", shown[0]);
         }
-        assert!(shown[1].contains("Latest") && shown[1].contains("Weekly"), "{}", shown[1]);
+        assert!(shown[1].contains("Latest") && shown[1].contains("Indie"), "{}", shown[1]);
         assert!(shown[2].contains("/ saga") && shown[2].contains("[×]"), "{}", shown[2]);
         // Whole buttons only
         for tab in ActiveTab::ALL {
