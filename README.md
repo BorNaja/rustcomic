@@ -1,33 +1,33 @@
 # rustcomic
 
-A terminal UI for [getcomics.org](https://getcomics.org/): browse covers, download several comics at once, file them by series and push them to your server. Written in Rust, after the original [Python version](https://github.com/UlucKaymak/getcomics-downloader); the Linux release binaries are statically linked.
+A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and download comics. Written in Rust, after the original [Python version](https://github.com/UlucKaymak/getcomics-downloader); the Linux release binaries are statically linked.
 
-**New in v0.4.0:** parallel downloads, a queue that survives restarts, `rsync` push, `Title (Year)` series folders and clearer multi-select. See the [changelog](CHANGELOG.md).
+**New in v0.4.0:** parallel downloads, resume after restart, `rsync` push, `Title (Year)` series folders and multi-select markers. See the [changelog](CHANGELOG.md).
 
 ## Features
 
 ### Download
 
 - **Parallel downloads:** 1 to 5 at once (2 by default). Each has its own progress, cancel (`c`) and staging and unpack folder
-- **A queue that survives restarts:** unfinished downloads start again on launch and resume with HTTP `Range` where the server allows it ([history and resume](#history-and-resume))
+- **Resume after restart:** unfinished downloads start again on launch and resume with HTTP `Range` where the server allows it ([history and resume](#history-and-resume))
 - **Mirror fallback:** the next mirror is tried when one fails; links that need a browser are saved to a text file
 
 ### Organize
 
 - **Series folders:** `Void Rivals (2023)/`, named from ComicVine and filled into the `D` prompt ([series folders](#series-folders); experimental, needs a free API key)
 - **`ComicInfo.xml`:** optionally embedded in downloaded `.cbz` files, also through ComicVine
-- **Archive pipeline:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
+- **Archives:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
 
 ### Sync
 
 - **`rsync` push:** send finished downloads to a server or NAS, such as the library folder that Komga or Kavita reads, by key or automatically ([rsync](#rsync))
-- **Safe by default:** one transfer at a time, no hanging password prompts over SSH, and deleting the local copy is opt-in
+- **Transfers:** one at a time, no password prompts over SSH, and deleting the local copy is off by default
 
 ### Browse
 
 - **Latest, Marvel, DC, Image and Indie** on keys `1`-`5`, plus search
 - **Cover grid, list or endless scroll,** with covers cached on disk
-- **Multi-select you can see:** `[✓]` and `✓ SELECTED` badges and an `N selected` counter
+- **Multi-select:** `[✓]` and `✓ SELECTED` badges and an `N selected` counter
 - **Info pane** (`i`) with synopsis, size, contents and mirrors
 - **Keyboard and mouse** control, with filters and settings saved as defaults
 

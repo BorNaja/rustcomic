@@ -4,24 +4,19 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ## [0.4.0] - 2026-12-26
 
-### Added
+### Changes
 
-- Parallel downloads: 1 to 5 at once, set by **Parallel downloads** in Options (`max_concurrent_downloads`, default 2). Each download has its own cancel and its own staging and unpack folder.
-- History and resume: downloads and syncs are kept in `history.json`, written atomically. Unfinished downloads start again on launch and resume their partial file with an HTTP `Range` request where possible.
-- `rsync` push of finished downloads, on demand (`s`, `S`) or after each download, with one transfer at a time. SSH runs in `BatchMode` unless you set your own `-e`. Deleting the local files after a sync is optional.
-- Series folders: with ComicVine on, downloads go to `<Title (Year)>/`, and the `D` prompt is pre-filled with it. **Group by series** remains the fallback.
-- A count of selected comics in the results title.
+- **Parallel downloads:** 1 to 5 at once (default 2), each with its own progress and cancel
+- **Resume after restart:** the queue is saved, and unfinished downloads resume where the server supports it
+- **rsync push:** send finished downloads to a server or directory, manually (`s`, `S`) or automatically
+- **Series folders:** `Title (Year)/`, named from ComicVine (experimental, needs an API key), with optional `ComicInfo.xml`
+- **Multi-select:** `[✓]` and `✓ SELECTED` markers in all views, and an `N selected` count
 
-### Changed
+### Upgrading from 0.3.0-1
 
-- **Breaking:** the Weekly feed is removed, as getcomics.org has no weekly pack tag. The feed keys are now `1`-`5`.
-- Two comics download at once by default, instead of one.
-- **Organize into series folders** is on by default. It takes effect only with ComicVine on.
-- Quitting keeps the partial files of running downloads for the next start, instead of removing them.
-- `d` in Downloads hides entries and keeps their record in `history.json`.
-- Selected comics show a green `[✓]` and a tinted row in the list, or a double border and `✓ SELECTED` in the grid and scroll views, instead of a small circle.
-- With **Local staging** off, each download works in its own `rustcomic-*` folder inside the output directory.
+- The Weekly feed is removed. Feeds are now on keys `1`-`5`.
+- Two comics download at once by default. Set **Parallel downloads** to 1 for the previous behavior.
+- Quitting keeps partial downloads so they can resume. Press `c` to discard one.
+- With ComicVine on, downloads go into series folders by default. Turn off **Organize into series folders** to keep the previous layout.
 
-### Fixed
-
-- No fixes to report for behaviour released in 0.3.0-1. Fixes made during development were to features that are new in this release.
+[Full diff](https://github.com/BorNaja/RustComic/compare/v0.3.0-1...v0.4.0)
