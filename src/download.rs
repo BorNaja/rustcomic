@@ -1,6 +1,6 @@
 use crate::archive::{self, Extractor, Rules};
 use crate::comicinfo;
-use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence};
+use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle};
 use crate::config::AppConfig;
 use crate::naming::{self, safe_filename};
 use crate::rsync::SyncState;
@@ -61,12 +61,17 @@ pub struct DownloadOptions {
     pub config: AppConfig,
     pub extractor: Option<Extractor>,
     /// Set when `ComicInfo.xml` is to be added
-    pub tag: Option<Tagging>,
+    pub tag: Option<Lookup>,
+    /// Set when the series folder is to be looked up
+    pub series: Option<Lookup>,
+    /// The folder under the output directory, over the default; empty is that
+    /// directory itself
+    pub folder: Option<String>,
 }
 
-/// How to look a download up for its `ComicInfo.xml`
+/// How to look a download up on ComicVine
 #[derive(Debug, Clone)]
-pub struct Tagging {
+pub struct Lookup {
     pub vine: ComicVine,
     /// The publisher the comic's page is filed under
     pub hint: Option<&'static str>,
@@ -74,22 +79,41 @@ pub struct Tagging {
     pub picked: Option<ComicVineMatch>,
 }
 
-impl Tagging {
-    /// Without a choice of the user's, a doubtful match is not written into a file
+/// Longest a download waits to learn its series folder
+const FOLDER_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Lookup {
+    /// The user's choice, or else the best match, unless that one is doubtful
+    async fn find(&self, parsed: &ParsedTitle) -> Result<Option<ComicVineMatch>> {
+        if let Some(found) = &self.picked {
+            return Ok(Some(found.clone()));
+        }
+        let best = self.vine.search(parsed, self.hint).await?.into_iter().next();
+        Ok(best.filter(|m| m.confidence() != Confidence::Low))
+    }
+
     async fn xml(&self, title: &str) -> Result<String> {
         let parsed = comicvine::parse_title(title);
-        let found = match &self.picked {
-            Some(found) => found.clone(),
-            None => self
-                .vine
-                .search(&parsed, self.hint)
-                .await?
-                .into_iter()
-                .next()
-                .filter(|m| m.confidence() != Confidence::Low)
-                .context("no confident ComicVine match")?,
-        };
+        let found = self.find(&parsed).await?.context("no confident ComicVine match")?;
         Ok(comicinfo::xml(&self.vine.metadata(&parsed, &found).await?))
+    }
+
+    /// `Volume name (start year)`, the same for every issue of a series. None
+    /// for a weekly pack, or if ComicVine has no answer in time.
+    pub async fn folder(&self, title: &str) -> Option<String> {
+        if naming::is_weekly_pack(title) {
+            return None;
+        }
+        let parsed = comicvine::parse_title(title);
+        let deadline = tokio::time::Instant::now() + FOLDER_TIMEOUT;
+        let found = tokio::time::timeout_at(deadline, self.find(&parsed)).await.ok()?.ok()??;
+        let mut year = found.start_year;
+        if year.is_none() {
+            let meta = tokio::time::timeout_at(deadline, self.vine.metadata(&parsed, &found)).await;
+            let date = meta.ok().and_then(Result::ok).and_then(|m| m.date);
+            year = date.and_then(|d| d.get(..4)?.parse().ok()).or(parsed.year);
+        }
+        naming::series_folder(&found.name, year)
     }
 }
 
@@ -239,7 +263,15 @@ pub async fn download_comic(
         mirrors = scraper::get_download_mirrors(client, page_url) => mirrors?,
     };
     report(DownloadEvent::Mirrors(mirrors.clone()));
-    download_from_mirrors(client, &mirrors, title, options, cancel, report).await
+    let mut options = options.clone();
+    if let Some(series) = &options.series {
+        options.folder = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(Outcome::Cancelled),
+            folder = series.folder(title) => folder,
+        };
+    }
+    download_from_mirrors(client, &mirrors, title, &options, cancel, report).await
 }
 
 /// Try the direct mirrors in order, then save the links that need a browser
@@ -293,7 +325,8 @@ async fn download_from_mirrors(
         };
         anyhow::bail!("{count} failed ({})", failures.join("; "));
     }
-    save_links(&options.config.output_path(), title, &links, &failures).await.map(Outcome::LinksSaved)
+    let dir = options.config.output_path().join(options.folder.as_deref().unwrap_or(""));
+    save_links(&dir, title, &links, &failures).await.map(Outcome::LinksSaved)
 }
 
 fn is_cancelled(cancel: &mut oneshot::Receiver<()>) -> bool {
@@ -312,6 +345,7 @@ async fn save_links(dir: &Path, title: &str, links: &[(&str, String)], failures:
             content += &format!("- {failure}\n");
         }
     }
+    tokio::fs::create_dir_all(dir).await.context("Failed to create download directory")?;
     let path = dir.join(format!("{}_links.txt", safe_filename(title)));
     tokio::fs::write(&path, content).await.context("Failed to save links")?;
     Ok(path)
@@ -466,7 +500,7 @@ async fn place(
     };
     let stem = folder_name(&file);
     let series = config.group_by_series.then(|| naming::series_name(title)).flatten();
-    let folder = series.unwrap_or_else(|| stem.clone());
+    let folder = options.folder.clone().or(series).unwrap_or_else(|| stem.clone());
     let output = config.output_path();
     let cancelled = Arc::new(AtomicBool::new(is_cancelled(cancel)));
     let flag = cancelled.clone();
@@ -494,7 +528,7 @@ async fn place(
     })
 }
 
-/// Place `file` into `output/folder`, by way of its staging directory if it is in
+/// Place `file` into `output/folder`, or `output` if `folder` is empty, by way of its staging directory if it is in
 /// one. A download that cannot be placed is kept, and the error says where.
 fn put_away(
     file: &Path,
@@ -505,9 +539,11 @@ fn put_away(
     xml: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<archive::Placed, archive::Failure> {
-    let target = output.join(folder);
-    let work = staging.as_ref().map_or(output, |s| &s.path);
-    let mut placed = archive::place(file, &work.join(folder), stem, rules, cancelled);
+    let target = if folder.is_empty() { output.to_path_buf() } else { output.join(folder) };
+    // In staging always a folder of its own: the staging directory itself is private
+    let inner = if folder.is_empty() { stem } else { folder };
+    let work = staging.as_ref().map_or_else(|| target.clone(), |s| s.path.join(inner));
+    let mut placed = archive::place(file, &work, stem, rules, cancelled);
     // Tagged while still in staging
     if let (Ok(placed), Some(xml)) = (&mut placed, xml) {
         let book = placed.book.as_ref().map(|name| placed.folder.join(name));
@@ -848,13 +884,13 @@ pub mod tests {
     type Files = Vec<(String, Vec<u8>)>;
 
     /// Download straight into `dir`, so that tests can watch the files there
-    fn into_dir(dir: &Path) -> DownloadOptions {
+    pub fn into_dir(dir: &Path) -> DownloadOptions {
         let config = AppConfig {
             output_dir: dir.to_str().unwrap().into(),
             use_local_staging: false,
             ..AppConfig::default()
         };
-        DownloadOptions { config, extractor: None, tag: None }
+        DownloadOptions { config, ..DownloadOptions::default() }
     }
 
     /// Returns the result and the files left in the download directory
@@ -900,7 +936,7 @@ pub mod tests {
             let mut options = into_dir(&dir);
             options.config.use_local_staging = true;
             options.config.staging_dir = dir.join("staging").to_str().unwrap().into();
-            options.tag = Some(Tagging { vine, hint: None, picked: None });
+            options.tag = Some(Lookup { vine, hint: None, picked: None });
             let (_cancel, cancelled) = oneshot::channel();
             let client = http_client().unwrap();
             let result = download_comic(&client, &url, "Saga #3 (2012)", &options, cancelled, &|_| ()).await;
@@ -1166,7 +1202,7 @@ pub mod tests {
     }
 
     /// Download `name` holding `body` with these settings
-    async fn download_with(name: &str, body: &[u8], options: &DownloadOptions) -> Result<Outcome> {
+    pub async fn download_with(name: &str, body: &[u8], options: &DownloadOptions) -> Result<Outcome> {
         let page = detail_page(&TWO_MIRRORS[..1]).into_bytes();
         let (url, _) = serve_routes(&[("/", page), ("/one", attachment(name, body))], None).await;
         let (_cancel, cancelled) = oneshot::channel();
@@ -1234,5 +1270,69 @@ pub mod tests {
         let kept = files_in(&dir);
         assert!(kept.iter().any(|(_, content)| content == b"PK1"), "{kept:?} {error:#}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn series_folders_group_issues_by_start_year() {
+        let (vine, _) = comicvine::tests::mock("200 OK").await;
+        let lookup = Lookup { vine, hint: None, picked: None };
+        for title in ["Saga #3 (2012)", "Saga #60 (2022)"] {
+            assert_eq!(lookup.folder(title).await.as_deref(), Some("Saga (2012)"), "{title}");
+        }
+        // No match, or a week of many series
+        assert_eq!(lookup.folder("Zzz #1 (2020)").await, None);
+        assert_eq!(lookup.folder("Saga Weekly Pack").await, None);
+        let (vine, _) = comicvine::tests::mock("500 Oops").await;
+        assert_eq!(Lookup { vine, ..lookup.clone() }.folder("Saga #3").await, None);
+
+        // Without a start year, the issue's cover year
+        let picked = ComicVineMatch {
+            volume_id: 1,
+            name: "Saga".into(),
+            start_year: None,
+            publisher: None,
+            issue_count: 0,
+            url: String::new(),
+            score: 0.0,
+        };
+        let lookup = Lookup { picked: Some(picked), ..lookup };
+        assert_eq!(lookup.folder("Saga #3 (2015)").await.as_deref(), Some("Saga (2012)"));
+    }
+
+    #[tokio::test]
+    async fn downloads_into_the_series_folder() {
+        for (staged, status, expected) in [
+            (false, "200 OK", "Saga (2012)/x.cbz"),
+            (true, "200 OK", "Saga (2012)/x.cbz"),
+            (true, "500 Oops", "x/x.cbz"),
+        ] {
+            let root = temp_dir();
+            let out = root.join("out");
+            let mut options = into_dir(&out);
+            options.config.use_local_staging = staged;
+            options.config.staging_dir = root.join("stage").to_str().unwrap().into();
+            let (vine, _) = comicvine::tests::mock(status).await;
+            options.series = Some(Lookup { vine, hint: None, picked: None });
+            download_with("x.cbz", b"PK1", &options).await.unwrap();
+            assert_eq!(files_in(&out), [(expected.to_string(), b"PK1".to_vec())]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_folder_is_the_output_directory() {
+        for staged in [false, true] {
+            let root = temp_dir();
+            let out = root.join("out");
+            let mut options = into_dir(&out);
+            options.config.use_local_staging = staged;
+            options.config.staging_dir = root.join("stage").to_str().unwrap().into();
+            options.folder = Some(String::new());
+            download_with("a.cbz", b"PK1", &options).await.unwrap();
+            download_with("p.zip", &zip_of(&[("b.cbz", b"2")]), &options).await.unwrap();
+            let names: Vec<String> = files_in(&out).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, ["a.cbz", "b.cbz"]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

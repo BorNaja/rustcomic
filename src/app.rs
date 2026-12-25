@@ -4,7 +4,7 @@ use crate::comicvine::{self, ComicVine, ComicVineMatch};
 use crate::config::{self, AppConfig};
 use crate::covers::{Covers, Placement};
 use crate::download::{
-    self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Outcome, Tagging,
+    self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Lookup, Outcome,
 };
 use crate::filter;
 use crate::grid::{self, Step};
@@ -61,6 +61,11 @@ pub(crate) enum Message {
     Synced {
         id: u64,
         result: Result<(), String>,
+    },
+    /// The series folder of each comic in the folder prompt
+    Folders {
+        id: u64,
+        folders: Vec<Option<String>>,
     },
 }
 
@@ -155,6 +160,7 @@ pub enum OptionItem {
     AutoUnzip,
     ConvertCbr,
     GroupBySeries,
+    SeriesFolders,
     UseLocalStaging,
     StagingDir,
     DefaultView,
@@ -172,7 +178,7 @@ pub enum OptionItem {
 
 impl OptionItem {
     /// In the order shown: the search filters, downloads and organization, then display, experiments and rsync
-    pub const ALL: [OptionItem; 21] = [
+    pub const ALL: [OptionItem; 22] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -181,6 +187,7 @@ impl OptionItem {
         Self::AutoUnzip,
         Self::ConvertCbr,
         Self::GroupBySeries,
+        Self::SeriesFolders,
         Self::UseLocalStaging,
         Self::StagingDir,
         Self::DefaultView,
@@ -215,6 +222,7 @@ impl OptionItem {
             Self::AutoUnzip => Some(&mut config.auto_unzip),
             Self::ConvertCbr => Some(&mut config.convert_cbr),
             Self::GroupBySeries => Some(&mut config.group_by_series),
+            Self::SeriesFolders => Some(&mut config.organize_series_folders),
             Self::UseLocalStaging => Some(&mut config.use_local_staging),
             Self::ComicVine => Some(&mut config.comicvine_enabled),
             Self::EmbedComicInfo => Some(&mut config.embed_comicinfo_xml),
@@ -389,7 +397,7 @@ pub struct App {
     /// The one rsync that is running; the others wait as `Queued`
     active_sync: Option<JoinHandle<()>>,
     /// Last id given to a search or download
-    last_id: u64,
+    pub(crate) last_id: u64,
     search_id: u64,
 }
 
@@ -991,9 +999,8 @@ impl App {
                 self.download(comics, self.config.output_dir.clone());
             }
             KeyCode::Char('D') if !self.comics.is_empty() => {
-                let text = self.config.output_dir.clone();
                 let comics = self.chosen_comics();
-                self.active_modal = Some(Modal::Folder(FolderPrompt::new(text, comics, None)));
+                self.open_folder(comics, None);
             }
             _ => {}
         }
@@ -1011,25 +1018,38 @@ impl App {
 
     /// Queue these comics into `output_dir`, and show the downloads
     pub(crate) fn download(&mut self, comics: Vec<ComicResult>, output_dir: String) {
+        self.download_to(comics, output_dir, None);
+    }
+
+    /// Like `download`; a given `folder` is used instead of looking one up
+    pub(crate) fn download_to(&mut self, comics: Vec<ComicResult>, output_dir: String, folder: Option<String>) {
         for comic in comics {
-            self.queue(comic.title, comic.page_url, output_dir.clone());
+            self.queue(comic.title, comic.page_url, output_dir.clone(), folder.clone());
         }
         self.update_downloads();
         self.switch_tab(ActiveTab::Downloads);
     }
 
     /// Add a download. Later changes of the settings leave it alone.
-    pub(crate) fn queue(&mut self, title: String, page_url: String, output_dir: String) {
+    pub(crate) fn queue(&mut self, title: String, page_url: String, output_dir: String, folder: Option<String>) {
         self.last_id += 1;
         let task = DownloadTask::new(self.last_id, title, page_url);
         let config = AppConfig { output_dir, ..self.config.clone() };
-        let tag = self.vine_client().filter(|_| config.embed_comicinfo_xml).map(|vine| Tagging {
-            vine,
-            hint: comicvine::publisher_hint(&task.url),
-            picked: self.picked_match(&task.url),
-        });
-        let options = DownloadOptions { config, extractor: self.extractor, tag };
+        let tag = self.lookup(&task.url).filter(|_| config.embed_comicinfo_xml);
+        // Only under the download root: a folder typed by the user is left as it is
+        let at_root = folder.is_none() && config.output_path() == self.config.output_path();
+        let series = self.lookup(&task.url).filter(|_| at_root && config.organize_series_folders);
+        let options = DownloadOptions { config, extractor: self.extractor, tag, series, folder };
         self.downloads.push(DownloadTask { options, ..task });
+    }
+
+    /// How to look up the comic of a page, if ComicVine can be asked
+    pub(crate) fn lookup(&self, url: &str) -> Option<Lookup> {
+        self.vine_client().map(|vine| Lookup {
+            vine,
+            hint: comicvine::publisher_hint(url),
+            picked: self.picked_match(url),
+        })
     }
 
     /// A client with the current key, if ComicVine is enabled and there is a key
@@ -1261,6 +1281,7 @@ impl App {
             Message::Synced { id, result } => self.finish_sync(id, result),
             Message::Details { url, result } => self.show_details(url, result),
             Message::Vine { url, result } => self.show_vine(url, result),
+            Message::Folders { id, folders } => self.show_folders(id, folders),
         }
     }
 
@@ -1431,11 +1452,7 @@ impl App {
         task.sync = SyncState::Syncing;
         let (id, files, sender) = (task.id, saved.paths.clone(), self.sender.clone());
         let config = self.config.clone();
-        // The download root, unless this one was saved somewhere else
-        let mut root = config.output_path();
-        if !files.iter().all(|f| f.starts_with(&root)) {
-            root = task.options.config.output_path();
-        }
+        let root = rsync::root(config.output_path(), task.options.config.output_path(), &files);
         self.active_sync = Some(tokio::spawn(async move {
             let result = rsync::sync(&config, &root, &files).await;
             // Fails only when the app is quitting
@@ -2166,7 +2183,7 @@ mod tests {
         use DownloadStatus::Completed;
         let mut a = App::new(Args::parse_from(["x"]), None).unwrap();
         for id in 1..=2 {
-            a.queue(format!("Comic {id}"), "u".into(), "/d".into());
+            a.queue(format!("Comic {id}"), "u".into(), "/d".into(), None);
         }
         let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
         let finish = |a: &mut App, id| {
@@ -2232,7 +2249,7 @@ mod tests {
     #[test]
     fn every_toggle_flips_by_key_and_click() {
         let toggles = OptionItem::ALL.into_iter().filter(|i| i.flag(&mut AppConfig::default()).is_some());
-        assert_eq!(toggles.clone().count(), 9);
+        assert_eq!(toggles.clone().count(), 10);
         for item in toggles {
             let mut a = options(&[]);
             let start = flag(&mut a, item);

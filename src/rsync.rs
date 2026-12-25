@@ -3,7 +3,7 @@
 use crate::config::{self, AppConfig};
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
@@ -61,7 +61,19 @@ fn sets_shell(arg: &str) -> bool {
 /// `file` as `./…` from `root`, which `--relative` recreates at the destination
 fn relative(root: &Path, file: &Path) -> Option<PathBuf> {
     let rest = file.strip_prefix(root).ok()?;
-    (!rest.as_os_str().is_empty()).then(|| Path::new(".").join(rest))
+    // A ".." left in the rest would lead out of the destination
+    let inside = rest.components().all(|c| matches!(c, Component::Normal(_)));
+    (inside && !rest.as_os_str().is_empty()).then(|| Path::new(".").join(rest))
+}
+
+/// The directory to send `files` from: `configured`, the download root, unless
+/// one was saved elsewhere, and then `own`, the directory of that download
+pub fn root(configured: PathBuf, own: PathBuf, files: &[PathBuf]) -> PathBuf {
+    if files.iter().all(|f| relative(&configured, f).is_some()) {
+        configured
+    } else {
+        own
+    }
 }
 
 /// The arguments of one run; `files` are relative to its directory
@@ -178,6 +190,48 @@ mod tests {
         assert_eq!(relative(root, file).unwrap().to_str(), Some("./Void Rivals (2023)/issue.cbz"));
         assert_eq!(relative(root, Path::new("/elsewhere/issue.cbz")), None);
         assert_eq!(relative(root, root), None);
+        assert_eq!(relative(root, Path::new("/comics/../other/issue.cbz")), None);
+    }
+
+    #[tokio::test]
+    async fn series_folder_packs_reach_the_arguments() {
+        use crate::archive::tests::zip_of;
+        use crate::download::{tests as downloads, Lookup, Outcome};
+        for staged in [false, true] {
+            let base = temp_dir();
+            let out = base.join("out");
+            let series = out.join("Saga (2012)");
+            std::fs::create_dir_all(&series).unwrap();
+            std::fs::write(series.join("old.cbz"), "0").unwrap();
+            let zip = zip_of(&[("One.cbz", b"1"), ("extra/Two.cbz", b"2")]);
+            let (vine, _) = crate::comicvine::tests::mock("200 OK").await;
+
+            // Looked up, pre-filled by `D`, typed outside, and typed by way of ".."
+            for (typed, prefilled, sent) in [
+                (out.clone(), false, "./Saga (2012)/"),
+                (series.clone(), true, "./Saga (2012)/"),
+                (base.join("elsewhere"), false, "./p/"),
+                (out.join("../dotted"), false, "./p/"),
+            ] {
+                let mut options = downloads::into_dir(&typed);
+                options.config.use_local_staging = staged;
+                options.config.staging_dir = base.join("stage").to_str().unwrap().into();
+                let looked_up = typed == out;
+                options.series = looked_up.then(|| Lookup { vine: vine.clone(), hint: None, picked: None });
+                options.folder = prefilled.then(String::new);
+                let Outcome::Saved(saved) = downloads::download_with("p.zip", &zip, &options).await.unwrap() else {
+                    panic!("not saved")
+                };
+
+                let from = root(out.clone(), options.config.output_path(), &saved.paths);
+                let files: Vec<PathBuf> = saved.paths.iter().map(|f| relative(&from, f).unwrap()).collect();
+                let args = arguments(&config("s:/c", "", true), &files).unwrap();
+                let listed: Vec<_> = args.iter().skip_while(|a| *a != "--").skip(1).collect();
+                let expected = [format!("{sent}One.cbz"), format!("{sent}extra/Two.cbz"), "s:/c".into()].map(OsString::from);
+                assert_eq!(listed, expected.iter().collect::<Vec<_>>(), "{typed:?} {staged}");
+            }
+            std::fs::remove_dir_all(base).unwrap();
+        }
     }
 
     #[test]

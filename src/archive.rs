@@ -346,7 +346,8 @@ fn unpack(
         return Err(too_big(limit));
     }
 
-    let staging = folder.with_file_name(format!(".{stem}.extracting"));
+    // Beside the download, as `folder` may be the directory that holds it
+    let staging = file.with_file_name(format!(".{stem}.extracting"));
     // Left over if the app was killed while unpacking
     if staging.exists() {
         fs::remove_dir_all(&staging)?;

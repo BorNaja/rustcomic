@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub auto_unzip: bool,
     pub convert_cbr: bool,
     pub group_by_series: bool,
+    /// Save to `<output_dir>/<Title (Year)>/`, both taken from ComicVine
+    pub organize_series_folders: bool,
     pub use_local_staging: bool,
     /// Search filters
     pub date: Option<u32>,
@@ -59,6 +61,7 @@ impl Default for AppConfig {
             auto_unzip: true,
             convert_cbr: false,
             group_by_series: false,
+            organize_series_folders: true,
             use_local_staging: true,
             date: None,
             min: None,
@@ -232,6 +235,7 @@ mod tests {
             auto_unzip: false,
             convert_cbr: true,
             group_by_series: true,
+            organize_series_folders: false,
             use_local_staging: false,
             date: Some(2020),
             min: Some(2),
@@ -264,6 +268,7 @@ mod tests {
         fs::write(&path, "auto_unzip = false\n").unwrap();
         assert_eq!(load(&path).unwrap(), Some(AppConfig { auto_unzip: false, ..AppConfig::default() }));
         assert_eq!(load(&path).unwrap().unwrap().max_grid_columns, 8);
+        assert!(load(&path).unwrap().unwrap().organize_series_folders);
         for broken in ["auto_unzip = \"yes\"", "not toml ["] {
             fs::write(&path, broken).unwrap();
             assert!(load(&path).is_err(), "{broken}");

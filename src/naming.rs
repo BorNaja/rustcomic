@@ -23,6 +23,38 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\s+((vol\.?|volume|v)\s*\d+|\d{1,3}|0\d+|1[01]\d\d|of \d+)$").unwrap()
 });
 
+/// A release holding a week's comics, which belong to no one series
+static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bweekly\s+pack\b|\bweek\+?\s*[(\[]?\s*(\d{1,4}[./-]\d|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))")
+        .unwrap()
+});
+/// Most bytes of a title in a folder name, which file systems cap at 255
+const MAX_TITLE: usize = 200;
+
+pub fn is_weekly_pack(title: &str) -> bool {
+    WEEKLY.is_match(title)
+}
+
+/// `Title (Year)` as a folder name that every file system takes, or None if
+/// nothing of the title is left
+pub fn series_folder(title: &str, year: Option<u32>) -> Option<String> {
+    let title = title.replace(": ", " - ").replace([':', '/', '\\'], "-");
+    let title = INVALID.replace_all(&title, " ");
+    let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    title.truncate(title.floor_char_boundary(MAX_TITLE));
+    // Windows drops trailing dots and spaces, which also leaves nothing of ".."
+    let title = title.trim().trim_end_matches(['.', ' ']);
+    if title.chars().all(|c| matches!(c, '.' | '-' | ' ')) {
+        return None;
+    }
+    let reserved = ["CON", "PRN", "AUX", "NUL"].iter().any(|r| title.eq_ignore_ascii_case(r));
+    Some(match year {
+        Some(year) => format!("{title} ({year})"),
+        None if reserved => format!("{title}_"),
+        None => title.to_string(),
+    })
+}
+
 /// Sanitize a filename by removing invalid characters
 pub fn safe_filename(name: &str) -> String {
     let sanitized = INVALID.replace_all(name, "").to_string();
@@ -89,6 +121,38 @@ mod tests {
             ("..%2F..%2Fevil.cbz", "....evil.cbz"),
         ] {
             assert_eq!(clean_name(name), clean, "{name}");
+        }
+    }
+
+    #[test]
+    fn formats_series_folders() {
+        for (title, year, folder) in [
+            ("Void Rivals", Some(2023), "Void Rivals (2023)"),
+            ("Batman: Year One", Some(1987), "Batman - Year One (1987)"),
+            ("Void Rivals", None, "Void Rivals"),
+            ("S.H.I.E.L.D.", None, "S.H.I.E.L.D"),
+            ("S.H.I.E.L.D. ", Some(2010), "S.H.I.E.L.D (2010)"),
+            ("Fate/Stay \\ Night:Zero", None, "Fate-Stay - Night-Zero"),
+            (" What*  If?\t\"X\" <|> ", None, "What If X"),
+            ("Astérix 漫画", Some(1961), "Astérix 漫画 (1961)"),
+            ("../../etc", None, "..-..-etc"),
+            ("con", None, "con_"),
+        ] {
+            assert_eq!(series_folder(title, year).as_deref(), Some(folder), "{title}");
+        }
+        for none in ["", "..", ".", " . . ", "/", "?*"] {
+            assert_eq!(series_folder(none, Some(2000)), None, "{none:?}");
+        }
+        assert!(series_folder(&"é".repeat(300), Some(2000)).unwrap().len() < 255);
+    }
+
+    #[test]
+    fn spots_weekly_packs() {
+        for title in ["DC Week (12.24.2025)", "Marvel Week+ 12.24.2025", "2025.12.24 Weekly Pack", "Image Week Dec 24"] {
+            assert!(is_weekly_pack(title), "{title}");
+        }
+        for title in ["52 Week Five #1", "Saga #3 (2012)", "Week of Wonders"] {
+            assert!(!is_weekly_pack(title), "{title}");
         }
     }
 

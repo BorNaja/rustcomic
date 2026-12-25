@@ -93,7 +93,7 @@ rustcomic
 
 A key in the settings wins over the variable. It is saved in `config.toml` (readable by its owner only), shown as `••••abcd` in Options, and never part of an error message.
 
-ComicVine is asked only when the Info pane is open, or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts, and `m` cycles through up to five matches; the choice is kept until you quit. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
+ComicVine is asked only when the Info pane is open, to name a series folder (at download time or in the `D` prompt, waiting at most 5 seconds), or to tag a finished download. The pane shows the match, its confidence (High, Medium or Low) and the facts, and `m` cycles through up to five matches; the choice is kept until you quit. Requests are at least 1.1 seconds apart and time out after 15 seconds. Answers are cached for 14 days in `$XDG_CACHE_HOME/rustcomic/comicvine/` (or `~/.cache/rustcomic/comicvine/`). Without a match, or on an error or rate limit, the pane shows the GetComics facts and says why.
 
 With **Embed ComicInfo.xml** also on, a single downloaded comic that ends up as `.cbz` gets a `ComicInfo.xml`, unless it has one already. A High or Medium match is needed, or one you chose with `m`. Packs of several files, `.cbr` and `.pdf` files are not tagged. A failed lookup never fails a download; the list says why there are no tags.
 
@@ -146,6 +146,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Unpack .zip packs | on | Unpack `.zip` packs; a `.zip` of page images is renamed to `.cbz`. Off keeps the `.zip` |
 | Convert .cbr → .cbz | off | Repack `.cbr` files, using `unrar`, `7z` or `bsdtar` (the first found at startup) |
 | Group by series | off | Save to `<output>/<series>/`, the series taken from the title, instead of `<output>/<file name>/` |
+| Organize into series folders | on | Needs ComicVine. Save to `<output>/<Title (Year)>/`, the volume's name and start year, over Group by series. Without a match, and for weekly packs, the folder is as without this |
 | Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory |
 | Staging directory | empty | Blank uses `$XDG_CACHE_HOME/rustcomic/staging`, or `~/.cache/rustcomic/staging` |
 | ComicVine metadata | off | Experimental, see above |
@@ -186,6 +187,12 @@ Settings are saved to `$XDG_CONFIG_HOME/rustcomic/config.toml`, or `~/.config/ru
 
 A broken file is reported and ignored. Saving over it keeps a copy as `config.toml.bak`.
 
+### Series folders
+
+With **Organize into series folders** (on by default) and ComicVine on, a download goes to `<output>/<Title (Year)>/`, such as `Void Rivals (2023)/`, and a `.zip` pack is unpacked right into it. It replaces **Group by series**, never nests with it. Without a High or Medium match (or one chosen with `m`), after 5 seconds, or for a weekly pack, **Group by series** or the file name decides as usual.
+
+`D` fills the series folder into the prompt when all chosen comics share one and you have not typed yet. The files then go directly into the folder shown, even if you edit it. A folder you type yourself gets no series folder.
+
 ### Rsync
 
 Finished downloads can be pushed to another machine, or to another or mounted directory, with the system `rsync`, which has to be installed. Set **Destination** in Options (`rsync_destination` in `config.toml`), such as `server:/mnt/comics` or `user@host:/comics/`. Then press `s` on a completed download in Downloads, `S` for all that are not yet synced, or turn on **Sync after download**.
@@ -197,7 +204,7 @@ rsync_delete_local = false
 rsync_extra_args = '--bwlimit=2000'
 ```
 
-- The path under the download directory is kept, so `Void Rivals (2023)/issue.cbz` arrives under that folder. The command is `rsync -aR`, run in the download directory.
+- The path under the download directory is kept, so `Void Rivals (2023)/issue.cbz` arrives under that folder. The command is `rsync -aR`, run in the download directory. A download saved outside it with `D` is sent by its path under the folder you typed.
 - One `rsync` runs at a time. Quitting stops it; queued syncs are not kept.
 - SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.

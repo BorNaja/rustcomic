@@ -283,6 +283,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::AutoUnzip => "Unpack .zip packs",
         OptionItem::ConvertCbr => "Convert .cbr → .cbz",
         OptionItem::GroupBySeries => "Group by series",
+        OptionItem::SeriesFolders => "Organize into series folders",
         OptionItem::UseLocalStaging => "Local staging",
         OptionItem::StagingDir => "Staging directory",
         OptionItem::DefaultView => "Results view",
@@ -304,6 +305,9 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         let tool = match (item, app.extractor) {
             (OptionItem::ConvertCbr, Some(extractor)) => format!(" (using {})", extractor.name()),
             (OptionItem::ConvertCbr, None) => " (no unrar/7z/bsdtar found)".to_string(),
+            (OptionItem::SeriesFolders, _) if !app.config.comicvine_enabled => " (ComicVine is off)".to_string(),
+            (OptionItem::SeriesFolders, _) => " (ComicVine)".to_string(),
+            (OptionItem::GroupBySeries, _) if app.config.organize_series_folders => " (fallback)".to_string(),
             _ => String::new(),
         };
         return Line::from(vec![
@@ -374,7 +378,8 @@ fn option_hint(app: &App, item: OptionItem) -> String {
             Some(extractor) => format!("Repack .cbr files as .cbz using {}.", extractor.name()),
             None => "No unrar/7z/bsdtar found: only .cbr files that are zips convert.".into(),
         },
-        OptionItem::GroupBySeries => "Save to <output>/<series>/ instead of <output>/<file name>/.".into(),
+        OptionItem::GroupBySeries => "Save to <output>/<series>/, not /<file name>/. A series folder replaces it.".into(),
+        OptionItem::SeriesFolders => "Save to <output>/<Title (Year)>/, named by ComicVine. No double nesting.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
         OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
         OptionItem::GridResults => "Results per grid page, and per batch of the scroll view. +/- changes.".into(),

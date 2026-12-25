@@ -16,11 +16,21 @@ pub struct FolderPrompt {
     pub comics: Vec<ComicResult>,
     /// The Info pane it was opened from
     pub back: Option<InfoPane>,
+    /// Set when series folders are looked up for it
+    pub series: Option<SeriesPrefill>,
+}
+
+pub struct SeriesPrefill {
+    pub id: u64,
+    /// The text before the answer, which alone the answer may replace
+    pub root: String,
+    /// The text was replaced by the series folder
+    pub filled: bool,
 }
 
 impl FolderPrompt {
     pub fn new(text: String, comics: Vec<ComicResult>, back: Option<InfoPane>) -> Self {
-        Self { cursor: text.len(), text, error: None, comics, back }
+        Self { cursor: text.len(), text, error: None, comics, back, series: None }
     }
 }
 
@@ -180,12 +190,49 @@ impl App {
             }
             KeyCode::Char('D') => {
                 if let Some(Modal::Info(info)) = self.active_modal.take() {
-                    let text = self.config.output_dir.clone();
-                    let prompt = FolderPrompt::new(text, vec![info.comic.clone()], Some(info));
-                    self.active_modal = Some(Modal::Folder(prompt));
+                    self.open_folder(vec![info.comic.clone()], Some(info));
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Ask for a folder for `comics`, and look up their series folder to fill in
+    pub(crate) fn open_folder(&mut self, comics: Vec<ComicResult>, back: Option<InfoPane>) {
+        let root = self.config.output_dir.clone();
+        let mut prompt = FolderPrompt::new(root.clone(), comics, back);
+        let lookups: Vec<_> = prompt
+            .comics
+            .iter()
+            .filter(|_| self.config.organize_series_folders)
+            .filter_map(|c| Some((self.lookup(&c.page_url)?, c.title.clone())))
+            .collect();
+        if !lookups.is_empty() {
+            self.last_id += 1;
+            let (id, sender) = (self.last_id, self.sender.clone());
+            prompt.series = Some(SeriesPrefill { id, root, filled: false });
+            tokio::spawn(async move {
+                let mut folders = Vec::new();
+                for (lookup, title) in lookups {
+                    folders.push(lookup.folder(&title).await);
+                }
+                let _ = sender.send(Message::Folders { id, folders });
+            });
+        }
+        self.active_modal = Some(Modal::Folder(prompt));
+    }
+
+    /// Fill in the series folder, if all comics share one and the text is untouched
+    pub(crate) fn show_folders(&mut self, id: u64, folders: Vec<Option<String>>) {
+        let Some(Modal::Folder(prompt)) = &mut self.active_modal else { return };
+        let Some(series) = prompt.series.as_mut().filter(|s| s.id == id && s.root == prompt.text) else {
+            return;
+        };
+        let Some(Some(folder)) = folders.first() else { return };
+        if folders.iter().all(|f| f.as_ref() == Some(folder)) {
+            prompt.text = format!("{}/{folder}", series.root.trim_end_matches('/'));
+            prompt.cursor = prompt.text.len();
+            series.filled = true;
         }
     }
 
@@ -200,8 +247,10 @@ impl App {
                     if prompt.back.is_none() {
                         self.selected_indices.clear();
                     }
+                    // A filled in series folder is where the files go, not their parent
+                    let folder = prompt.series.as_ref().filter(|s| s.filled).map(|_| String::new());
                     self.active_modal = None;
-                    self.download(comics, dir);
+                    self.download_to(comics, dir, folder);
                 }
                 Err(why) => prompt.error = Some(why),
             },
@@ -268,6 +317,21 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));
         assert_eq!(app.vine_states["http://127.0.0.1:1/"].chosen, 0);
         assert!(app.vine_states["http://127.0.0.1:1/"].picked);
+    }
+
+    #[tokio::test]
+    async fn folder_prompt_fills_in_the_series_folder() {
+        let (vine, _) = crate::comicvine::tests::mock("200 OK").await;
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.vine = vine;
+        app.config.comicvine_enabled = true;
+        app.config.comicvine_api_key = "secretkey1234".into();
+        app.config.output_dir = "~/C".into();
+        let comic = ComicResult { title: "Saga #3 (2012)".into(), page_url: String::new(), thumbnail_url: None };
+        app.open_folder(vec![comic], None);
+        let answer = app.messages.recv().await.unwrap();
+        app.handle_message(answer);
+        assert!(matches!(&app.active_modal, Some(Modal::Folder(p)) if p.text == "~/C/Saga (2012)"));
     }
 
     #[tokio::test]

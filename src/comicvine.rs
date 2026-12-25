@@ -1,5 +1,5 @@
-//! Experimental: metadata from the ComicVine API, asked for only by the Info pane
-//! and by the tagging of a finished download.
+//! Experimental: metadata from the ComicVine API, asked for by the Info pane, by
+//! the naming of series folders and by the tagging of a finished download.
 //!
 //! The API key is part of every request URL, so no error may carry a URL.
 
