@@ -1,0 +1,225 @@
+//! Settings of the Options screen, and the file that keeps them between sessions.
+
+use crate::Args;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Download destination; may start with `~`
+    pub output_dir: String,
+    /// Where to work before moving to `output_dir`; empty means `rustcomic/staging` in the cache directory
+    pub staging_dir: String,
+    pub clean_filenames: bool,
+    pub auto_unzip: bool,
+    pub convert_cbr: bool,
+    pub group_by_series: bool,
+    pub use_local_staging: bool,
+    /// Search filters
+    pub date: Option<u32>,
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            output_dir: "~/Downloads/Comics".into(),
+            staging_dir: String::new(),
+            clean_filenames: true,
+            auto_unzip: true,
+            convert_cbr: false,
+            group_by_series: false,
+            use_local_staging: true,
+            date: None,
+            min: None,
+            max: None,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Flags given on the command line win over the loaded settings
+    pub fn apply(&mut self, args: &Args) {
+        if let Some(output) = &args.output {
+            self.output_dir = absolute(output).to_string_lossy().into_owned();
+        }
+        self.date = args.date.or(self.date);
+        self.min = args.min.or(self.min);
+        self.max = args.max.or(self.max);
+    }
+
+    pub fn output_path(&self) -> PathBuf {
+        if self.output_dir.trim().is_empty() {
+            absolute(&Self::default().output_dir)
+        } else {
+            absolute(&self.output_dir)
+        }
+    }
+
+    /// The directory that staging work goes into
+    pub fn staging_root(&self) -> PathBuf {
+        if self.staging_dir.trim().is_empty() {
+            default_staging(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from), dirs::home_dir())
+        } else {
+            absolute(&self.staging_dir)
+        }
+    }
+}
+
+/// `path` with `~` expanded, from the current directory if it is relative
+pub fn absolute(path: &str) -> PathBuf {
+    let expanded = shellexpand(path);
+    std::path::absolute(&expanded).unwrap_or(expanded)
+}
+
+/// Simple shell expansion for ~ in paths
+pub fn shellexpand(path: &str) -> PathBuf {
+    let rest = if path == "~" { Some("") } else { path.strip_prefix("~/") };
+    match (rest, dirs::home_dir()) {
+        // Trim so that "~//x" stays inside home: joining "/x" would replace it.
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// `path` with the home directory written as `~`
+pub fn short(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+
+/// `$XDG_CACHE_HOME/rustcomic/staging`, or the same under `~/.cache`. On disk,
+/// as the temp directory is often held in memory.
+fn default_staging(xdg: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    match base_dir(xdg, home, ".cache") {
+        Some(base) => base.join("rustcomic/staging"),
+        None => std::env::temp_dir().join("rustcomic-staging"),
+    }
+}
+
+/// `$XDG_CONFIG_HOME/rustcomic/config.toml`, or the same under `~/.config`
+pub fn path() -> Option<PathBuf> {
+    path_in(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from), dirs::home_dir())
+}
+
+fn path_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    Some(base_dir(xdg, home, ".config")?.join("rustcomic/config.toml"))
+}
+
+/// An XDG base directory: the variable's value, or `fallback` under `home`
+fn base_dir(xdg: Option<PathBuf>, home: Option<PathBuf>, fallback: &str) -> Option<PathBuf> {
+    // The XDG specification says to ignore a relative path
+    xdg.filter(|p| p.is_absolute()).or_else(|| Some(home?.join(fallback)))
+}
+
+/// The saved settings, or None if there is no file yet
+pub fn load(path: &Path) -> Result<Option<AppConfig>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("Cannot read the file"),
+    };
+    Ok(Some(toml::from_str(&text)?))
+}
+
+/// Replace the file as a whole, so that it is never left half written
+pub fn save(path: &Path, config: &AppConfig) -> Result<()> {
+    // A symlinked file, as dotfile managers make, stays a link
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).context("Cannot create the config directory")?;
+    }
+    let temp = target.with_extension("toml.tmp");
+    fs::write(&temp, toml::to_string_pretty(config)?)?;
+    fs::rename(&temp, &target)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::tests::temp_dir;
+    use clap::Parser;
+
+    fn changed() -> AppConfig {
+        AppConfig {
+            output_dir: "~/Comics é".into(),
+            staging_dir: "/tmp/stage".into(),
+            clean_filenames: false,
+            auto_unzip: false,
+            convert_cbr: true,
+            group_by_series: true,
+            use_local_staging: false,
+            date: Some(2020),
+            min: Some(2),
+            max: None,
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("new/config.toml");
+        assert_eq!(load(&path).unwrap(), None);
+        for config in [changed(), AppConfig::default()] {
+            save(&path, &config).unwrap();
+            assert_eq!(load(&path).unwrap(), Some(config));
+        }
+        // Missing keys keep their defaults
+        fs::write(&path, "auto_unzip = false\n").unwrap();
+        assert_eq!(load(&path).unwrap(), Some(AppConfig { auto_unzip: false, ..AppConfig::default() }));
+        for broken in ["auto_unzip = \"yes\"", "not toml ["] {
+            fs::write(&path, broken).unwrap();
+            assert!(load(&path).is_err(), "{broken}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flags_override_only_when_given() {
+        let mut config = changed();
+        config.apply(&Args::parse_from(["x"]));
+        assert_eq!(config, changed());
+        config.apply(&Args::parse_from(["x", "--output", "/o", "--min", "7", "--max", "9"]));
+        let expected = AppConfig { output_dir: "/o".into(), min: Some(7), max: Some(9), ..changed() };
+        assert_eq!(config, expected);
+    }
+
+    #[test]
+    fn file_location_follows_xdg() {
+        let path = |xdg: &str| path_in(Some(xdg.into()), Some("/h".into())).unwrap();
+        assert_eq!(path("/x"), PathBuf::from("/x/rustcomic/config.toml"));
+        for ignored in ["", "relative"] {
+            assert_eq!(path(ignored), PathBuf::from("/h/.config/rustcomic/config.toml"));
+        }
+        assert_eq!(path_in(None, None), None);
+    }
+
+    #[test]
+    fn default_staging_is_in_the_cache() {
+        let root = |xdg: &str| default_staging(Some(xdg.into()), Some("/h".into()));
+        assert_eq!(root("/c"), PathBuf::from("/c/rustcomic/staging"));
+        for ignored in ["", "relative"] {
+            assert_eq!(root(ignored), PathBuf::from("/h/.cache/rustcomic/staging"));
+        }
+        assert_eq!(default_staging(None, None), std::env::temp_dir().join("rustcomic-staging"));
+        assert!(AppConfig::default().staging_root().ends_with("rustcomic/staging"));
+    }
+
+    #[test]
+    fn expands_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(shellexpand("~"), home);
+        assert_eq!(shellexpand("~/Comics"), home.join("Comics"));
+        assert_eq!(shellexpand("~//Comics"), home.join("Comics"));
+        assert_eq!(shellexpand("/tmp/~"), PathBuf::from("/tmp/~"));
+        assert_eq!(shellexpand("~other/x"), PathBuf::from("~other/x"));
+    }
+}

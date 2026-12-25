@@ -1,0 +1,1584 @@
+use crate::archive::Extractor;
+use crate::config::{self, AppConfig};
+use crate::covers::Covers;
+use crate::download::{
+    self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, Outcome,
+};
+use crate::filter;
+use crate::grid::{self, Step};
+use crate::scraper::{self, ComicResult, SourceType};
+use crate::Args;
+use crate::ui;
+use anyhow::Result;
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use reqwest::Client;
+use ratatui::{
+    layout::{Position, Rect},
+    widgets::ListState,
+    DefaultTerminal,
+};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use unicode_width::UnicodeWidthChar;
+
+/// How long quitting waits for a cancelled download to remove its partial file
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest time between the two clicks of a double-click
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// Sent by background tasks to the main loop
+enum Message {
+    Search {
+        id: u64,
+        query: String,
+        page: u32,
+        result: Result<Vec<ComicResult>>,
+    },
+    Download {
+        id: u64,
+        event: DownloadEvent,
+    },
+}
+
+/// The one download that is running; the others wait as `Pending`
+struct ActiveDownload {
+    id: u64,
+    /// Dropping this cancels the download
+    cancel: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<()>,
+}
+
+/// Which screen/panel the user is currently on
+#[derive(Debug, Clone, PartialEq)]
+pub enum Screen {
+    MainMenu,
+    Search,
+    Options,
+    Results,
+    Downloads,
+}
+
+/// How the results are shown
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewMode {
+    List,
+    Grid,
+}
+
+/// A row of the Options screen
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OptionItem {
+    Date,
+    Min,
+    Max,
+    OutputDir,
+    CleanFilenames,
+    AutoUnzip,
+    ConvertCbr,
+    GroupBySeries,
+    UseLocalStaging,
+    StagingDir,
+}
+
+impl OptionItem {
+    /// In the order shown: the search filters, then downloads and organization
+    pub const ALL: [OptionItem; 10] = [
+        Self::Date,
+        Self::Min,
+        Self::Max,
+        Self::OutputDir,
+        Self::CleanFilenames,
+        Self::AutoUnzip,
+        Self::ConvertCbr,
+        Self::GroupBySeries,
+        Self::UseLocalStaging,
+        Self::StagingDir,
+    ];
+
+    /// The setting behind a checkbox
+    pub fn flag(self, config: &mut AppConfig) -> Option<&mut bool> {
+        match self {
+            Self::CleanFilenames => Some(&mut config.clean_filenames),
+            Self::AutoUnzip => Some(&mut config.auto_unzip),
+            Self::ConvertCbr => Some(&mut config.convert_cbr),
+            Self::GroupBySeries => Some(&mut config.group_by_series),
+            Self::UseLocalStaging => Some(&mut config.use_local_staging),
+            _ => None,
+        }
+    }
+
+    /// The setting behind a text field
+    pub fn text(self, config: &mut AppConfig) -> Option<&mut String> {
+        match self {
+            Self::OutputDir => Some(&mut config.output_dir),
+            Self::StagingDir => Some(&mut config.staging_dir),
+            _ => None,
+        }
+    }
+}
+
+/// A text field being edited; the setting changes only when it is committed
+pub struct TextEdit {
+    pub item: OptionItem,
+    pub text: String,
+    pub cursor: usize,
+    /// Why the last commit was refused
+    pub error: Option<String>,
+}
+
+/// What a click on an area of the screen does
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    /// Same as pressing this key, so that buttons and shortcuts cannot differ
+    Key(KeyCode),
+    Tab(Screen),
+    Menu(usize),
+    /// The text inside the search box
+    SearchText,
+    Option(usize),
+    /// The text field being edited
+    FieldText,
+    Result(usize),
+    /// The selection indicator of a result
+    ResultMark(usize),
+    Download(usize),
+}
+
+/// Where things were last drawn, to find out what the mouse points at
+#[derive(Default)]
+pub struct LayoutAreas {
+    pub targets: Vec<(Rect, Target)>,
+    /// The results or downloads list, which the wheel scrolls
+    pub viewport: Rect,
+    /// Columns hidden to the left of the text input on screen
+    pub text_scroll: u16,
+}
+
+impl LayoutAreas {
+    pub fn add(&mut self, area: Rect, target: Target) {
+        self.targets.push((area, target));
+    }
+
+    /// The target drawn last, and so on top, at this position
+    fn hit(&self, position: Position) -> Option<(Rect, Target)> {
+        self.targets.iter().rev().find(|(area, _)| area.contains(position)).cloned()
+    }
+}
+
+/// Application state
+pub struct App {
+    pub screen: Screen,
+    pub previous_screen: Screen,
+
+    // Search state
+    pub search_query: String,
+    pub search_cursor: usize,
+
+    // Results
+    pub comics: Vec<ComicResult>,
+    /// The query that `comics` came from
+    pub results_query: String,
+    pub selected_indices: Vec<usize>,
+    /// The cursor of both views, and the scroll offset of the list
+    pub results_state: ListState,
+    /// The view the user switched to; without one, the terminal width decides
+    pub view_choice: Option<ViewMode>,
+    /// The view and grid layout last drawn
+    pub view_mode: ViewMode,
+    pub grid_columns: usize,
+    pub grid_scroll_row: usize,
+    pub current_page: u32,
+    pub is_loading: bool,
+    pub status_message: String,
+
+    // Options
+    pub options_cursor: usize,
+    /// The scroll position of the options list
+    pub options_state: ListState,
+    pub editing: Option<TextEdit>,
+    /// Feedback shown in the footer of the Options screen
+    pub notice: Option<String>,
+    pub config: AppConfig,
+    /// What the config file holds, or the defaults without one
+    saved_config: AppConfig,
+    config_path: Option<PathBuf>,
+    /// The file could not be read, so saving keeps a copy of it
+    broken_config: bool,
+    pub extractor: Option<Extractor>,
+
+    // Downloads
+    pub downloads: Vec<DownloadTask>,
+    pub downloads_state: ListState,
+    /// Scroll position of the mirror popup, while it is open
+    pub mirrors_scroll: Option<u16>,
+
+    // Main menu
+    pub menu_cursor: usize,
+
+    // Error / status
+    pub error_message: Option<String>,
+    pub show_help: bool,
+    pub should_quit: bool,
+
+    // Mouse
+    pub areas: LayoutAreas,
+    last_click: Option<(Instant, Target)>,
+
+    pub covers: Covers,
+
+    // Background tasks
+    client: Client,
+    messages: mpsc::UnboundedReceiver<Message>,
+    sender: mpsc::UnboundedSender<Message>,
+    search: Option<JoinHandle<()>>,
+    active_download: Option<ActiveDownload>,
+    /// Last id given to a search or download
+    last_id: u64,
+    search_id: u64,
+}
+
+impl App {
+    /// Settings come from the file at `config_path`, then the command line
+    pub fn new(args: Args, config_path: Option<PathBuf>) -> Result<Self> {
+        let mut saved_config = AppConfig::default();
+        let mut warning = None;
+        if let Some(path) = &config_path {
+            match config::load(path) {
+                Ok(found) => saved_config = found.unwrap_or(saved_config),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    let why = why.lines().next().unwrap_or_default();
+                    warning = Some(format!("Using defaults, {} is broken: {why}", config::short(path)));
+                }
+            }
+        }
+        let broken_config = warning.is_some();
+        let mut config = saved_config.clone();
+        config.apply(&args);
+        let search_query = args.query.clone().unwrap_or_default();
+
+        let (sender, messages) = mpsc::unbounded_channel();
+        let client = download::http_client()?;
+
+        Ok(Self {
+            search_cursor: search_query.len(),
+            search_query,
+            comics: Vec::new(),
+            results_query: String::new(),
+            selected_indices: Vec::new(),
+            results_state: ListState::default().with_selected(Some(0)),
+            view_choice: None,
+            view_mode: ViewMode::List,
+            grid_columns: 1,
+            grid_scroll_row: 0,
+            current_page: 1,
+            is_loading: false,
+            status_message: String::new(),
+            options_cursor: 0,
+            options_state: ListState::default(),
+            editing: None,
+            notice: None,
+            config,
+            saved_config,
+            config_path,
+            broken_config,
+            extractor: Extractor::find(),
+            downloads: Vec::new(),
+            downloads_state: ListState::default().with_selected(Some(0)),
+            mirrors_scroll: None,
+            menu_cursor: 0,
+            screen: if args.query.is_some() {
+                Screen::Search
+            } else {
+                Screen::MainMenu
+            },
+            previous_screen: Screen::MainMenu,
+            error_message: warning,
+            show_help: false,
+            should_quit: false,
+            areas: LayoutAreas::default(),
+            last_click: None,
+            covers: Covers::new(client.clone()),
+            client,
+            messages,
+            sender,
+            search: None,
+            active_download: None,
+            last_id: 0,
+            search_id: 0,
+        })
+    }
+
+    pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        // A query given on the command line is searched right away.
+        if !self.search_query.is_empty() {
+            self.load_page(self.search_query.clone(), 1);
+        }
+
+        let result = self.event_loop(terminal);
+        self.shutdown().await;
+        result
+    }
+
+    /// Never waits for the network: searches and downloads run in background
+    /// tasks, and their messages are picked up here.
+    fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        // Sixel and iTerm2 images are sent again by every draw, so an idle app must not draw
+        let mut changed = true;
+        let mut last_scene = None;
+        while !self.should_quit {
+            if changed {
+                // What was drawn changes completely, and may include images
+                let scene = (self.screen.clone(), self.view_choice, self.has_popup());
+                if last_scene.as_ref() != Some(&scene) && self.covers.leaves_artifacts() {
+                    terminal.clear()?;
+                }
+                last_scene = Some(scene);
+                terminal.draw(|f| ui::draw(f, self))?;
+            }
+
+            changed = event::poll(Duration::from_millis(100))? && self.handle_event(event::read()?);
+            while let Ok(message) = self.messages.try_recv() {
+                self.handle_message(message);
+                changed = true;
+            }
+            changed |= self.covers.update();
+            self.update_downloads();
+        }
+        Ok(())
+    }
+
+    /// Returns whether the screen may have to change
+    fn handle_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => return self.handle_mouse(mouse, Instant::now()),
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        // Global quit
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+
+        // A field takes every key, "?" among them
+        if self.editing.is_some() && self.error_message.is_none() {
+            self.handle_edit(key.code);
+            return;
+        }
+
+        // Toggle help
+        if key.code == KeyCode::Char('?') {
+            self.show_help = !self.show_help;
+            return;
+        }
+
+        if self.show_help {
+            if key.code == KeyCode::Esc {
+                self.show_help = false;
+            }
+            return;
+        }
+
+        // Dismiss error popup on any key
+        if self.error_message.is_some() {
+            self.error_message = None;
+            return;
+        }
+
+        // Arrows scroll the mirror popup, any other key closes it
+        if let Some(scroll) = self.mirrors_scroll {
+            self.mirrors_scroll = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => Some(scroll.saturating_add(1)),
+                _ => None,
+            };
+            return;
+        }
+
+        match self.screen {
+            Screen::MainMenu => self.handle_main_menu(key),
+            Screen::Search => self.handle_search(key),
+            Screen::Options => self.handle_options(key),
+            Screen::Results => self.handle_results(key),
+            Screen::Downloads => self.handle_downloads(key),
+        }
+    }
+
+    pub fn has_popup(&self) -> bool {
+        self.show_help || self.error_message.is_some() || self.mirrors_scroll.is_some()
+    }
+
+    /// Returns false for events that do nothing, such as plain movement
+    fn handle_mouse(&mut self, mouse: MouseEvent, now: Instant) -> bool {
+        let position = Position::new(mouse.column, mouse.row);
+        let popup = self.has_popup();
+        match mouse.kind {
+            // A click closes a popup, and nothing under it reacts
+            MouseEventKind::Down(MouseButton::Left) if popup => {
+                self.show_help = false;
+                self.error_message = None;
+                self.mirrors_scroll = None;
+            }
+            MouseEventKind::ScrollUp if self.mirrors_scroll.is_some() => self.scroll(KeyCode::Up),
+            MouseEventKind::ScrollDown if self.mirrors_scroll.is_some() => self.scroll(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) => match self.areas.hit(position) {
+                Some((area, target)) => self.click(area, target, mouse.column, now),
+                None => return false,
+            },
+            MouseEventKind::ScrollUp if !popup && self.areas.viewport.contains(position) => {
+                self.scroll(KeyCode::Up);
+            }
+            MouseEventKind::ScrollDown if !popup && self.areas.viewport.contains(position) => {
+                self.scroll(KeyCode::Down);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// One wheel step moves the cursor like an arrow key; the view follows it
+    fn scroll(&mut self, direction: KeyCode) {
+        self.handle_key(KeyEvent::from(direction));
+    }
+
+    fn click(&mut self, area: Rect, target: Target, column: u16, now: Instant) {
+        let previous = self.last_click.replace((now, target.clone()));
+        let double = previous.is_some_and(|(at, t)| t == target && now.duration_since(at) <= DOUBLE_CLICK);
+
+        // A click elsewhere ends an edit, dropping text that cannot be committed
+        if self.editing.is_some() && !matches!(target, Target::Key(_) | Target::FieldText) && !self.commit_edit() {
+            self.editing = None;
+        }
+
+        match target {
+            Target::Key(code) => self.handle_key(KeyEvent::from(code)),
+            Target::Tab(screen) => self.open_tab(screen),
+            Target::Menu(index) => {
+                self.menu_cursor = index;
+                self.handle_key(KeyEvent::from(KeyCode::Enter));
+            }
+            Target::SearchText => {
+                let column = column - area.x + self.areas.text_scroll;
+                self.search_cursor = byte_at_column(&self.search_query, column.into());
+            }
+            Target::FieldText => {
+                if let Some(edit) = &mut self.editing {
+                    let column = column - area.x + self.areas.text_scroll;
+                    edit.cursor = byte_at_column(&edit.text, column.into());
+                }
+            }
+            Target::Option(index) => {
+                self.options_cursor = index;
+                self.notice = None;
+                self.activate_option();
+            }
+            Target::Result(index) => {
+                self.results_state.select(Some(index));
+                if double {
+                    self.toggle_selected(index);
+                    // A third click starts over
+                    self.last_click = None;
+                }
+            }
+            Target::ResultMark(index) => {
+                self.results_state.select(Some(index));
+                self.toggle_selected(index);
+            }
+            Target::Download(index) => self.downloads_state.select(Some(index)),
+        }
+    }
+
+    fn open_tab(&mut self, screen: Screen) {
+        if screen == self.screen {
+            return;
+        }
+        // Its result would switch the screen again
+        self.cancel_search();
+        self.previous_screen = std::mem::replace(&mut self.screen, screen);
+    }
+
+    fn toggle_selected(&mut self, index: usize) {
+        if self.selected_indices.contains(&index) {
+            self.selected_indices.retain(|&x| x != index);
+        } else if index < self.comics.len() {
+            self.selected_indices.push(index);
+            self.selected_indices.sort();
+        }
+    }
+
+    fn handle_main_menu(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.menu_cursor > 0 {
+                    self.menu_cursor -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.menu_cursor < 3 {
+                    self.menu_cursor += 1;
+                }
+            }
+            KeyCode::Enter => {
+                match self.menu_cursor {
+                    0 => {
+                        // Search
+                        self.previous_screen = Screen::MainMenu;
+                        self.screen = Screen::Search;
+                        self.search_cursor = self.search_query.len();
+                    }
+                    1 => {
+                        // Options
+                        self.previous_screen = Screen::MainMenu;
+                        self.screen = Screen::Options;
+                        self.options_cursor = 0;
+                    }
+                    2 => {
+                        // Downloads
+                        self.previous_screen = Screen::MainMenu;
+                        self.screen = Screen::Downloads;
+                        self.downloads_state.select(Some(0));
+                    }
+                    3 => {
+                        // Quit
+                        self.should_quit = true;
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_search(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.cancel_search();
+                self.screen = Screen::MainMenu;
+            }
+            KeyCode::Enter => {
+                if !self.search_query.is_empty() {
+                    self.load_page(self.search_query.clone(), 1);
+                }
+            }
+            code => edit_text(&mut self.search_query, &mut self.search_cursor, code),
+        }
+    }
+
+    fn handle_options(&mut self, key: KeyEvent) {
+        self.notice = None;
+        let item = OptionItem::ALL[self.options_cursor];
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('b') => {
+                self.screen = self.previous_screen.clone();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.options_cursor = self.options_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.options_cursor = (self.options_cursor + 1).min(OptionItem::ALL.len() - 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate_option(),
+            KeyCode::Char('s') => self.save_defaults(),
+            KeyCode::Char('r') => {
+                self.config = AppConfig::default();
+                self.notice = Some("Defaults restored. Press s to save them.".into());
+            }
+            KeyCode::Char('d') if item == OptionItem::Date => {
+                // Cycle date filter
+                self.config.date = match self.config.date {
+                    None => Some(2024),
+                    Some(y) if y < 2026 => Some(y + 1),
+                    _ => None,
+                };
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => match item {
+                OptionItem::Min => self.config.min = Some(self.config.min.map_or(1, |v| v.saturating_add(1))),
+                OptionItem::Max => self.config.max = Some(self.config.max.map_or(999, |v| v.saturating_add(1))),
+                _ => {}
+            },
+            KeyCode::Char('-') => {
+                let less = |v: u32| (v > 1).then(|| v - 1);
+                match item {
+                    OptionItem::Min => self.config.min = self.config.min.and_then(less),
+                    OptionItem::Max => self.config.max = self.config.max.and_then(less),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Flip the checkbox at the cursor, or start editing its text field
+    fn activate_option(&mut self) {
+        let item = OptionItem::ALL[self.options_cursor];
+        if let Some(flag) = item.flag(&mut self.config) {
+            *flag = !*flag;
+        } else if let Some(text) = item.text(&mut self.config) {
+            let text = text.clone();
+            self.editing = Some(TextEdit { item, cursor: text.len(), text, error: None });
+        }
+    }
+
+    fn handle_edit(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter => {
+                self.commit_edit();
+            }
+            KeyCode::Esc => self.editing = None,
+            code => {
+                if let Some(edit) = &mut self.editing {
+                    edit_text(&mut edit.text, &mut edit.cursor, code);
+                    edit.error = None;
+                }
+            }
+        }
+    }
+
+    /// Store the edited text. Returns false, and goes on editing, if it is no directory.
+    fn commit_edit(&mut self) -> bool {
+        let Some(edit) = &mut self.editing else { return true };
+        if let Some(value) = edit.item.text(&mut self.config) {
+            // Untouched text stays as written, with its "~"
+            if *value != edit.text {
+                match directory(&edit.text, edit.item == OptionItem::StagingDir) {
+                    Ok(path) => *value = path,
+                    Err(why) => {
+                        edit.error = Some(why);
+                        return false;
+                    }
+                }
+            }
+        }
+        self.editing = None;
+        true
+    }
+
+    /// Whether the settings differ from the saved ones
+    pub fn unsaved(&self) -> bool {
+        self.config != self.saved_config
+    }
+
+    fn save_defaults(&mut self) {
+        let Some(path) = &self.config_path else {
+            self.error_message = Some("Cannot save: there is no home directory".into());
+            return;
+        };
+        let backup = if self.broken_config {
+            std::fs::copy(path, path.with_extension("toml.bak")).map(drop)
+        } else {
+            Ok(())
+        };
+        match backup.map_err(Into::into).and_then(|()| config::save(path, &self.config)) {
+            Ok(()) => {
+                self.saved_config = self.config.clone();
+                self.broken_config = false;
+                self.notice = Some(format!("Saved to {}", config::short(path)));
+            }
+            Err(e) => self.error_message = Some(format!("Cannot save: {e:#}")),
+        }
+    }
+
+    fn handle_results(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.cancel_search();
+                self.screen = Screen::Search;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.step_results(Step::Up);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.step_results(Step::Down);
+            }
+            KeyCode::Left | KeyCode::Char('h') if self.view_mode == ViewMode::Grid => {
+                self.step_results(Step::Left);
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.view_mode == ViewMode::Grid => {
+                self.step_results(Step::Right);
+            }
+            KeyCode::Char('v') => {
+                self.view_choice = Some(match self.view_mode {
+                    ViewMode::List => ViewMode::Grid,
+                    ViewMode::Grid => ViewMode::List,
+                });
+            }
+            KeyCode::Char(' ') => {
+                self.toggle_selected(selected(&self.results_state));
+            }
+            KeyCode::Char('a') => {
+                // Select all
+                self.selected_indices = (0..self.comics.len()).collect();
+            }
+            KeyCode::Char('n') => {
+                if !self.is_loading {
+                    self.load_page(self.results_query.clone(), self.current_page + 1);
+                }
+            }
+            KeyCode::Char('p') => {
+                if !self.is_loading && self.current_page > 1 {
+                    self.load_page(self.results_query.clone(), self.current_page - 1);
+                }
+            }
+            KeyCode::Enter if !self.comics.is_empty() => {
+                // Start downloads for selected (or current if none selected)
+                let indices: Vec<usize> = if self.selected_indices.is_empty() {
+                    vec![selected(&self.results_state)]
+                } else {
+                    self.selected_indices.clone()
+                };
+
+                for idx in indices {
+                    if let Some(comic) = self.comics.get(idx) {
+                        self.last_id += 1;
+                        let task = DownloadTask::new(self.last_id, comic.title.clone(), comic.page_url.clone());
+                        // Later changes of the settings leave this download alone
+                        let options = DownloadOptions { config: self.config.clone(), extractor: self.extractor };
+                        self.downloads.push(DownloadTask { options, ..task });
+                    }
+                }
+
+                // Start downloads
+                self.update_downloads();
+                self.selected_indices.clear();
+                self.screen = Screen::Downloads;
+            }
+            _ => {}
+        }
+    }
+
+    fn step_results(&mut self, step: Step) {
+        let columns = match self.view_mode {
+            ViewMode::List => 1,
+            ViewMode::Grid => self.grid_columns,
+        };
+        let cursor = grid::step(selected(&self.results_state), self.comics.len(), columns, step);
+        self.results_state.select(Some(cursor));
+    }
+
+    fn handle_downloads(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = Screen::MainMenu;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                move_up(&mut self.downloads_state);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                move_down(&mut self.downloads_state, self.downloads.len());
+            }
+            KeyCode::Char('c') => {
+                // Cancel selected download
+                if let Some(task) = self.downloads.get_mut(selected(&self.downloads_state)) {
+                    match task.status {
+                        DownloadStatus::Pending => task.status = DownloadStatus::Cancelled,
+                        DownloadStatus::Downloading | DownloadStatus::Extracting => {
+                            task.status = DownloadStatus::Cancelled;
+                            if let Some(active) = &mut self.active_download {
+                                active.cancel = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                // Remove completed/failed downloads
+                use DownloadStatus::{Downloading, Extracting, Pending};
+                self.downloads.retain(|t| matches!(t.status, Pending | Downloading | Extracting));
+                let last = self.downloads.len().saturating_sub(1);
+                self.downloads_state.select(Some(selected(&self.downloads_state).min(last)));
+            }
+            KeyCode::Char('v') => {
+                // View the URLs of the selected download
+                if selected(&self.downloads_state) < self.downloads.len() {
+                    self.mirrors_scroll = Some(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Search in the background. The shown results stay until it succeeds.
+    fn load_page(&mut self, query: String, page: u32) {
+        self.cancel_search();
+        self.last_id += 1;
+        self.search_id = self.last_id;
+        self.is_loading = true;
+        self.status_message = format!("Searching for \"{}\" (page {})...", query, page);
+
+        let (id, client, sender) = (self.search_id, self.client.clone(), self.sender.clone());
+        self.search = Some(tokio::spawn(async move {
+            let result = scraper::search_comics(&client, &query, page).await;
+            // Fails only when the app is quitting
+            let _ = sender.send(Message::Search { id, query, page, result });
+        }));
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.abort();
+            // Its result may already be waiting in the channel
+            self.search_id = 0;
+            self.is_loading = false;
+            self.status_message.clear();
+        }
+    }
+
+    fn handle_message(&mut self, message: Message) {
+        match message {
+            Message::Search { id, query, page, result } => {
+                if id == self.search_id {
+                    self.search = None;
+                    self.is_loading = false;
+                    self.show_page(query, page, result);
+                }
+            }
+            Message::Download { id, event } => self.handle_download_event(id, event),
+        }
+    }
+
+    fn show_page(&mut self, query: String, page: u32, result: Result<Vec<ComicResult>>) {
+        self.status_message.clear();
+        let found = match result {
+            Ok(found) => found,
+            Err(e) => {
+                self.error_message = Some(format!("Search failed: {:#}", e));
+                return;
+            }
+        };
+        if found.is_empty() {
+            let message = if page == 1 { "No results found." } else { "No more results." };
+            self.status_message = message.to_string();
+            return;
+        }
+
+        self.covers.start_page();
+        let total = found.len();
+        self.comics = found;
+        self.comics
+            .retain(|c| filter::matches(&c.title, self.config.date, self.config.min, self.config.max));
+        self.status_message = if self.comics.len() == total {
+            format!("Page {} - {} results", page, total)
+        } else {
+            format!("Page {} - {} of {} results match the filters", page, self.comics.len(), total)
+        };
+        self.results_query = query;
+        self.current_page = page;
+        self.selected_indices.clear();
+        self.last_click = None;
+        self.results_state = ListState::default().with_selected(Some(0));
+        self.grid_scroll_row = 0;
+        self.screen = Screen::Results;
+    }
+
+    /// Start the next waiting download if none is running
+    fn update_downloads(&mut self) {
+        if self.active_download.is_some() {
+            return;
+        }
+        let Some(task) = self.downloads.iter_mut().find(|t| t.status == DownloadStatus::Pending) else {
+            return;
+        };
+        task.status = DownloadStatus::Downloading;
+
+        let (id, page_url, title) = (task.id, task.url.clone(), task.title.clone());
+        let (client, options, sender) = (self.client.clone(), task.options.clone(), self.sender.clone());
+        let (cancel, cancelled) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let report = |event| {
+                // Fails only when the app is quitting
+                let _ = sender.send(Message::Download { id, event });
+            };
+            let result = download::download_comic(&client, &page_url, &title, &options, cancelled, &report).await;
+            report(DownloadEvent::Finished(result));
+        });
+        self.active_download = Some(ActiveDownload { id, cancel: Some(cancel), handle });
+    }
+
+    fn handle_download_event(&mut self, id: u64, event: DownloadEvent) {
+        if matches!(event, DownloadEvent::Finished(_))
+            && self.active_download.as_ref().is_some_and(|a| a.id == id)
+        {
+            self.active_download = None;
+        }
+        // A cancelled task may have been cleared from the list already
+        let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        match event {
+            DownloadEvent::Mirrors(mirrors) => {
+                task.mirrors = mirrors
+                    .into_iter()
+                    .map(|mirror| {
+                        let state = match mirror.source_type {
+                            SourceType::Direct => MirrorState::Untried,
+                            SourceType::External => MirrorState::External,
+                        };
+                        (mirror, state)
+                    })
+                    .collect();
+            }
+            DownloadEvent::Mirror { index, state } => {
+                if state == MirrorState::Trying {
+                    // The zip of the mirror before could not be unpacked
+                    if task.status == DownloadStatus::Extracting {
+                        task.status = DownloadStatus::Downloading;
+                    }
+                    task.bytes_downloaded = 0;
+                    task.total_bytes = 0;
+                }
+                if let MirrorState::Failed(reason) = &state {
+                    let next = task.mirrors.iter().skip(index + 1).find(|(_, s)| *s == MirrorState::Untried);
+                    if let (Some((failed, _)), Some((next, _))) = (task.mirrors.get(index), next) {
+                        task.error = Some(format!("{} failed ({reason}), trying {}...", failed.label, next.label));
+                    }
+                }
+                if let Some(mirror) = task.mirrors.get_mut(index) {
+                    mirror.1 = state;
+                }
+            }
+            DownloadEvent::Progress { downloaded, total } => {
+                task.bytes_downloaded = downloaded;
+                task.total_bytes = total;
+            }
+            DownloadEvent::Extracting { size } => {
+                // It may have been cancelled while this was on its way
+                if task.status == DownloadStatus::Downloading {
+                    task.status = DownloadStatus::Extracting;
+                }
+                task.bytes_downloaded = size;
+                task.total_bytes = size;
+            }
+            // Also when cancelled too late: the file is there, so say so
+            DownloadEvent::Finished(Ok(Outcome::Saved(saved))) => {
+                task.status = DownloadStatus::Completed;
+                task.bytes_downloaded = saved.size;
+                task.total_bytes = saved.size;
+                task.error = saved.note.clone();
+                task.saved = Some(saved);
+            }
+            DownloadEvent::Finished(Ok(Outcome::LinksSaved(path))) => {
+                task.status = DownloadStatus::LinksSaved;
+                task.bytes_downloaded = 0;
+                task.total_bytes = 0;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                task.error = Some(format!("open the links in {name}"));
+                task.links_file = Some(path);
+            }
+            DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
+                task.status = DownloadStatus::Cancelled;
+                task.error = None;
+            }
+            DownloadEvent::Finished(Err(e)) => {
+                if task.status != DownloadStatus::Cancelled {
+                    task.status = DownloadStatus::Failed;
+                    task.error = Some(format!("{:#}", e));
+                }
+            }
+        }
+    }
+
+    /// Stop background tasks, giving a download time to remove its partial file
+    async fn shutdown(&mut self) {
+        self.cancel_search();
+        if let Some(active) = self.active_download.take() {
+            drop(active.cancel);
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, active.handle).await;
+        }
+    }
+}
+
+/// The full path of a typed directory, or why it cannot be one
+fn directory(text: &str, may_be_empty: bool) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return if may_be_empty { Ok(String::new()) } else { Err("A directory is needed".into()) };
+    }
+    if text.starts_with('~') && config::shellexpand(text) == std::path::Path::new(text) {
+        return Err("Only ~ and ~/... are expanded".into());
+    }
+    let path = config::absolute(text);
+    if path.exists() && !path.is_dir() {
+        return Err(format!("Not a directory: {}", config::short(&path)));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The keys of a one-line text input; `cursor` stays between characters
+fn edit_text(text: &mut String, cursor: &mut usize, code: KeyCode) {
+    let before = text[..*cursor].chars().next_back().map_or(0, char::len_utf8);
+    let after = text[*cursor..].chars().next().map_or(0, char::len_utf8);
+    match code {
+        KeyCode::Backspace if before > 0 => {
+            *cursor -= before;
+            text.remove(*cursor);
+        }
+        KeyCode::Left => *cursor -= before,
+        KeyCode::Right => *cursor += after,
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = text.len(),
+        KeyCode::Char(c) => {
+            text.insert(*cursor, c);
+            *cursor += c.len_utf8();
+        }
+        _ => {}
+    }
+}
+
+/// Byte offset of the character shown at `column` of `text`, or its end
+fn byte_at_column(text: &str, column: usize) -> usize {
+    let mut end = 0;
+    text.char_indices()
+        .find(|(_, c)| {
+            end += c.width().unwrap_or(0);
+            end > column
+        })
+        .map_or(text.len(), |(i, _)| i)
+}
+
+/// Index of the highlighted row
+fn selected(state: &ListState) -> usize {
+    state.selected().unwrap_or(0)
+}
+
+fn move_up(state: &mut ListState) {
+    state.select(Some(selected(state).saturating_sub(1)));
+}
+
+fn move_down(state: &mut ListState, len: usize) {
+    state.select(Some((selected(state) + 1).min(len.saturating_sub(1))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::Saved;
+    use crate::scraper::DownloadMirror;
+    use clap::Parser;
+
+    fn app(args: &[&str]) -> App {
+        App::new(Args::parse_from([&["x"], args].concat()), None).unwrap()
+    }
+
+    fn comics(titles: &[&str]) -> Vec<ComicResult> {
+        titles
+            .iter()
+            .map(|t| ComicResult { title: t.to_string(), page_url: String::new(), thumbnail_url: None })
+            .collect()
+    }
+
+    fn press(app: &mut App, codes: &[KeyCode]) {
+        for &code in codes {
+            app.handle_search(KeyEvent::from(code));
+        }
+    }
+
+    /// Draw the app in a terminal of this size, as the event loop does before each event
+    fn draw(app: &mut App, width: u16, height: u16) {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+    }
+
+    /// An app showing `count` results at this size
+    fn results(count: usize, width: u16, height: u16) -> App {
+        let mut a = app(&[]);
+        a.show_page("q".into(), 1, Ok(comics(&vec!["T"; count])));
+        draw(&mut a, width, height);
+        a
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16), now: Instant) -> bool {
+        app.handle_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }, now)
+    }
+
+    fn click_at(app: &mut App, position: (u16, u16), now: Instant) {
+        assert!(mouse(app, MouseEventKind::Down(MouseButton::Left), position, now), "nothing at {position:?}");
+    }
+
+    /// Bottom right corner of a target, where nothing is drawn on top of it
+    fn place(app: &App, target: Target) -> (u16, u16) {
+        let (area, _) = app.areas.targets.iter().find(|(_, t)| *t == target).expect("target is not on screen");
+        (area.right() - 1, area.bottom() - 1)
+    }
+
+    fn click(app: &mut App, target: Target) {
+        let position = place(app, target);
+        click_at(app, position, Instant::now());
+    }
+
+    fn cursor(app: &App) -> usize {
+        selected(&app.results_state)
+    }
+
+    #[test]
+    fn view_follows_width_until_switched() {
+        let mut a = results(9, 80, 40);
+        assert_eq!((a.view_mode, a.grid_columns), (ViewMode::Grid, 3));
+        draw(&mut a, 79, 40);
+        assert_eq!(a.view_mode, ViewMode::List);
+        a.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        draw(&mut a, 79, 40);
+        assert_eq!(a.view_mode, ViewMode::Grid);
+        click(&mut a, Target::Key(KeyCode::Char('v')));
+        draw(&mut a, 200, 40);
+        assert_eq!(a.view_mode, ViewMode::List);
+    }
+
+    #[test]
+    fn click_selects_and_double_click_toggles() {
+        for width in [60, 100] {
+            let mut a = results(9, width, 60);
+            let (third, start) = (place(&a, Target::Result(3)), Instant::now());
+            let after = |ms| start + Duration::from_millis(ms);
+
+            click_at(&mut a, third, start);
+            assert_eq!((cursor(&a), a.selected_indices.len()), (3, 0));
+            // Too slow for a double-click
+            click_at(&mut a, third, after(500));
+            assert!(a.selected_indices.is_empty());
+            click_at(&mut a, third, after(800));
+            assert_eq!(a.selected_indices, [3]);
+            // The third fast click is not a second double-click
+            click_at(&mut a, third, after(900));
+            assert_eq!(a.selected_indices, [3]);
+
+            // Fast clicks on two items are not a double-click either
+            let fourth = place(&a, Target::Result(4));
+            click_at(&mut a, fourth, after(950));
+            assert_eq!((cursor(&a), a.selected_indices.clone()), (4, vec![3]));
+
+            // One click on the indicator is enough
+            click(&mut a, Target::ResultMark(5));
+            assert_eq!((cursor(&a), a.selected_indices.clone()), (5, vec![3, 5]));
+            click(&mut a, Target::ResultMark(3));
+            assert_eq!(a.selected_indices, [5]);
+        }
+    }
+
+    #[test]
+    fn wheel_scrolls_within_bounds() {
+        // Four rows of three cards, the last with one card; then a short list
+        for (count, width, height, down) in [(10, 80, 40, vec![3, 6, 9, 9, 9]), (9, 60, 14, vec![1, 2, 3, 4, 5, 6, 7, 8, 8])] {
+            let mut a = results(count, width, height);
+            let inside = (a.areas.viewport.x + 3, a.areas.viewport.y + 3);
+            for expected in down {
+                assert!(mouse(&mut a, MouseEventKind::ScrollDown, inside, Instant::now()));
+                draw(&mut a, width, height);
+                assert_eq!(cursor(&a), expected);
+                // The cursor stays on screen
+                place(&a, Target::Result(expected));
+            }
+            for _ in 0..10 {
+                mouse(&mut a, MouseEventKind::ScrollUp, inside, Instant::now());
+                draw(&mut a, width, height);
+            }
+            assert_eq!((cursor(&a), a.grid_scroll_row), (0, 0));
+            // Outside of the results nothing scrolls
+            assert!(!mouse(&mut a, MouseEventKind::ScrollDown, (0, 0), Instant::now()));
+            assert_eq!(cursor(&a), 0);
+        }
+    }
+
+    #[test]
+    fn wheel_is_safe_without_items() {
+        let mut a = app(&["--min", "5"]);
+        a.show_page("q".into(), 1, Ok(comics(&["A #1"])));
+        for screen in [Screen::Results, Screen::Downloads] {
+            a.screen = screen;
+            draw(&mut a, 100, 30);
+            for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+                mouse(&mut a, kind, (5, 10), Instant::now());
+            }
+        }
+        a.screen = Screen::Results;
+        a.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(a.selected_indices.is_empty() && cursor(&a) == 0);
+    }
+
+    #[tokio::test]
+    async fn buttons_act_like_keys() {
+        let mut a = results(9, 100, 40);
+        click(&mut a, Target::Key(KeyCode::Char('n')));
+        assert!(a.is_loading && a.status_message.contains("page 2"));
+        click(&mut a, Target::Tab(Screen::Options));
+        assert!(!a.is_loading && a.screen == Screen::Options);
+
+        draw(&mut a, 100, 40);
+        click(&mut a, Target::Option(1));
+        draw(&mut a, 100, 40);
+        click(&mut a, Target::Key(KeyCode::Char('+')));
+        assert_eq!(a.config.min, Some(1));
+        click(&mut a, Target::Key(KeyCode::Esc));
+        assert_eq!(a.screen, Screen::Results);
+
+        a.screen = Screen::MainMenu;
+        draw(&mut a, 100, 40);
+        click(&mut a, Target::Menu(3));
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn popup_takes_the_click() {
+        let mut a = results(9, 100, 40);
+        let third = place(&a, Target::Result(3));
+        a.show_help = true;
+        assert!(!mouse(&mut a, MouseEventKind::ScrollDown, third, Instant::now()));
+        click_at(&mut a, third, Instant::now());
+        assert!(!a.show_help && cursor(&a) == 0);
+    }
+
+    #[test]
+    fn search_box_click_places_cursor() {
+        let mut a = app(&["-q", "é漫画x"]);
+        draw(&mut a, 60, 24);
+        let (area, _) = a.areas.targets.iter().find(|(_, t)| *t == Target::SearchText).cloned().unwrap();
+        // é is one column wide, 漫 and 画 are two
+        for (column, expected) in [(0, 0), (1, 2), (2, 2), (3, 5), (5, 8), (6, 9), (30, 9)] {
+            click_at(&mut a, (area.x + column, area.y), Instant::now());
+            assert_eq!(a.search_cursor, expected, "column {column}");
+        }
+        // A long query is scrolled to its end
+        a.search_query = "x".repeat(100);
+        a.search_cursor = 100;
+        draw(&mut a, 60, 24);
+        click_at(&mut a, (area.x, area.y), Instant::now());
+        assert_eq!(a.search_cursor, 101 - usize::from(area.width));
+    }
+
+    #[test]
+    fn search_box_handles_multibyte_input() {
+        use KeyCode::{Backspace, Char, Left, Right};
+        let mut a = app(&[]);
+        press(&mut a, &"Astérix".chars().map(Char).collect::<Vec<_>>());
+        press(&mut a, &[Left, Left, Left, Backspace, Char('é'), Char('a'), Right, Right, Right, Right, Char('!')]);
+        assert_eq!(a.search_query, "Astéarix!");
+        press(&mut a, &[Left; 20]);
+        assert_eq!(a.search_cursor, 0);
+        press(&mut a, &[Backspace, Char('é')]);
+        assert_eq!(a.search_query, "éAstéarix!");
+    }
+
+    #[test]
+    fn query_flag_puts_cursor_at_end() {
+        assert_eq!(app(&["-q", "Astérix"]).search_cursor, "Astérix".len());
+    }
+
+    #[test]
+    fn quit_keys_quit() {
+        let mut a = app(&[]);
+        a.handle_main_menu(KeyEvent::from(KeyCode::Char('q')));
+        assert!(a.should_quit);
+        let mut a = app(&[]);
+        a.menu_cursor = 3;
+        a.handle_main_menu(KeyEvent::from(KeyCode::Enter));
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn page_changes_only_on_success() {
+        let mut a = app(&["--min", "2"]);
+        a.show_page("q".into(), 3, Ok(comics(&["A #1", "A #2"])));
+        assert_eq!((a.comics.len(), a.current_page), (1, 3));
+
+        a.show_page("q".into(), 4, Ok(Vec::new()));
+        assert_eq!((a.comics.len(), a.current_page), (1, 3));
+        assert_eq!(a.status_message, "No more results.");
+
+        a.show_page("q".into(), 4, Err(anyhow::anyhow!("offline")));
+        assert_eq!((a.comics.len(), a.current_page), (1, 3));
+        assert!(a.error_message.unwrap().contains("offline"));
+    }
+
+    #[tokio::test]
+    async fn stale_search_result_is_ignored() {
+        let mut a = app(&[]);
+        a.load_page("old".into(), 1);
+        let id = a.search_id;
+        a.cancel_search();
+        a.handle_message(Message::Search { id, query: "old".into(), page: 1, result: Ok(comics(&["A"])) });
+        assert!(a.comics.is_empty() && !a.is_loading);
+    }
+
+    #[test]
+    fn tracks_mirrors_and_shows_them() {
+        let mirror = |label: &str, url: &str, source_type| DownloadMirror {
+            label: label.into(),
+            url: url.into(),
+            source_type,
+        };
+        let mut a = app(&[]);
+        a.screen = Screen::Downloads;
+        a.downloads = vec![DownloadTask::new(1, "T".into(), "https://page/".into())];
+        a.downloads[0].status = DownloadStatus::Downloading;
+        a.handle_download_event(
+            1,
+            DownloadEvent::Mirrors(vec![
+                mirror("Main Server", "https://one/", SourceType::Direct),
+                mirror("Mirror", "https://two/", SourceType::Direct),
+                mirror("Mega", "https://three/", SourceType::External),
+            ]),
+        );
+        let trying = |index| DownloadEvent::Mirror { index, state: MirrorState::Trying };
+        a.handle_download_event(1, trying(0));
+        assert!(screen(&mut a).contains("[Downloading (Main Server 1/2)]"));
+        a.handle_download_event(1, DownloadEvent::Mirror { index: 0, state: MirrorState::Failed("HTTP 403".into()) });
+        a.handle_download_event(1, trying(1));
+        assert!(screen(&mut a).contains("[Downloading (Mirror 2/2)]"));
+        assert_eq!(a.downloads[0].error.as_deref(), Some("Main Server failed (HTTP 403), trying Mirror..."));
+        a.handle_download_event(1, DownloadEvent::Finished(Ok(Outcome::LinksSaved("/d/T_links.txt".into()))));
+        assert!(screen(&mut a).contains("[Saved Links]"));
+
+        a.handle_downloads(KeyEvent::from(KeyCode::Char('v')));
+        let shown = screen(&mut a);
+        for part in ["https://one/", "https://two/", "https://three/", "failed: HTTP 403", "/d/T_links.txt"] {
+            assert!(shown.contains(part), "{part} is not shown");
+        }
+        a.handle_key(KeyEvent::from(KeyCode::Down));
+        screen(&mut a);
+        // Everything fits, so there is nothing to scroll
+        assert_eq!(a.mirrors_scroll, Some(0));
+        a.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        assert_eq!(a.mirrors_scroll, None);
+    }
+
+    #[tokio::test]
+    async fn downloads_run_one_at_a_time_and_cancel() {
+        let mut a = app(&[]);
+        a.downloads = (1..=3)
+            .map(|id| DownloadTask::new(id, "T".into(), "http://127.0.0.1:1/".into()))
+            .collect();
+        let status = |a: &App| a.downloads.iter().map(|t| t.status.clone()).collect::<Vec<_>>();
+        use DownloadStatus::*;
+
+        a.update_downloads();
+        a.update_downloads();
+        assert_eq!(status(&a), [Downloading, Pending, Pending]);
+
+        a.handle_downloads(KeyEvent::from(KeyCode::Char('c')));
+        a.handle_downloads(KeyEvent::from(KeyCode::Down));
+        a.handle_downloads(KeyEvent::from(KeyCode::Char('c')));
+        assert_eq!(status(&a), [Cancelled, Cancelled, Pending]);
+
+        // The next one starts once the cancelled one has cleaned up
+        a.update_downloads();
+        assert_eq!(status(&a), [Cancelled, Cancelled, Pending]);
+        a.handle_download_event(1, DownloadEvent::Finished(Ok(Outcome::Cancelled)));
+        a.update_downloads();
+        assert_eq!(status(&a), [Cancelled, Cancelled, Downloading]);
+        a.handle_download_event(3, DownloadEvent::Extracting { size: 5 });
+        assert_eq!(status(&a), [Cancelled, Cancelled, Extracting]);
+        a.handle_downloads(KeyEvent::from(KeyCode::Char('d')));
+        assert_eq!(status(&a), [Extracting]);
+        a.screen = Screen::Downloads;
+        assert!(screen(&mut a).contains("[Extracting...]"));
+        let saved = Saved { size: 5, folder: "/d/Pack".into(), files: Some(5), note: None };
+        a.handle_download_event(3, DownloadEvent::Finished(Ok(Outcome::Saved(saved))));
+        assert_eq!(status(&a), [Completed]);
+        let shown = screen(&mut a);
+        assert!(shown.contains("[Completed (5 files)]") && shown.contains("/d/Pack"), "{shown}");
+    }
+
+    fn screen(app: &mut App) -> String {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    fn options(args: &[&str]) -> App {
+        let mut a = app(args);
+        a.screen = Screen::Options;
+        a
+    }
+
+    fn keys(app: &mut App, codes: &[KeyCode]) {
+        for &code in codes {
+            app.handle_key(KeyEvent::from(code));
+        }
+    }
+
+    fn index_of(item: OptionItem) -> usize {
+        OptionItem::ALL.iter().position(|i| *i == item).unwrap()
+    }
+
+    fn flag(app: &mut App, item: OptionItem) -> bool {
+        *item.flag(&mut app.config).unwrap()
+    }
+
+    #[test]
+    fn every_toggle_flips_by_key_and_click() {
+        let toggles = OptionItem::ALL.into_iter().filter(|i| i.flag(&mut AppConfig::default()).is_some());
+        assert_eq!(toggles.clone().count(), 5);
+        for item in toggles {
+            let mut a = options(&[]);
+            let start = flag(&mut a, item);
+            a.options_cursor = index_of(item);
+            keys(&mut a, &[KeyCode::Char(' ')]);
+            assert_eq!(flag(&mut a, item), !start, "{item:?}");
+            keys(&mut a, &[KeyCode::Enter]);
+            assert_eq!(flag(&mut a, item), start, "{item:?}");
+
+            a.options_cursor = 0;
+            draw(&mut a, 100, 30);
+            click(&mut a, Target::Option(index_of(item)));
+            assert_eq!((flag(&mut a, item), a.options_cursor), (!start, index_of(item)), "{item:?}");
+            assert!(a.unsaved() && a.editing.is_none());
+        }
+    }
+
+    #[test]
+    fn small_terminal_scrolls_to_every_option() {
+        let mut a = options(&[]);
+        draw(&mut a, 40, 12);
+        let inside = (a.areas.viewport.x + 1, a.areas.viewport.y);
+        let last = OptionItem::ALL.len() - 1;
+        for index in 1..=last {
+            assert!(mouse(&mut a, MouseEventKind::ScrollDown, inside, Instant::now()));
+            draw(&mut a, 40, 12);
+            assert_eq!(a.options_cursor, index);
+            place(&a, Target::Option(index));
+        }
+        keys(&mut a, &[KeyCode::Down, KeyCode::Char('j')]);
+        assert_eq!(a.options_cursor, last);
+        keys(&mut a, &[KeyCode::Char('k'); 20]);
+        draw(&mut a, 40, 12);
+        assert_eq!((a.options_cursor, a.options_state.offset()), (0, 0));
+        place(&a, Target::Option(0));
+        for (width, height) in [(1, 1), (10, 7), (30, 9), (200, 50)] {
+            a.options_cursor = last;
+            draw(&mut a, width, height);
+        }
+    }
+
+    #[test]
+    fn text_field_edits_utf8_and_reverts() {
+        use KeyCode::{Backspace, Char, End, Enter, Esc, Home, Left, Right};
+        let mut a = options(&[]);
+        let before = a.config.clone();
+        a.options_cursor = index_of(OptionItem::OutputDir);
+        keys(&mut a, &[Enter, Home]);
+        assert_eq!(a.editing.as_ref().unwrap().cursor, 0);
+        keys(&mut a, &[End, Char('/'), Char('é'), Char('漫'), Char('?'), Left, Left, Backspace, Right, Char(' ')]);
+        assert_eq!(a.editing.as_ref().unwrap().text, "~/Downloads/Comics/漫 ?");
+        assert!(!a.show_help);
+        assert!(screen(&mut a).contains("~/Downloads/Comics/漫"));
+        keys(&mut a, &[Esc]);
+        assert!(a.editing.is_none() && a.screen == Screen::Options);
+        assert_eq!(a.config, before);
+
+        // Committing untouched text leaves it as written
+        keys(&mut a, &[Enter, Enter]);
+        assert_eq!(a.config, before);
+    }
+
+    #[test]
+    fn committed_directories_are_expanded_and_checked() {
+        use KeyCode::{Backspace, Char, Enter, Esc};
+        let home = dirs::home_dir().unwrap();
+        for item in [OptionItem::OutputDir, OptionItem::StagingDir] {
+            let mut a = options(&[]);
+            a.options_cursor = index_of(item);
+            let retype = |a: &mut App, text: &str| {
+                keys(a, &[Enter]);
+                keys(a, &[Backspace; 100]);
+                keys(a, &text.chars().map(Char).collect::<Vec<_>>());
+                keys(a, &[Enter]);
+            };
+            retype(&mut a, "~/Bandes dessinées");
+            let value = item.text(&mut a.config).unwrap().clone();
+            assert_eq!(PathBuf::from(&value), home.join("Bandes dessinées"));
+            assert!(a.editing.is_none());
+
+            retype(&mut a, "~nobody/x");
+            assert!(a.editing.as_ref().unwrap().error.is_some());
+            keys(&mut a, &[Esc]);
+            assert_eq!(*item.text(&mut a.config).unwrap(), value);
+
+            // Only the staging directory may be empty
+            retype(&mut a, "");
+            assert_eq!(a.editing.is_some(), item == OptionItem::OutputDir);
+        }
+    }
+
+    #[test]
+    fn click_places_the_cursor_and_ends_an_edit() {
+        let mut a = options(&[]);
+        draw(&mut a, 100, 30);
+        click(&mut a, Target::Option(index_of(OptionItem::OutputDir)));
+        draw(&mut a, 100, 30);
+        let (area, _) = a.areas.targets.iter().find(|(_, t)| *t == Target::FieldText).cloned().unwrap();
+        click_at(&mut a, (area.x + 2, area.y), Instant::now());
+        assert_eq!(a.editing.as_ref().unwrap().cursor, 2);
+        keys(&mut a, &[KeyCode::Char('x')]);
+        draw(&mut a, 100, 30);
+        click(&mut a, Target::Option(0));
+        assert!(a.editing.is_none() && a.options_cursor == 0);
+        assert!(a.config.output_dir.ends_with("/xDownloads/Comics"), "{}", a.config.output_dir);
+    }
+
+    #[test]
+    fn saves_and_resets_defaults() {
+        let dir = crate::download::tests::temp_dir();
+        let path = dir.join("rustcomic/config.toml");
+        let open = |args: &[&str]| {
+            let args = Args::parse_from([&["x"], args].concat());
+            let mut a = App::new(args, Some(path.clone())).unwrap();
+            a.screen = Screen::Options;
+            a
+        };
+        let mut a = open(&[]);
+        assert!(!a.unsaved() && a.error_message.is_none());
+        a.options_cursor = index_of(OptionItem::GroupBySeries);
+        keys(&mut a, &[KeyCode::Char(' ')]);
+        assert!(screen(&mut a).contains("(unsaved)"));
+        draw(&mut a, 100, 30);
+        click(&mut a, Target::Key(KeyCode::Char('s')));
+        assert!(!a.unsaved() && a.notice.as_ref().unwrap().starts_with("Saved to "));
+        assert!(screen(&mut a).contains("Saved to "));
+
+        // A later session starts with them, and a flag still wins
+        let a = open(&["--output", "/o"]);
+        assert!(a.config.group_by_series && a.unsaved());
+        assert_eq!(a.config.output_dir, "/o");
+
+        let mut a = open(&[]);
+        draw(&mut a, 100, 30);
+        click(&mut a, Target::Key(KeyCode::Char('r')));
+        assert_eq!(a.config, AppConfig::default());
+        assert!(a.unsaved() && config::load(&path).unwrap().unwrap().group_by_series);
+
+        // A broken file is reported, and kept when saving over it
+        std::fs::write(&path, "oops = [").unwrap();
+        let mut a = open(&[]);
+        assert!(a.error_message.as_ref().unwrap().contains("is broken"));
+        assert_eq!(a.config, AppConfig::default());
+        keys(&mut a, &[KeyCode::Esc, KeyCode::Char('s')]);
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), "oops = [");
+        assert_eq!(config::load(&path).unwrap(), Some(AppConfig::default()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_downloads_keep_their_settings() {
+        let dir = crate::download::tests::temp_dir();
+        let mut a = results(2, 100, 40);
+        a.config.output_dir = dir.to_str().unwrap().into();
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        a.config.auto_unzip = false;
+        assert!(a.downloads[0].options.config.auto_unzip);
+        a.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

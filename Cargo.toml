@@ -1,0 +1,51 @@
+[package]
+name = "rustcomic"
+version = "0.1.0"
+edition = "2021"
+description = "A TUI-based CLI tool to search for and download comics from getcomics.org"
+authors = ["Rewritten in Rust"]
+
+[dependencies]
+# TUI framework
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# HTTP client
+reqwest = { version = "0.12", features = ["stream"] }
+
+# HTML parsing (CSS selectors, like BeautifulSoup)
+scraper = "0.22"
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive"] }
+
+# URL encoding
+urlencoding = "2"
+
+# File path handling
+dirs = "6"
+
+# Async futures
+futures-util = "0.3"
+
+# Error handling
+anyhow = "1"
+
+# Regex for filename sanitization
+regex = "1"
+
+# Unpacking zip packs
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ratatui-image = { version = "9", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

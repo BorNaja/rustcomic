@@ -1,0 +1,1142 @@
+use crate::archive::{self, Extractor, Rules};
+use crate::config::AppConfig;
+use crate::naming::{self, safe_filename};
+use crate::scraper::{self, DownloadMirror, SourceType};
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use reqwest::{
+    header::{CONTENT_DISPOSITION, CONTENT_TYPE, REFERER},
+    Client, Response, Url,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::oneshot;
+
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for the next piece of data
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const SITE_REFERER: &str = "https://getcomics.org/";
+const COMIC_EXTENSIONS: [&str; 5] = ["cbr", "cbz", "pdf", "zip", "rar"];
+/// How many leading bytes are kept to detect HTML
+const SNIFF_LEN: usize = 512;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadStatus {
+    Pending,
+    Downloading,
+    /// Unpacking a zip
+    Extracting,
+    Completed,
+    /// No mirror could be downloaded, but links for a browser were saved
+    LinksSaved,
+    Failed,
+    Cancelled,
+}
+
+impl std::fmt::Display for DownloadStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadStatus::Pending => write!(f, "Pending"),
+            DownloadStatus::Downloading => write!(f, "Downloading"),
+            DownloadStatus::Extracting => write!(f, "Extracting..."),
+            DownloadStatus::Completed => write!(f, "Completed"),
+            DownloadStatus::LinksSaved => write!(f, "Saved Links"),
+            DownloadStatus::Failed => write!(f, "Failed"),
+            DownloadStatus::Cancelled => write!(f, "Cancelled"),
+        }
+    }
+}
+
+/// The settings a download was queued with; later changes do not reach it
+#[derive(Debug, Clone, Default)]
+pub struct DownloadOptions {
+    pub config: AppConfig,
+    pub extractor: Option<Extractor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadTask {
+    pub id: u64,
+    pub title: String,
+    /// The comic's page
+    pub url: String,
+    /// The mirrors found on the page, and what became of each
+    pub mirrors: Vec<(DownloadMirror, MirrorState)>,
+    /// The text file with links to open in a browser
+    pub links_file: Option<PathBuf>,
+    /// Where the finished download ended up
+    pub saved: Option<Saved>,
+    pub status: DownloadStatus,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub error: Option<String>,
+    pub options: DownloadOptions,
+}
+
+impl DownloadTask {
+    pub fn new(id: u64, title: String, page_url: String) -> Self {
+        Self {
+            id,
+            title,
+            url: page_url,
+            mirrors: Vec::new(),
+            links_file: None,
+            saved: None,
+            status: DownloadStatus::Pending,
+            bytes_downloaded: 0,
+            total_bytes: 0,
+            error: None,
+            options: DownloadOptions::default(),
+        }
+    }
+
+    pub fn progress_percent(&self) -> f64 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        (self.bytes_downloaded as f64 / self.total_bytes as f64) * 100.0
+    }
+
+    /// The mirror being tried and its place among the direct ones, as "Mirror 2/3"
+    pub fn active_mirror(&self) -> Option<String> {
+        let direct = self.mirrors.iter().filter(|(m, _)| m.source_type == SourceType::Direct);
+        let total = direct.clone().count();
+        direct
+            .enumerate()
+            .find(|(_, (_, state))| *state == MirrorState::Trying)
+            .map(|(i, (m, _))| format!("{} {}/{total}", m.label, i + 1))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirrorState {
+    Untried,
+    Trying,
+    Succeeded,
+    /// Why, in a few words
+    Failed(String),
+    /// Needs a browser
+    External,
+}
+
+/// What a running download reports back to the app
+pub enum DownloadEvent {
+    /// The mirrors found on the comic's page
+    Mirrors(Vec<DownloadMirror>),
+    /// What happened to the mirror at this index
+    Mirror { index: usize, state: MirrorState },
+    Progress { downloaded: u64, total: u64 },
+    /// A zip of this many bytes is about to be unpacked
+    Extracting { size: u64 },
+    Finished(Result<Outcome>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Saved(Saved),
+    /// Only links for a browser could be saved, to this file
+    LinksSaved(PathBuf),
+    Cancelled,
+}
+
+/// A download in its own folder
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    /// Bytes downloaded
+    pub size: u64,
+    pub folder: PathBuf,
+    /// How many files a zip pack was unpacked into
+    pub files: Option<usize>,
+    /// Why a `.cbr` was not converted
+    pub note: Option<String>,
+}
+
+/// How one attempt on a mirror ended
+enum Attempt {
+    Saved(Saved),
+    Cancelled,
+    Failed(Failure),
+}
+
+/// A mirror that did not work; the next one may
+struct Failure {
+    reason: String,
+    /// A page that may still work in a browser
+    browser_url: Option<Url>,
+}
+
+/// HTTP client shared by searches and downloads
+pub fn http_client() -> Result<Client> {
+    // No total timeout: large files may take long as long as data keeps flowing.
+    Ok(Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        // Keeps our own Referer across redirects
+        .referer(false)
+        .build()?)
+}
+
+/// Download a comic from its page into the output directory, trying each mirror in turn.
+/// Stops and removes the partial file when `cancel` is sent to or dropped.
+pub async fn download_comic(
+    client: &Client,
+    page_url: &str,
+    title: &str,
+    options: &DownloadOptions,
+    mut cancel: oneshot::Receiver<()>,
+    report: &(impl Fn(DownloadEvent) + Sync),
+) -> Result<Outcome> {
+    // Fail before downloading what could not be stored
+    let dir = options.config.output_path();
+    tokio::fs::create_dir_all(&dir).await.context("Failed to create download directory")?;
+    let mirrors = tokio::select! {
+        biased;
+        _ = &mut cancel => return Ok(Outcome::Cancelled),
+        mirrors = scraper::get_download_mirrors(client, page_url) => mirrors?,
+    };
+    report(DownloadEvent::Mirrors(mirrors.clone()));
+    download_from_mirrors(client, &mirrors, title, options, cancel, report).await
+}
+
+/// Try the direct mirrors in order, then save the links that need a browser
+async fn download_from_mirrors(
+    client: &Client,
+    mirrors: &[DownloadMirror],
+    title: &str,
+    options: &DownloadOptions,
+    mut cancel: oneshot::Receiver<()>,
+    report: &(impl Fn(DownloadEvent) + Sync),
+) -> Result<Outcome> {
+    let mut failures = Vec::new();
+    let mut links: Vec<(&str, String)> = mirrors
+        .iter()
+        .filter(|m| m.source_type == SourceType::External)
+        .map(|m| (m.label.as_str(), m.url.clone()))
+        .collect();
+
+    let direct = mirrors.iter().enumerate().filter(|(_, m)| m.source_type == SourceType::Direct);
+    for (index, mirror) in direct {
+        if is_cancelled(&mut cancel) {
+            return Ok(Outcome::Cancelled);
+        }
+        let update = |state| report(DownloadEvent::Mirror { index, state });
+        update(MirrorState::Trying);
+        match try_mirror(client, &mirror.url, title, options, &mut cancel, report).await? {
+            Attempt::Saved(saved) => {
+                update(MirrorState::Succeeded);
+                return Ok(Outcome::Saved(saved));
+            }
+            Attempt::Cancelled => return Ok(Outcome::Cancelled),
+            Attempt::Failed(Failure { reason, browser_url }) => {
+                failures.push(format!("{}: {reason}", mirror.label));
+                update(MirrorState::Failed(reason));
+                if let Some(url) = browser_url.map(String::from) {
+                    if links.iter().all(|(_, known)| *known != url) {
+                        links.push((&mirror.label, url));
+                    }
+                }
+            }
+        }
+    }
+    if is_cancelled(&mut cancel) {
+        return Ok(Outcome::Cancelled);
+    }
+
+    if links.is_empty() {
+        let count = match failures.len() {
+            1 => "1 mirror".to_string(),
+            n => format!("All {n} mirrors"),
+        };
+        anyhow::bail!("{count} failed ({})", failures.join("; "));
+    }
+    save_links(&options.config.output_path(), title, &links, &failures).await.map(Outcome::LinksSaved)
+}
+
+fn is_cancelled(cancel: &mut oneshot::Receiver<()>) -> bool {
+    !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+}
+
+/// Write the links to open in a browser to `<title>_links.txt`
+async fn save_links(dir: &Path, title: &str, links: &[(&str, String)], failures: &[String]) -> Result<PathBuf> {
+    let mut content = format!("Title: {title}\n\nOpen one of these links in a browser to download the comic:\n\n");
+    for (label, url) in links {
+        content += &format!("{label}: {url}\n");
+    }
+    if !failures.is_empty() {
+        content += "\nDirect mirrors that failed:\n";
+        for failure in failures {
+            content += &format!("- {failure}\n");
+        }
+    }
+    let path = dir.join(format!("{}_links.txt", safe_filename(title)));
+    tokio::fs::write(&path, content).await.context("Failed to save links")?;
+    Ok(path)
+}
+
+/// A directory of one attempt's own to work in, removed with what is left in it
+struct Staging {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Staging {
+    fn new(root: &Path) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(root)?;
+        let mut builder = std::fs::DirBuilder::new();
+        // The temp directory is shared with other users
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!("rustcomic-{}-{n}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path, keep: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Download one mirror. An error is a local one, which no other mirror would fix.
+async fn try_mirror(
+    client: &Client,
+    url: &str,
+    title: &str,
+    options: &DownloadOptions,
+    cancel: &mut oneshot::Receiver<()>,
+    report: &(impl Fn(DownloadEvent) + Sync),
+) -> Result<Attempt> {
+    let opened = tokio::select! {
+        biased;
+        _ = &mut *cancel => return Ok(Attempt::Cancelled),
+        opened = open_download(client, url) => opened,
+    };
+    let (response, browser_url) = match opened {
+        Ok(opened) => opened,
+        Err(failure) => return Ok(Attempt::Failed(failure)),
+    };
+
+    // After redirects, the final URL usually carries the real filename
+    let disposition = response.headers().get(CONTENT_DISPOSITION).and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
+    let config = &options.config;
+    let staging = config
+        .use_local_staging
+        .then(|| Staging::new(&config.staging_root()))
+        .transpose()
+        .context("Failed to create staging directory")?;
+    let dir = staging.as_ref().map_or_else(|| config.output_path(), |s| s.path.clone());
+    let mut name = comic_filename(response.url(), disposition, title);
+    if config.clean_filenames {
+        name = naming::clean_name(&name);
+    }
+    let dest = dir.join(name);
+
+    // Download to a temp file, so that a finished name means a finished file
+    let temp_path = dest.with_extension("part");
+    let written = match write_body(response, &temp_path, cancel, report).await {
+        Ok(Some(size)) => tokio::fs::rename(&temp_path, &dest)
+            .await
+            .map(|()| Some(size))
+            .context("Failed to finalize download"),
+        stopped => stopped,
+    };
+    if !matches!(written, Ok(Some(_))) {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+    match written {
+        Ok(Some(size)) => {
+            let is_cbr = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbr"));
+            if (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr) {
+                report(DownloadEvent::Extracting { size });
+            }
+            match place(dest, title, options, staging, cancel).await? {
+                Ok(archive::Placed { folder, extracted, note }) => {
+                    Ok(Attempt::Saved(Saved { size, folder, files: extracted, note }))
+                }
+                Err(archive::Failure::Cancelled) => Ok(Attempt::Cancelled),
+                Err(archive::Failure::Invalid(reason)) => Ok(Attempt::Failed(Failure { reason, browser_url })),
+                Err(archive::Failure::Local(e)) => Err(e),
+            }
+        }
+        Ok(None) => Ok(Attempt::Cancelled),
+        // Disk trouble
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some() => Err(e),
+        Err(e) => {
+            let reason = match e.downcast_ref::<reqwest::Error>() {
+                Some(e) => network_reason(e).to_string(),
+                None => e.to_string(),
+            };
+            Ok(Attempt::Failed(Failure { reason, browser_url }))
+        }
+    }
+}
+
+/// Move a finished download into its folder, unpacking and converting it off the
+/// async threads. The outer error is a crash there.
+async fn place(
+    file: PathBuf,
+    title: &str,
+    options: &DownloadOptions,
+    staging: Option<Staging>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<Result<archive::Placed, archive::Failure>> {
+    let config = &options.config;
+    let rules = Rules {
+        unzip: config.auto_unzip,
+        convert_cbr: config.convert_cbr,
+        extractor: options.extractor,
+        clean: config.clean_filenames,
+    };
+    let stem = folder_name(&file);
+    let series = config.group_by_series.then(|| naming::series_name(title)).flatten();
+    let folder = series.unwrap_or_else(|| stem.clone());
+    let output = config.output_path();
+    let cancelled = Arc::new(AtomicBool::new(is_cancelled(cancel)));
+    let flag = cancelled.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let is_cancelled = || flag.load(Ordering::Relaxed);
+        put_away(&file, &output, &folder, &stem, rules, staging, is_cancelled)
+    });
+    // Once cancelled, `cancel` must not be polled again
+    let placed = if cancelled.load(Ordering::Relaxed) {
+        task.await
+    } else {
+        tokio::select! {
+            biased;
+            _ = &mut *cancel => {
+                cancelled.store(true, Ordering::Relaxed);
+                task.await
+            }
+            placed = &mut task => placed,
+        }
+    };
+    Ok(match placed.context("Unpacking crashed")? {
+        // A zip cut short by the cancel is not the mirror's fault
+        Err(archive::Failure::Invalid(_)) if cancelled.load(Ordering::Relaxed) => Err(archive::Failure::Cancelled),
+        placed => placed,
+    })
+}
+
+/// Place `file` into `output/folder`, by way of its staging directory if it is in
+/// one. A download that cannot be placed is kept, and the error says where.
+fn put_away(
+    file: &Path,
+    output: &Path,
+    folder: &str,
+    stem: &str,
+    rules: Rules,
+    staging: Option<Staging>,
+    cancelled: impl Fn() -> bool,
+) -> Result<archive::Placed, archive::Failure> {
+    let target = output.join(folder);
+    let work = staging.as_ref().map_or(output, |s| &s.path);
+    let placed = archive::place(file, &work.join(folder), stem, rules, cancelled);
+    let kept = |path: &Path| format!("Kept {}", path.display());
+    let Some(mut staging) = staging else {
+        return placed.map_err(|failure| match failure {
+            archive::Failure::Local(e) => archive::Failure::Local(e.context(kept(file))),
+            other => other,
+        });
+    };
+    match placed {
+        Ok(placed) => match archive::merge(&placed.folder, &target) {
+            Ok(()) => Ok(archive::Placed { folder: target, ..placed }),
+            Err(e) => {
+                staging.keep = true;
+                let e = anyhow::Error::new(e).context(kept(&placed.folder));
+                Err(archive::Failure::Local(e))
+            }
+        },
+        Err(archive::Failure::Local(e)) => {
+            // Out of staging, to where an unstaged download would have stayed
+            let out = output.join(file.file_name().unwrap_or_default());
+            let at = if archive::move_file(file, &out).is_ok() {
+                out
+            } else {
+                staging.keep = true;
+                file.to_path_buf()
+            };
+            Err(archive::Failure::Local(e.context(kept(&at))))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// The folder for a downloaded file: its name without the extension
+fn folder_name(file: &Path) -> String {
+    let stem = safe_filename(&file.file_stem().unwrap_or_default().to_string_lossy());
+    if stem == "." || stem == ".." {
+        "download".to_string()
+    } else {
+        stem
+    }
+}
+
+fn network_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else {
+        "network error"
+    }
+}
+
+/// Request the file, rejecting error responses and web pages. A Pixeldrain file
+/// page is swapped for its API URL, whether it is the link or a redirect leads there.
+/// Also returns the page to open in a browser if the body turns out to be unusable.
+async fn open_download(client: &Client, url: &str) -> Result<(Response, Option<Url>), Failure> {
+    let mut url = Url::parse(url).map_err(|_| Failure { reason: "invalid link".into(), browser_url: None })?;
+    let requested_host = url.host_str().map(String::from);
+    let mut viewer: Option<Url> = None;
+    let response = loop {
+        if let Some(api) = scraper::pixeldrain_api_url(&url) {
+            viewer = Some(std::mem::replace(&mut url, api));
+        }
+        let sent = client.get(url.clone()).header(REFERER, SITE_REFERER).send().await;
+        let response = sent.map_err(|e| Failure {
+            reason: network_reason(&e).into(),
+            browser_url: viewer.clone().or_else(|| e.url().filter(|u| scraper::needs_browser(u)).cloned()),
+        })?;
+        if viewer.is_none() && scraper::pixeldrain_api_url(response.url()).is_some() {
+            url = response.url().clone();
+            continue;
+        }
+        break response;
+    };
+
+    let is_html = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"text/html"));
+    // A redirect to a web page on another host is likely a file host we do not know
+    let landing_page = is_html
+        && response.url().host_str() != requested_host.as_deref()
+        && !scraper::is_file_server(response.url());
+    let browser_url = viewer
+        .or_else(|| Some(response.url().clone()).filter(|u| landing_page || scraper::needs_browser(u)));
+    let reason = if !response.status().is_success() {
+        format!("HTTP {}", response.status().as_u16())
+    } else if is_html {
+        "web page instead of a comic".to_string()
+    } else {
+        return Ok((response, browser_url));
+    };
+    Err(Failure { reason, browser_url })
+}
+
+/// Stream the response body to `path`, returning its size, or None if cancelled
+async fn write_body(
+    response: Response,
+    path: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    report: &(impl Fn(DownloadEvent) + Sync),
+) -> Result<Option<u64>> {
+    let total = response.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .context("Failed to create temp file")?;
+    let mut downloaded: u64 = 0;
+    let mut head = Vec::new();
+    let mut last_report = Instant::now();
+    let mut stream = response.bytes_stream();
+
+    loop {
+        // Only the wait for data is cancellable, so no file write is cut short
+        let chunk = tokio::select! {
+            chunk = stream.next() => chunk,
+            _ = &mut *cancel => {
+                file.flush().await?;
+                return Ok(None);
+            }
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.context("Error while downloading chunk")?;
+        file.write_all(&chunk)
+            .await
+            .context("Failed to write chunk to file")?;
+        downloaded += chunk.len() as u64;
+        head.extend(chunk.iter().take(SNIFF_LEN - head.len()));
+
+        if last_report.elapsed() >= PROGRESS_INTERVAL {
+            last_report = Instant::now();
+            report(DownloadEvent::Progress { downloaded, total });
+        }
+    }
+    file.flush().await?;
+
+    if looks_like_html(&head) {
+        anyhow::bail!("web page instead of a comic");
+    }
+    if downloaded == 0 {
+        anyhow::bail!("empty file");
+    }
+    Ok(Some(downloaded))
+}
+
+/// Whether a file's first bytes are the start of an HTML document
+fn looks_like_html(head: &[u8]) -> bool {
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let head = head.trim_ascii_start().to_ascii_lowercase();
+    head.starts_with(b"<!doctype") || head.starts_with(b"<html")
+}
+
+/// Filename from the URL or the server's header if it names a comic file, else
+/// one made from the title. Both are chosen by the server, so only a plain
+/// filename is taken from them.
+fn comic_filename(url: &Url, disposition: Option<&str>, title: &str) -> String {
+    let comic_name = |raw: &str| {
+        // `file_name` drops directories and rejects "." and ".."
+        let name = safe_filename(Path::new(raw).file_name()?.to_str()?);
+        let extension = Path::new(&name).extension()?.to_str()?.to_lowercase();
+        COMIC_EXTENSIONS.contains(&extension.as_str()).then_some(name)
+    };
+    let from_url = || {
+        let segment = url.path_segments()?.next_back()?;
+        comic_name(&urlencoding::decode(segment).ok()?)
+    };
+    let from_header = || {
+        let mut params = disposition?.split(';').map(str::trim);
+        comic_name(params.find_map(|p| p.strip_prefix("filename="))?.trim_matches('"'))
+    };
+    from_url()
+        .or_else(from_header)
+        .unwrap_or_else(|| format!("{}.cbz", safe_filename(title)))
+}
+
+/// Format bytes into human-readable string
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+
+    if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.2} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.2} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::archive::tests::{files_in, zip_of};
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Mutex;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn filename_comes_from_url_or_title() {
+        let name = |path: &str| comic_filename(&Url::parse(&format!("https://h/{path}")).unwrap(), None, "A: B");
+        assert_eq!(name("dir/Batman%20%2316.cbr?token=a/b"), "Batman #16.cbr");
+        assert_eq!(name("dls/no-extension"), "A B.cbz");
+        assert_eq!(name(".cbz"), "A B.cbz");
+    }
+
+    #[test]
+    fn filename_cannot_leave_directory() {
+        for path in [
+            "..%2F..%2F.config%2Fevil.cbz",
+            "%2Fetc%2Fevil.cbz",
+            "..%5C..%5Cevil.cbz",
+            "%252E%252E%252Fevil.cbz",
+            "%2E%2E",
+            "..%2F..",
+            "%2F",
+            "",
+        ] {
+            let name = comic_filename(&Url::parse(&format!("https://h/{path}")).unwrap(), None, "T");
+            assert_eq!(Path::new(&name).components().count(), 1, "{path} gave {name}");
+            assert!(!name.contains(['/', '\\']) && name.ends_with(".cbz"), "{path} gave {name}");
+        }
+        assert_eq!(
+            comic_filename(&Url::parse("https://h/..%2F..%2F.config%2Fevil.cbz").unwrap(), None, "T"),
+            "evil.cbz"
+        );
+    }
+
+    #[test]
+    fn filename_comes_from_header_without_one_in_url() {
+        let url = Url::parse("https://h/api/file/abc?download").unwrap();
+        let name = |header| comic_filename(&url, Some(header), "T");
+        assert_eq!(name("attachment; filename=\"Saga 1.cbr\""), "Saga 1.cbr");
+        assert_eq!(name("attachment; filename=\"../../evil.cbz\""), "evil.cbz");
+        assert_eq!(name("attachment; filename=\"run.sh\""), "T.cbz");
+    }
+
+    #[test]
+    fn detects_html() {
+        assert!(looks_like_html(b"<!DOCTYPE html>"));
+        assert!(looks_like_html(b" \r\n\t<HtMl lang=en>"));
+        assert!(looks_like_html(b"\xef\xbb\xbf<!doctype html>"));
+        assert!(!looks_like_html(b"PK\x03\x04"));
+        assert!(!looks_like_html(b""));
+    }
+
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    /// Serves each response at its path, with `{base}` replaced by the server's
+    /// address, and records the requests. The connection for `stall` stays open.
+    async fn serve_routes<R: AsRef<[u8]>>(routes: &[(&str, R)], stall: Option<&str>) -> (String, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes: Vec<(String, Vec<u8>)> = routes
+            .iter()
+            .map(|(path, response)| {
+                let response = response.as_ref();
+                // Binary responses have no `{base}` in them
+                let text = std::str::from_utf8(response).map(|t| t.replace("{base}", &base).into_bytes());
+                (path.to_string(), text.unwrap_or_else(|_| response.to_vec()))
+            })
+            .collect();
+        let stall = stall.map(String::from);
+        let requests = Requests::default();
+        tokio::spawn({
+            let requests = requests.clone();
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (routes, stall, requests) = (routes.clone(), stall.clone(), requests.clone());
+                    tokio::spawn(async move {
+                        let mut request = [0; 2048];
+                        let n = socket.read(&mut request).await.unwrap();
+                        let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                        let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                        requests.lock().unwrap().push(request);
+                        if let Some((_, response)) = routes.iter().find(|(p, _)| *p == path) {
+                            socket.write_all(response).await.unwrap();
+                        }
+                        if stall == Some(path) {
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                }
+            }
+        });
+        (base, requests)
+    }
+
+    fn response(status: &str, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    /// A detail page with these (button text, link) pairs
+    fn detail_page(links: &[(&str, &str)]) -> String {
+        let buttons: String = links.iter().map(|(text, url)| format!("<a class='aio-red' href='{url}'>{text}</a>")).collect();
+        // `{base}` is replaced after the length is counted, so no length is sent
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{buttons}")
+    }
+
+    /// Serves a detail page at `/`, and `file_response` at its download link.
+    /// The connection for the file stays open when `stall` is set.
+    async fn serve(file_response: &str, stall: bool) -> String {
+        const FILE: &str = "/getcomics.org/dls/x.cbz";
+        let page = detail_page(&[("Download now", "{base}/getcomics.org/dls/x.cbz")]);
+        serve_routes(&[("/", page.as_str()), (FILE, file_response)], stall.then_some(FILE)).await.0
+    }
+
+    async fn wait_for(path: &Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("download never started");
+    }
+
+    pub fn temp_dir() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rustcomic-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    type Files = Vec<(String, Vec<u8>)>;
+
+    /// Download straight into `dir`, so that tests can watch the files there
+    fn into_dir(dir: &Path) -> DownloadOptions {
+        let config = AppConfig {
+            output_dir: dir.to_str().unwrap().into(),
+            use_local_staging: false,
+            ..AppConfig::default()
+        };
+        DownloadOptions { config, extractor: None }
+    }
+
+    /// Returns the result and the files left in the download directory
+    async fn download(client: &Client, url: &str) -> (Result<Outcome>, Files) {
+        let dir = temp_dir();
+        let (_cancel, cancelled) = oneshot::channel();
+        let result = download_comic(client, url, "T", &into_dir(&dir), cancelled, &|_| ()).await;
+        let files = files_in(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        (result, files)
+    }
+
+    /// What was saved, leaving out where
+    fn saved_size(result: Result<Outcome>) -> u64 {
+        match result.unwrap() {
+            Outcome::Saved(saved) => saved.size,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn run(file_response: &str) -> (Result<Outcome>, Files) {
+        download(&http_client().unwrap(), &serve(file_response, false).await).await
+    }
+
+    #[tokio::test]
+    async fn saves_file() {
+        let (result, files) = run("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nPK123").await;
+        assert_eq!(saved_size(result), 5);
+        assert_eq!(files, [("x/x.cbz".to_string(), b"PK123".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn rejects_html_and_broken_downloads() {
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\nContent-Length: 2\r\n\r\nhi",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 8\r\n\r\n\n <html> ",
+            // Connection closes before the promised length
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK",
+            "HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (result, files) = run(response).await;
+            assert!(result.is_err(), "{response}");
+            assert!(files.is_empty(), "{response} left {files:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_removes_partial_file() {
+        let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK", true).await;
+        let dir = temp_dir();
+        let part = dir.join("x.part");
+        let (cancel, cancelled) = oneshot::channel();
+        let task = tokio::spawn({
+            let options = into_dir(&dir);
+            async move { download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &|_| ()).await }
+        });
+        wait_for(&part).await;
+
+        drop(cancel);
+        assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    const TWO_MIRRORS: [(&str, &str); 2] = [("Main Server", "{base}/one"), ("Mirror", "{base}/two")];
+
+    #[tokio::test]
+    async fn falls_back_to_next_mirror() {
+        let page = detail_page(&TWO_MIRRORS);
+        let good = response("200 OK", "", "PK123");
+        for bad in [
+            response("403 Forbidden", "", ""),
+            response("200 OK", "Content-Type: text/html\r\n", "Just a moment..."),
+            // Only found to be a web page once it is in the .part file
+            response("200 OK", "", "<!DOCTYPE html>"),
+            // Cut off, or no response at all
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 50\r\n\r\nPK".into(),
+            String::new(),
+        ] {
+            let routes = [("/", page.as_str()), ("/one", &bad), ("/two", &good)];
+            let (url, requests) = serve_routes(&routes, None).await;
+            let (result, files) = download(&http_client().unwrap(), &url).await;
+            assert_eq!(saved_size(result), 5, "{bad}");
+            assert_eq!(files, [("T/T.cbz".to_string(), b"PK123".to_vec())], "{bad}");
+            assert_eq!(requests.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn falls_back_after_timeout() {
+        let page = detail_page(&TWO_MIRRORS);
+        let good = response("200 OK", "", "PK123");
+        // No headers at all, then headers and part of the body
+        for slow in ["", "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK"] {
+            let routes = [("/", page.as_str()), ("/one", slow), ("/two", &good)];
+            let (url, _) = serve_routes(&routes, Some("/one")).await;
+            let client = Client::builder().read_timeout(Duration::from_millis(300)).build().unwrap();
+            let (result, files) = download(&client, &url).await;
+            assert_eq!(saved_size(result), 5);
+            assert_eq!(files.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn saves_external_links_when_direct_mirrors_fail() {
+        let page = detail_page(&[
+            TWO_MIRRORS[0],
+            TWO_MIRRORS[1],
+            ("Mediafire", "https://www.mediafire.com/file/abc"),
+        ]);
+        let routes = [
+            ("/", page.as_str()),
+            ("/one", &response("403 Forbidden", "", "")),
+            ("/two", &response("404 Not Found", "", "")),
+        ];
+        let (url, _) = serve_routes(&routes, None).await;
+        let (result, files) = download(&http_client().unwrap(), &url).await;
+
+        let [(name, content)] = &files[..] else { panic!("{files:?}") };
+        assert_eq!(name, "T_links.txt");
+        assert!(matches!(result.unwrap(), Outcome::LinksSaved(path) if path.ends_with(name)));
+        let content = String::from_utf8(content.clone()).unwrap();
+        for part in ["Title: T", "Mediafire: https://www.mediafire.com/file/abc", "Main Server: HTTP 403", "Mirror: HTTP 404"] {
+            assert!(content.contains(part), "{part} is not in {content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn total_failure_names_every_mirror() {
+        let page = detail_page(&TWO_MIRRORS);
+        let routes = [
+            ("/", page.as_str()),
+            ("/one", &response("403 Forbidden", "", "")),
+            ("/two", &response("404 Not Found", "", "")),
+        ];
+        let (url, _) = serve_routes(&routes, None).await;
+        let (result, files) = download(&http_client().unwrap(), &url).await;
+        assert_eq!(result.unwrap_err().to_string(), "All 2 mirrors failed (Main Server: HTTP 403; Mirror: HTTP 404)");
+        assert!(files.is_empty());
+
+        let (url, _) = serve_routes(&[("/", &detail_page(&[]))], None).await;
+        let (result, _) = download(&http_client().unwrap(), &url).await;
+        assert!(result.unwrap_err().to_string().contains("No download mirrors"));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_fallback() {
+        let page = detail_page(&TWO_MIRRORS);
+        let routes = [
+            ("/", page.as_str()),
+            ("/one", "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK"),
+            ("/two", &response("200 OK", "", "PK123")),
+        ];
+        let (url, requests) = serve_routes(&routes, Some("/one")).await;
+        let dir = temp_dir();
+        let part = dir.join("T.part");
+        let (cancel, cancelled) = oneshot::channel();
+        let task = tokio::spawn({
+            let options = into_dir(&dir);
+            async move { download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &|_| ()).await }
+        });
+        wait_for(&part).await;
+
+        cancel.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!requests.lock().unwrap().iter().any(|r| r.starts_with("GET /two")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saves_link_of_unknown_host_behind_redirect() {
+        let landing = response("200 OK", "Content-Type: text/html\r\n", "host");
+        let (host, _) = serve_routes(&[("/f", &landing)], None).await;
+        let other = host.replace("127.0.0.1", "localhost");
+        let redirect = response("302 Found", &format!("Location: {other}/f\r\n"), "");
+        let page = detail_page(&[("Main Server", "{base}/dls/x")]);
+        let (url, _) = serve_routes(&[("/", &page), ("/dls/x", &redirect)], None).await;
+
+        let (result, files) = download(&http_client().unwrap(), &url).await;
+        assert!(matches!(result.unwrap(), Outcome::LinksSaved(_)));
+        let content = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(content.contains(&format!("Main Server: {other}/f\n")), "{content}");
+    }
+
+    /// Pixeldrain's address is pointed at the local server
+    #[tokio::test]
+    async fn redirects_keep_referer_and_reach_pixeldrain_api() {
+        for (api_response, saved) in [
+            (response("200 OK", "Content-Disposition: attachment; filename=\"a.cbr\"\r\n", "Rar!"), true),
+            (response("403 Forbidden", "", ""), false),
+        ] {
+            let routes = [
+                ("/u/abc", &*response("200 OK", "Content-Type: text/html\r\n", "viewer")),
+                ("/api/file/abc?download", &api_response),
+            ];
+            let (pixeldrain, requests) = serve_routes(&routes, None).await;
+            let pixeldrain: SocketAddr = pixeldrain.strip_prefix("http://").unwrap().parse().unwrap();
+            let viewer = format!("http://pixeldrain.com:{}/u/abc", pixeldrain.port());
+            let redirect = response("302 Found", &format!("Location: {viewer}\r\n"), "");
+            let page = detail_page(&[("Main Server", "{base}/dlds/x")]);
+            let (url, _) = serve_routes(&[("/", &page), ("/dlds/x", &redirect)], None).await;
+
+            let client = Client::builder().no_proxy().referer(false).resolve("pixeldrain.com", pixeldrain).build().unwrap();
+            let (result, files) = download(&client, &url).await;
+
+            let requests = requests.lock().unwrap();
+            assert!(requests[1].starts_with("GET /api/file/abc?download "), "{requests:?}");
+            // The other host gets the site as Referer, not the redirecting link
+            for request in requests.iter() {
+                assert!(request.contains("referer: https://getcomics.org/\r\n"), "{request}");
+            }
+            if saved {
+                assert_eq!(saved_size(result), 4);
+                assert_eq!(files, [("a/a.cbr".to_string(), b"Rar!".to_vec())]);
+            } else {
+                assert!(matches!(result.unwrap(), Outcome::LinksSaved(_)));
+                let content = String::from_utf8(files[0].1.clone()).unwrap();
+                assert!(content.contains(&format!("Main Server: {viewer}\n")), "{content}");
+                assert!(content.contains("Main Server: HTTP 403"), "{content}");
+            }
+        }
+    }
+
+    /// A response whose body is a file called `name`
+    fn attachment(name: &str, body: &[u8]) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    #[test]
+    fn folder_name_stays_inside() {
+        for (file, folder) in [("Saga 1.cbz", "Saga 1"), ("...cbz", "download"), ("a.b.zip", "a.b")] {
+            assert_eq!(folder_name(Path::new(file)), folder);
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_zip_falls_back_to_next_mirror() {
+        let page = detail_page(&TWO_MIRRORS).into_bytes();
+        let bad = attachment("p.zip", b"PK not really");
+        let good = attachment("p.zip", &zip_of(&[("One.cbz", b"1"), ("Two.cbz", b"2")]));
+        let (url, _) = serve_routes(&[("/", page), ("/one", bad), ("/two", good)], None).await;
+        let dir = temp_dir();
+        let (_cancel, cancelled) = oneshot::channel();
+        let states = Mutex::new(Vec::new());
+        let result = download_comic(&http_client().unwrap(), &url, "T", &into_dir(&dir), cancelled, &|event| {
+            if let DownloadEvent::Mirror { state, .. } = event {
+                states.lock().unwrap().push(state);
+            }
+        })
+        .await;
+
+        let Outcome::Saved(saved) = result.unwrap() else { panic!("not saved") };
+        assert_eq!((saved.folder, saved.files), (dir.join("p"), Some(2)));
+        assert!(matches!(&states.lock().unwrap()[1], MirrorState::Failed(r) if r.starts_with("corrupt zip")));
+        let names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["p/One.cbz", "p/Two.cbz"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_as_unpacking_starts_removes_zip() {
+        let page = detail_page(&TWO_MIRRORS[..1]).into_bytes();
+        let zip = attachment("p.zip", &zip_of(&[("One.cbz", b"1")]));
+        let (url, _) = serve_routes(&[("/", page), ("/one", zip)], None).await;
+        let dir = temp_dir();
+        let (cancel, cancelled) = oneshot::channel();
+        let cancel = Mutex::new(Some(cancel));
+        let result = download_comic(&http_client().unwrap(), &url, "T", &into_dir(&dir), cancelled, &|event| {
+            if let DownloadEvent::Extracting { .. } = event {
+                cancel.lock().unwrap().take().unwrap().send(()).unwrap();
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), Outcome::Cancelled);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Download `name` holding `body` with these settings
+    async fn download_with(name: &str, body: &[u8], options: &DownloadOptions) -> Result<Outcome> {
+        let page = detail_page(&TWO_MIRRORS[..1]).into_bytes();
+        let (url, _) = serve_routes(&[("/", page), ("/one", attachment(name, body))], None).await;
+        let (_cancel, cancelled) = oneshot::channel();
+        download_comic(&http_client().unwrap(), &url, "Saga #2 (2012)", options, cancelled, &|_| ()).await
+    }
+
+    #[tokio::test]
+    async fn staging_is_used_only_when_asked() {
+        for staged in [false, true] {
+            let root = temp_dir();
+            let (out, stage) = (root.join("out"), root.join("stage"));
+            let mut options = into_dir(&out);
+            options.config.use_local_staging = staged;
+            options.config.staging_dir = stage.to_str().unwrap().into();
+            let zip = zip_of(&[("One.cbz", b"1")]);
+            // What the output folder already holds stays
+            std::fs::create_dir_all(out.join("p")).unwrap();
+            std::fs::write(out.join("p/old.cbz"), "0").unwrap();
+
+            let Outcome::Saved(saved) = download_with("p.zip", &zip, &options).await.unwrap() else {
+                panic!("not saved")
+            };
+            assert_eq!((saved.folder, saved.files), (out.join("p"), Some(1)));
+            let names: Vec<String> = files_in(&out).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, ["p/One.cbz", "p/old.cbz"]);
+            assert_eq!(stage.exists(), staged);
+            if staged {
+                assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn download_follows_naming_settings() {
+        let dir = temp_dir();
+        let mut options = into_dir(&dir);
+        options.config.use_local_staging = true;
+        options.config.staging_dir = dir.join("stage").to_str().unwrap().into();
+        options.config.group_by_series = true;
+        download_with("Saga 002 (Digital) (x-Empire).cbz", b"PK1", &options).await.unwrap();
+        options.config.group_by_series = false;
+        options.config.clean_filenames = false;
+        download_with("Saga 003 (Digital).cbz", b"PK2", &options).await.unwrap();
+        options.config.auto_unzip = false;
+        download_with("Pack.zip", &zip_of(&[("One.cbz", b"1")]), &options).await.unwrap();
+        let names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(
+            names,
+            ["Pack/Pack.zip", "Saga 003 (Digital)/Saga 003 (Digital).cbz", "Saga/Saga 002.cbz"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unplaceable_download_leaves_staging() {
+        let dir = temp_dir();
+        let mut options = into_dir(&dir);
+        options.config.use_local_staging = true;
+        options.config.staging_dir = dir.join("stage").to_str().unwrap().into();
+        // A file where the comic's folder belongs
+        std::fs::write(dir.join("x"), "").unwrap();
+        let error = download_with("x.cbz", b"PK1", &options).await.unwrap_err();
+        assert!(format!("{error:#}").contains("Kept "), "{error:#}");
+        let kept = files_in(&dir);
+        assert!(kept.iter().any(|(_, content)| content == b"PK1"), "{kept:?} {error:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
