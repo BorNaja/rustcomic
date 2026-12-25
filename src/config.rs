@@ -44,6 +44,9 @@ pub struct AppConfig {
     pub comicvine_api_key: String,
     /// Add `ComicInfo.xml` to downloaded `.cbz` files that have none
     pub embed_comicinfo_xml: bool,
+    /// A Komga server, whose books are marked as owned
+    pub komga_url: Option<String>,
+    pub komga_api_key: Option<String>,
     /// Where `rsync` pushes downloads, as `host:path` or a directory; empty is off
     pub rsync_destination: String,
     /// Sync each download as it completes
@@ -77,6 +80,8 @@ impl Default for AppConfig {
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
             embed_comicinfo_xml: false,
+            komga_url: None,
+            komga_api_key: None,
             rsync_destination: String::new(),
             rsync_auto_sync: false,
             rsync_delete_local: false,
@@ -127,6 +132,13 @@ impl AppConfig {
             "" => std::env::var("COMICVINE_API_KEY").unwrap_or_default().trim().to_string(),
             key => key.to_string(),
         }
+    }
+
+    /// The URL, without trailing slashes, and the key, if both are set
+    pub fn komga(&self) -> Option<(String, String)> {
+        let url = self.komga_url.as_deref()?.trim().trim_end_matches('/');
+        let key = self.komga_api_key.as_deref()?.trim();
+        (!url.is_empty() && !key.is_empty()).then(|| (url.into(), key.into()))
     }
 
     pub fn output_path(&self) -> PathBuf {
@@ -266,6 +278,8 @@ mod tests {
             max_grid_columns: 3,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
+            komga_url: Some("http://nas:25600".into()),
+            komga_api_key: Some("key".into()),
             comicvine_api_key: "k".into(),
             embed_comicinfo_xml: true,
             rsync_destination: "host:/c".into(),

@@ -111,6 +111,27 @@ ComicVine is asked only when the Info pane is open, to name a series folder (at 
 
 With **Embed ComicInfo.xml** also on, a single downloaded comic that ends up as `.cbz` gets a `ComicInfo.xml`, unless it has one already. A High or Medium match is needed, or one you chose with `m`. Packs of several files, `.cbr` and `.pdf` files are not tagged. A failed lookup never fails a download; the list says why there are no tags.
 
+### Already owned
+
+Results you already have carry a badge: `[Komga]` for a book in your [Komga](https://komga.org) library, else `[Local]` for a finished download in `history.json`, also one cleared from the list. The Info pane says which book or download matched. Badges only inform; you can always download again.
+
+For Komga, create an API key in Komga under **Account settings → API Keys**, then in Options, section **Komga**, enter the server URL (such as `http://nas:25600`) and the key, and press `s` to save. The same as `config.toml` keys:
+
+```toml
+komga_url = "http://nas:25600"
+komga_api_key = "your-key"
+```
+
+The key is sent in the `X-API-Key` header, shown as `••••abcd`, and never part of an error message. Over plain `http` it is not encrypted. Redirects are not followed, so give the server's final address.
+
+The library is listed in the background at startup, after each successful rsync, when the settings change, and on `R` in Browse. Komga has to scan new files before a listing shows them. If it cannot be reached or refuses the key, the results title says so and only `[Local]` badges show.
+
+Matching is cautious, so a comic you own may go unmarked:
+
+- Series names must be equal but for case, punctuation and a leading "The". Issue numbers must be equal, and annuals are their own series.
+- A Komga issue matches if its release year is the post's year. Otherwise the newest series of that name that had started by then counts, so `Saga #60 (2022)` matches `Saga (2012)`. Start years come from `Title (Year)` folder names, or else the earliest release date.
+- Collected editions never match single issues, nor do ranges such as `#1 – 5`.
+
 ### Cover cache
 
 Covers are kept in `$XDG_CACHE_HOME/rustcomic/covers/`, or `~/.cache/rustcomic/covers/`, up to 100 MiB. The ones used longest ago are deleted first. Change the cap in `config.toml`:
@@ -335,6 +356,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `Space` / `a` | Select one / all or none. Selected comics show a green `[✓]` (list) or a double border and `✓ SELECTED` (grid), and the results title counts them |
 | | `Enter` / `D` | Download / download to a folder |
 | | `i` | Info pane |
+| | `R` | Reload the Komga library |
 | Info pane | `↑`/`k` `↓`/`j` | Scroll |
 | | `Enter` / `D` | Download / download to a folder |
 | | `m` | Match the ComicVine volume |
@@ -372,7 +394,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 

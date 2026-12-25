@@ -4,6 +4,7 @@ use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
 use crate::rsync::SyncState;
 use crate::grid;
 use crate::comicvine::{self, MergedMetadata};
+use crate::ownership::Source;
 use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineState};
 use crate::scraper::{ComicDetails, FeedSource, SourceType};
 use crossterm::event::KeyCode;
@@ -231,6 +232,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
             OptionItem::OutputDir => Some("Downloads & Organization"),
             OptionItem::DefaultView => Some("Display"),
             OptionItem::ComicVine => Some("Experimental"),
+            OptionItem::KomgaUrl => Some("Komga"),
             OptionItem::RsyncDestination => Some("Rsync"),
             _ => None,
         };
@@ -307,6 +309,8 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::ComicVine => "ComicVine metadata",
         OptionItem::ComicVineKey => "ComicVine API key",
         OptionItem::EmbedComicInfo => "Embed ComicInfo.xml",
+        OptionItem::KomgaUrl => "Server URL",
+        OptionItem::KomgaKey => "Komga API key",
         OptionItem::RsyncDestination => "Destination",
         OptionItem::RsyncAutoSync => "Sync after download",
         OptionItem::RsyncDeleteLocal => "Delete local after sync",
@@ -354,6 +358,14 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
             "" if app.config.comicvine_key().is_empty() => Span::styled("(none)", dim),
             "" => Span::styled("(from COMICVINE_API_KEY)", dim),
             key => Span::raw(mask(key)),
+        },
+        OptionItem::KomgaUrl => match app.config.komga_url.as_deref() {
+            Some(url) => Span::raw(url.to_string()),
+            None => Span::styled("(off)", dim),
+        },
+        OptionItem::KomgaKey => match app.config.komga_api_key.as_deref() {
+            Some(key) => Span::raw(mask(key)),
+            None => Span::styled("(none)", dim),
         },
         _ => match item.text(&mut app.config) {
             Some(text) if !text.is_empty() => Span::raw(text.clone()),
@@ -407,6 +419,8 @@ fn option_hint(app: &App, item: OptionItem) -> String {
             let off = if app.config.comicvine_enabled { "" } else { " (ComicVine is off)" };
             format!("Add ComicInfo.xml to downloaded .cbz files that have none{off}.")
         }
+        OptionItem::KomgaUrl => "Mark comics in this Komga library as owned, e.g. http://nas:25600. Empty is off.".into(),
+        OptionItem::KomgaKey => "Enter edits. From Komga's account settings. Saved in the config file.".into(),
         OptionItem::RsyncDestination => "host:path or a directory to push downloads to. Empty is off.".into(),
         OptionItem::RsyncAutoSync => {
             let off = if app.config.rsync_destination.is_empty() { " (no destination)" } else { "" };
@@ -425,7 +439,8 @@ fn option_hint(app: &App, item: OptionItem) -> String {
 /// What is loading or was last loaded, for the bottom border
 fn status_line(app: &App) -> Line<'static> {
     if app.status_message.is_empty() {
-        return Line::default();
+        let note = app.komga_note.as_ref().map(|n| Line::styled(format!(" ⚠ {n} "), Style::default().fg(Color::Yellow)));
+        return note.unwrap_or_default();
     }
     let (mark, color) = if app.is_loading { ("⏳", Color::Yellow) } else { ("ℹ", Color::Cyan) };
     Line::styled(format!(" {mark} {} ", app.status_message), Style::default().fg(color))
@@ -515,7 +530,24 @@ fn draw_feeds(f: &mut Frame, app: &mut App, area: &mut Rect) {
 }
 
 /// The list has no covers: it is the compact view
+/// The badge of an owned comic; neither color is that of the selection
+fn owned_badge(source: Source) -> Span<'static> {
+    match source {
+        Source::Komga => Span::styled("[Komga]", Style::default().fg(Color::Rgb(95, 160, 200))),
+        Source::Local => Span::styled("[Local]", Style::default().fg(Color::Rgb(200, 150, 60))),
+    }
+}
+
 fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
+    // Only the rows that will be seen are looked up
+    let cursor = app.results_state.selected().unwrap_or(0);
+    let height = usize::from(area.height.max(1));
+    let first = app.results_state.offset().min(cursor).max((cursor + 1).saturating_sub(height));
+    let mut badges = vec![None; app.comics.len()];
+    for index in first..app.comics.len().min(first + height) {
+        let comic = app.comics[index].clone();
+        badges[index] = app.owned(&comic.title, &comic.page_url);
+    }
     let items: Vec<ListItem> = app
         .comics
         .iter()
@@ -538,15 +570,20 @@ fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
             let number = if selected { Color::White } else { Color::DarkGray };
 
             // Truncate title to fit
-            let max_title_len = area.width.saturating_sub(10) as usize;
+            let badge_width = if badges[i].is_some() { 8 } else { 0 };
+            let max_title_len = area.width.saturating_sub(10 + badge_width) as usize;
             let title = truncate_to_width(&comic.title, max_title_len);
 
-            let row = ListItem::new(Line::from(vec![
+            let mut row = Line::from(vec![
                 Span::styled(marker, Style::default().fg(Color::Yellow)),
                 Span::styled(check, check_style),
                 Span::styled(format!(" {:<3} ", i + 1), Style::default().fg(number)),
                 Span::styled(title, text_style),
-            ]));
+            ]);
+            if let Some(owned) = &badges[i] {
+                row.spans.extend([Span::raw(" "), owned_badge(owned.source)]);
+            }
+            let row = ListItem::new(row);
             if selected {
                 row.style(Style::default().bg(PICK_TINT))
             } else {
@@ -606,6 +643,7 @@ fn card_height(width: u16, (font_width, font_height): (u16, u16)) -> u16 {
 /// A card, cut off at the bottom of `bounds` if it reaches past it
 fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usize, cursor: bool) {
     let area = card.intersection(bounds);
+    let owned = app.owned(&app.comics[index].title.clone(), &app.comics[index].page_url.clone());
     let comic = &app.comics[index];
     let selected = app.selected_indices.contains(&index);
     // The color says where the cursor is, the double line what is selected
@@ -633,6 +671,10 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
         ]))
         .border_type(lines)
         .border_style(border);
+    let block = match owned {
+        Some(owned) => block.title_bottom(Line::from(owned_badge(owned.source)).right_aligned()),
+        None => block,
+    };
     f.render_widget(block, area);
 
     app.areas.add(area, Target::Result(index));
@@ -797,6 +839,7 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// Cover and details of one comic, over everything else
 fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
+    let owned = app.owned(&info.comic.title, &info.comic.page_url);
     let details = app.details.get(&info.comic.page_url);
     let url = info.comic.thumbnail_url.clone().or_else(|| details.and_then(|d| d.cover_url.clone()));
     let width = INFO_WIDTH.min(area.width);
@@ -808,6 +851,13 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let vine = app.vine_states.get(&info.comic.page_url).filter(|_| vine_on);
     let chosen = app.vine.chosen(&comicvine::parse_title(&info.comic.title)).is_some();
     let mut lines = info_lines(info, details, vine, chosen, text_width.into());
+    if let Some(owned) = owned {
+        let badge = owned_badge(owned.source);
+        let why = wrap(&format!("Owned {}: {}", badge.content, owned.reason), text_width.into());
+        // Under the title
+        let at = wrap(details.map_or(&info.comic.title, |d| &d.title), text_width.into()).len();
+        lines.splice(at..at, why.into_iter().map(|line| Line::styled(line, badge.style)));
+    }
     if app.config.comicvine_enabled && !vine_on {
         let why = "ComicVine is on but has no API key (Options, or COMICVINE_API_KEY)";
         lines.extend(wrap(why, text_width.into()).into_iter().map(Line::from));
@@ -1272,6 +1322,7 @@ const HELP: [HelpGroup; 7] = [
         ("Enter", "Download"),
         ("D", "Download to a folder"),
         ("i", "Info: ↑↓ scroll, Enter/D download"),
+        ("R", "Reload the Komga library"),
         ("m", "Match volume (Info, ComicVine on)"),
         ("x/Backspace", "Back to auto-match (in the matches)"),
     ]),

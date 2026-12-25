@@ -9,6 +9,8 @@ use crate::download::{
 use crate::filter;
 use crate::grid::{self, Step};
 use crate::history::{History, Metadata};
+use crate::komga;
+use crate::ownership::{Ledger, Library, Owned};
 use crate::overrides::Overrides;
 use crate::naming;
 use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineAnswer, VineState};
@@ -50,6 +52,10 @@ pub(crate) enum Message {
         result: Result<ComicDetails>,
     },
     /// What ComicVine said about the comic of a page
+    Komga {
+        id: u64,
+        result: Result<Library, String>,
+    },
     Vine {
         request: u64,
         url: String,
@@ -179,6 +185,8 @@ pub enum OptionItem {
     ComicVine,
     ComicVineKey,
     EmbedComicInfo,
+    KomgaUrl,
+    KomgaKey,
     RsyncDestination,
     RsyncAutoSync,
     RsyncDeleteLocal,
@@ -186,8 +194,8 @@ pub enum OptionItem {
 }
 
 impl OptionItem {
-    /// In the order shown: the search filters, downloads and organization, then display, experiments and rsync
-    pub const ALL: [OptionItem; 23] = [
+    /// In the order shown: the search filters, downloads and organization, then display, experiments, Komga and rsync
+    pub const ALL: [OptionItem; 25] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -207,6 +215,8 @@ impl OptionItem {
         Self::ComicVine,
         Self::ComicVineKey,
         Self::EmbedComicInfo,
+        Self::KomgaUrl,
+        Self::KomgaKey,
         Self::RsyncDestination,
         Self::RsyncAutoSync,
         Self::RsyncDeleteLocal,
@@ -240,6 +250,15 @@ impl OptionItem {
             Self::EmbedComicInfo => Some(&mut config.embed_comicinfo_xml),
             Self::RsyncAutoSync => Some(&mut config.rsync_auto_sync),
             Self::RsyncDeleteLocal => Some(&mut config.rsync_delete_local),
+            _ => None,
+        }
+    }
+
+    /// The setting behind a text field that may be unset
+    pub fn optional(self, config: &mut AppConfig) -> Option<&mut Option<String>> {
+        match self {
+            Self::KomgaUrl => Some(&mut config.komga_url),
+            Self::KomgaKey => Some(&mut config.komga_api_key),
             _ => None,
         }
     }
@@ -390,6 +409,17 @@ pub struct App {
     pub details: HashMap<String, ComicDetails>,
     pub(crate) fetching_details: HashSet<String>,
     pub vine: ComicVine,
+    /// The finished downloads, and the Komga books once listed
+    ledger: Ledger,
+    library: Library,
+    /// What `owned` found, by page URL
+    owned: HashMap<String, Option<Owned>>,
+    /// The URL and key of the last listing
+    komga_asked: Option<(String, String)>,
+    komga_task: Option<JoinHandle<()>>,
+    komga_id: u64,
+    /// Why there is no Komga listing
+    pub komga_note: Option<String>,
     /// ComicVine matches, by page URL
     pub vine_states: HashMap<String, VineState>,
 
@@ -482,6 +512,13 @@ impl App {
             fetching_details: HashSet::new(),
             vine: ComicVine::new(client.clone()),
             vine_states: HashMap::new(),
+            ledger: Ledger::default(),
+            library: Library::default(),
+            owned: HashMap::new(),
+            komga_asked: None,
+            komga_task: None,
+            komga_id: 0,
+            komga_note: None,
             active_tab: ActiveTab::Browse,
             active_modal: None,
             input_focus: InputFocus::Normal,
@@ -551,6 +588,49 @@ impl App {
         if let Err(e) = self.history.record(&self.downloads, cleared) {
             self.error_message = Some(format!("Cannot save the download history: {e}"));
         }
+        self.ledger = Ledger::new(&self.history.entries);
+        self.owned.clear();
+    }
+
+    /// Whether the comic of a post is already owned; Komga says before the history
+    pub fn owned(&mut self, title: &str, url: &str) -> Option<Owned> {
+        let find = || self.library.find(title).or_else(|| self.ledger.find(title, url));
+        self.owned.entry(url.to_string()).or_insert_with(find).clone()
+    }
+
+    /// List the Komga library anew, in the background
+    pub(crate) fn refresh_komga(&mut self) {
+        if let Some(task) = self.komga_task.take() {
+            task.abort();
+        }
+        self.komga_id += 1;
+        let settings = self.config.komga();
+        // A listing of another server, or of none, says nothing
+        if settings != self.komga_asked {
+            self.library = Library::default();
+            self.owned.clear();
+        }
+        self.komga_asked = settings.clone();
+        self.komga_note = None;
+        let Some((url, key)) = settings else { return };
+        let (id, sender) = (self.komga_id, self.sender.clone());
+        self.komga_task = Some(tokio::spawn(async move {
+            let result = komga::fetch(&url, &key).await;
+            // Fails only when the app is quitting
+            let _ = sender.send(Message::Komga { id, result });
+        }));
+    }
+
+    fn show_komga(&mut self, id: u64, result: Result<Library, String>) {
+        if id != self.komga_id {
+            return;
+        }
+        self.komga_task = None;
+        self.library = result.unwrap_or_else(|why| {
+            self.komga_note = Some(format!("{why}; badges show the history only"));
+            Library::default()
+        });
+        self.owned.clear();
     }
 
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -560,6 +640,7 @@ impl App {
         }
         // Latest, or the query given on the command line
         self.load_feed(self.active_feed.clone());
+        self.refresh_komga();
 
         let result = self.event_loop(terminal);
         self.shutdown().await;
@@ -909,6 +990,9 @@ impl App {
             KeyCode::Char('r') => {
                 self.config = AppConfig::default();
                 self.notice = Some("Defaults restored. Press s to save them.".into());
+                if self.config.komga() != self.komga_asked {
+                    self.refresh_komga();
+                }
             }
             KeyCode::Char('d') if item == OptionItem::Date => {
                 // Cycle date filter
@@ -960,8 +1044,10 @@ impl App {
             self.view_choice = None;
         } else if let Some(flag) = item.flag(&mut self.config) {
             *flag = !*flag;
-        } else if let Some(text) = item.text(&mut self.config) {
-            let text = text.clone();
+        } else if let Some(text) = match item.optional(&mut self.config) {
+            Some(value) => Some(value.clone().unwrap_or_default()),
+            None => item.text(&mut self.config).map(|t| t.clone()),
+        } {
             self.input_focus = InputFocus::OptionEdit(TextEdit { item, cursor: text.len(), text, error: None });
         }
     }
@@ -984,7 +1070,13 @@ impl App {
     /// Store the edited text. Returns false, and goes on editing, if it is no directory.
     fn commit_edit(&mut self) -> bool {
         let InputFocus::OptionEdit(edit) = &mut self.input_focus else { return true };
-        if let Some(value) = edit.item.text(&mut self.config) {
+        if let Some(value) = edit.item.optional(&mut self.config) {
+            let mut text = edit.text.trim();
+            if edit.item == OptionItem::KomgaUrl {
+                text = text.trim_end_matches('/');
+            }
+            *value = (!text.is_empty()).then(|| text.to_string());
+        } else if let Some(value) = edit.item.text(&mut self.config) {
             // Untouched text stays as written, with its "~"
             use OptionItem::{ComicVineKey, RsyncDestination, RsyncExtraArgs};
             if matches!(edit.item, ComicVineKey | RsyncDestination | RsyncExtraArgs) {
@@ -1006,6 +1098,9 @@ impl App {
             }
         }
         self.input_focus = InputFocus::Normal;
+        if self.config.komga() != self.komga_asked {
+            self.refresh_komga();
+        }
         true
     }
 
@@ -1068,6 +1163,13 @@ impl App {
                 }
             }
             KeyCode::Char('i') => self.open_info(selected(&self.results_state)),
+            KeyCode::Char('R') => {
+                if self.config.komga().is_none() {
+                    self.komga_note = Some("Set the Komga URL and API key in Options".into());
+                } else {
+                    self.refresh_komga();
+                }
+            }
             KeyCode::Enter if !self.comics.is_empty() => {
                 let comics = self.chosen_comics();
                 self.selected_indices.clear();
@@ -1379,6 +1481,7 @@ impl App {
             Message::Details { url, result } => self.show_details(url, result),
             Message::Vine { url, request, result } => self.show_vine(url, request, result),
             Message::Folders { id, folders } => self.show_folders(id, folders),
+            Message::Komga { id, result } => self.show_komga(id, result),
         }
     }
 
@@ -1587,6 +1690,9 @@ impl App {
             };
         }
         self.record_history(&[]);
+        if self.downloads.iter().any(|t| t.id == id && t.sync == SyncState::Synced) {
+            self.refresh_komga();
+        }
     }
 
     /// Stop background tasks, giving downloads time to remove their partial files
@@ -2736,5 +2842,60 @@ mod tests {
         assert!(a.downloads[0].options.config.auto_unzip);
         a.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn screen_at(app: &mut App, width: u16) -> String {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[tokio::test]
+    async fn owned_comics_are_badged_in_every_view_and_the_key_is_masked() {
+        let (url, _) = komga::tests::mock("200 OK").await;
+        let mut app = App::new(Args::parse_from(["x"]), None).unwrap();
+        app.config.komga_url = Some(url);
+        app.config.komga_api_key = Some("secretkey1234".into());
+        let comic = |title: &str, url: &str| ComicResult { title: title.into(), page_url: url.into(), thumbnail_url: None };
+        app.comics = vec![comic("Saga #60 (2022)", "a"), comic("Venom #1 (2018)", "b"), comic("Nova #1 (2020)", "c")];
+        app.ledger = Ledger::new(&[crate::history::Entry {
+            url: "b".into(),
+            state: crate::history::State::Finished,
+            ..Default::default()
+        }]);
+        app.selected_indices = vec![0, 1];
+        app.refresh_komga();
+        let answer = app.messages.recv().await.unwrap();
+        app.handle_message(answer);
+
+        for view in [ViewMode::List, ViewMode::Grid, ViewMode::Scroll] {
+            app.view_choice = Some(view);
+            let shown = screen_at(&mut app, 100);
+            assert!(shown.contains("[Komga]") && shown.contains("[Local]"), "{view:?}: {shown}");
+            let mark = if view == ViewMode::List { "[✓]" } else { "✓ SELECTED" };
+            assert!(shown.contains(mark), "{view:?}");
+        }
+        app.open_info(0);
+        assert!(screen_at(&mut app, 100).contains("Owned [Komga]: Saga (2012) #60"));
+        app.close_modal();
+
+        app.switch_tab(ActiveTab::Options);
+        app.options_cursor = OptionItem::ALL.iter().position(|i| *i == OptionItem::KomgaKey).unwrap();
+        let shown = screen_at(&mut app, 100);
+        assert!(shown.contains("••••1234") && !shown.contains("secretkey"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_komga_leaves_the_history_badges() {
+        let (url, _) = komga::tests::mock("401 No").await;
+        let mut app = App::new(Args::parse_from(["x"]), None).unwrap();
+        app.config.komga_url = Some(url);
+        app.config.komga_api_key = Some("secretkey1234".into());
+        app.refresh_komga();
+        let answer = app.messages.recv().await.unwrap();
+        app.handle_message(answer);
+        assert!(app.error_message.is_none() && app.komga_note.as_ref().unwrap().contains("refused"));
+        let shown = screen_at(&mut app, 100);
+        assert!(shown.contains("refused") && !shown.contains("secretkey"));
     }
 }
