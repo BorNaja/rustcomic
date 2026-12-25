@@ -1,0 +1,71 @@
+name: Release
+
+# A manual run builds and uploads the archives, and publishes nothing
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-26
+          - target: x86_64-apple-darwin
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      # For the C and assembly of `ring`, the TLS crypto
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET"
+      # The Intel binary would need Rosetta on this runner
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: target/"$TARGET"/release/rustcomic --version
+      - name: Package
+        run: |
+          # A branch name may hold slashes
+          name="rustcomic-${GITHUB_REF_NAME//\//-}-$TARGET"
+          mkdir staging
+          cp "target/$TARGET/release/rustcomic" README.md LICENSE staging/
+          tar -C staging -czf "$name.tar.gz" rustcomic README.md LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: rustcomic-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum rustcomic-*.tar.gz > SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" rustcomic-*.tar.gz SHA256SUMS.txt --generate-notes --verify-tag

@@ -21,6 +21,25 @@ Interrupted downloads are not resumed: the partial file is removed.
 
 ## Installation
 
+### Prebuilt binaries
+
+Each [release](https://github.com/BorNaja/RustComic/releases) has an archive for Linux (x86_64 and aarch64, statically linked) and macOS (Apple silicon and Intel), with checksums in `SHA256SUMS.txt`. Unpack the one for your system and run `./rustcomic`.
+
+| System | Archive ends in |
+|--------|-----------------|
+| Linux x86_64 | `x86_64-unknown-linux-musl.tar.gz` |
+| Linux aarch64 | `aarch64-unknown-linux-musl.tar.gz` |
+| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
+
+The macOS binaries are not signed, so Gatekeeper blocks a downloaded one. To allow it:
+
+```bash
+xattr -d com.apple.quarantine ./rustcomic
+```
+
+### From source
+
 Requires Rust 1.89 or newer. See [INSTALL.md](INSTALL.md) for distro-specific commands to install Rust and the build tools.
 
 ```bash
