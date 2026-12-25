@@ -1,6 +1,6 @@
 # Installing Rust and build tools
 
-rustcomic needs Rust 1.89 or newer, a C compiler and `git`.
+rustcomic needs Rust 1.91 or newer, a C compiler and `git`.
 
 Arch Linux:
 

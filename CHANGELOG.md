@@ -4,15 +4,37 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ## [Unreleased]
 
-### Changes
+## [0.5.0] - 2026-12-26
 
-- **Notifications:** when the queue or each download is done, after its sync (on by default)
+### Added
+
+- **ComicVine volume picker:** press `m` in the Info pane to choose among up to five volumes; the choice is kept in `comicvine_overrides.json`
+- **Already owned badges:** `[Komga]` for books in your Komga library, `[Local]` for finished downloads. Uses the `POST .../list` endpoints of Komga 1.19+, with `GET` for older servers
+- **Archive verification:** every downloaded `.cbz` is checked page by page before it is tagged or synced
+- **Junk stripping:** `__MACOSX`, `Thumbs.db`, `.DS_Store`, `desktop.ini`, `._*` and empty non-image files are removed from `.cbz` files
+- **Image optimization:** scale down and re-encode pages as JPEG or WebP (off by default)
 - **Page Peek:** `p` on a completed download shows its pages in the terminal
-- **Archive verification:** every downloaded `.cbz` is decoded page by page; a corrupt one fails and is not synced
-- **Junk stripping:** `__MACOSX`, `Thumbs.db`, `.DS_Store`, `desktop.ini` and empty files are removed
-- **Image optimization:** optional scaling and JPEG or WebP re-encoding (off by default)
-- **No more overwrites:** a file whose name is taken is skipped if identical, else numbered ` (2)`
-- **Komga:** uses the `POST ./list` endpoints of Komga 1.19+, with `GET` for older servers
+- **Notifications:** when the queue, or each download, is done, after its sync; through `notify-send`, `osascript` or the terminal
+
+### Changed
+
+- A corrupt `.cbz` now fails like a broken mirror, and is never synced
+- The status `Extracting...` is now `Processing...`, and also covers verification and optimization
+- Building from source needs Rust 1.91 or newer
+
+### Fixed
+
+- A file with a taken name no longer overwrites it: it is skipped if identical, else numbered ` (2)`
+- A `.zip` of pages holding `Thumbs.db` or `desktop.ini` becomes a `.cbz` instead of being unpacked
+- The documented minimum Rust version, 1.89, could not build 0.4.0
+
+### Upgrading from 0.4.0
+
+- **Verify archives** and **Strip junk files** are on. A damaged book, or a RAR named `.cbz`, now fails its download; turn verification off to keep such files.
+- **Notifications** are on. Turn them off in Options if unwanted.
+- Downloading a comic again no longer replaces the file: a different one is saved beside it.
+
+[Full diff](https://github.com/BorNaja/RustComic/compare/v0.4.0...v0.5.0)
 
 ## [0.4.0] - 2026-12-26
 

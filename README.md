@@ -2,7 +2,7 @@
 
 A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and download comics. Written in Rust, after the original [Python version](https://github.com/UlucKaymak/getcomics-downloader); the Linux release binaries are statically linked.
 
-**New in v0.4.0:** parallel downloads, resume after restart, `rsync` push, `Title (Year)` series folders and multi-select markers. See the [changelog](CHANGELOG.md).
+**New in v0.5.0:** archive verification, Page Peek, download notifications, `[Komga]`/`[Local]` owned badges, a ComicVine volume picker and optional image optimization. See the [changelog](CHANGELOG.md).
 
 ## Features
 
@@ -15,6 +15,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 ### Organize
 
 - **Series folders:** `Void Rivals (2023)/`, named from ComicVine and filled into the `D` prompt ([series folders](#series-folders); experimental, needs a free API key)
+- **Volume picker:** press `m` in the Info pane to correct a ComicVine match; the choice is remembered ([ComicVine](#comicvine-experimental))
 - **`ComicInfo.xml`:** optionally embedded in downloaded `.cbz` files, also through ComicVine
 - **Archives:** unpacks `.zip` packs, optionally repacks `.cbr` as `.cbz`, and cleans up file names
 - **Verification:** strips junk files and decodes every page before a `.cbz` is tagged or synced ([archive verification](#archive-verification))
@@ -31,6 +32,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 
 - **Latest, Marvel, DC, Image and Indie** on keys `1`-`5`, plus search
 - **Cover grid, list or endless scroll,** with covers cached on disk
+- **Already owned:** `[Komga]` and `[Local]` badges on comics you have ([already owned](#already-owned))
 - **Multi-select:** `[✓]` and `✓ SELECTED` badges and an `N selected` counter
 - **Info pane** (`i`) with synopsis, size, contents and mirrors
 - **Keyboard and mouse** control, with filters and settings saved as defaults
@@ -64,7 +66,7 @@ xattr -d com.apple.quarantine ./rustcomic
 
 ### From source
 
-Requires Rust 1.89 or newer. See [INSTALL.md](INSTALL.md) for distro-specific commands to install Rust and the build tools.
+Requires Rust 1.91 or newer. See [INSTALL.md](INSTALL.md) for distro-specific commands to install Rust and the build tools.
 
 ```bash
 git clone https://github.com/BorNaja/RustComic
@@ -126,7 +128,7 @@ komga_url = "http://nas:25600"
 komga_api_key = "your-key"
 ```
 
-The key is sent in the `X-API-Key` header, shown as `••••abcd`, and never part of an error message. Over plain `http` it is not encrypted. Redirects are not followed, so give the server's final address.
+The listing uses the `POST .../list` endpoints of Komga 1.19 and newer, and the older `GET` ones where a server lacks them. The key is sent in the `X-API-Key` header, shown as `••••abcd`, and never part of an error message. Over plain `http` it is not encrypted. Redirects are not followed, so give the server's final address.
 
 The library is listed in the background at startup, after each successful rsync, when the settings change, and on `R` in Browse. Komga has to scan new files before a listing shows them. If it cannot be reached or refuses the key, the results title says so and only `[Local]` badges show.
 
@@ -198,6 +200,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | ComicVine metadata | off | Experimental, see above |
 | ComicVine API key | empty | Blank uses `COMICVINE_API_KEY` |
 | Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
+| Komga: Server URL, Komga API key | empty | Mark comics that are in this library; see [Already owned](#already-owned) |
 | Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 | Grid results | 12 | Results per grid page, and per batch added by Scroll (6 to 96, `+`/`-`) |
 | List results | 24 | Results per list page (6 to 96, `+`/`-`) |
@@ -291,7 +294,7 @@ Every `.cbz` a download produces, also each one of a pack, is checked before `Co
 1. **Strip junk files** removes `__MACOSX/`, `Thumbs.db`, `.DS_Store`, `desktop.ini`, `._*` files and empty files that are not images. Pages and `ComicInfo.xml` are never removed.
 2. **Verify archives** requires that the file opens as a zip, holds at least one image, and that every JPEG, PNG, WebP, GIF and BMP page passes its checksum and decodes to the end. AVIF, JPEG XL and TIFF pages count as images and are checksummed, but not decoded.
 
-A download that fails is removed and the next mirror is tried. If none works, it shows as `Failed` with the file and page at fault (with browser links to try, as `Links saved`), and nothing of it is synced. One bad book fails its whole pack. A RAR under a `.cbz` name fails too: turn **Verify archives** off to keep such a file.
+A download that fails is removed and the next mirror is tried. If none works, it shows as `Failed` with the file and page at fault (with browser links to try, as `Saved Links`), and nothing of it is synced. One bad book fails its whole pack. A RAR under a `.cbz` name fails too: turn **Verify archives** off to keep such a file.
 
 `.cbr`, `.pdf` and `.zip` files that are kept as they are get no check.
 
@@ -423,6 +426,8 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `Enter` / `D` | Download / download to a folder |
 | | `m` | Match the ComicVine volume |
 | | `i` / `Esc` | Close |
+| Volume matches | `↑`/`k` `↓`/`j`, `Enter` | Move, save the choice |
+| | `x`/`Backspace`, `Esc` | Back to auto-matching, close |
 | Downloads | `↑`/`k` `↓`/`j` | Move |
 | | `c` | Cancel download or unpacking |
 | | `d` | Clear finished downloads |
