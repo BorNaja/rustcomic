@@ -162,6 +162,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | `Space`, `Enter`, click | Flip a checkbox |
 | `Enter`, click | Edit a directory |
 | `←`, `→`, `Home`, `End`, `Backspace`, click | Move and delete while editing |
+| Readline shortcuts | See [Keyboard navigation](#keyboard-navigation) |
 | `Enter` / `Esc` | Apply or cancel the edit. A click elsewhere applies it, if it is valid |
 | `s` | Save the current settings as defaults |
 | `r` | Restore the built-in defaults; the file changes only on the next save |
@@ -257,6 +258,18 @@ Covers are drawn with the best method the terminal supports, detected at startup
 ### Keyboard navigation
 
 While typing a search or a setting, only `Enter`, `Esc`, `Ctrl+C` and the editing keys act. While a popup is open, only its own keys do.
+
+The editing keys work alike in the search bar, the download-folder prompt and text settings. A word ends at a space or `/`.
+
+| Key while typing | Action |
+|------------------|--------|
+| `←` `→` | Move by a character |
+| `Home`/`Ctrl+A`, `End`/`Ctrl+E` | Start, end of line |
+| `Ctrl+←`/`Alt+B`, `Ctrl+→`/`Alt+F` | Previous, next word |
+| `Backspace`, `Delete` | Delete a character back, forward |
+| `Ctrl+W`, `Ctrl+Backspace`, `Alt+Backspace`, `Ctrl+H` | Delete the previous word |
+| `Alt+D`, `Ctrl+Delete` | Delete the next word |
+| `Ctrl+U`, `Ctrl+K` | Delete to start, end of line |
 
 | Where | Key | Action |
 |-------|-----|--------|

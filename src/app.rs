@@ -8,6 +8,7 @@ use crate::download::{
 use crate::filter;
 use crate::grid::{self, Step};
 use crate::info::{FolderPrompt, InfoPane, VineAnswer, VineState};
+use crate::input::edit_text;
 use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
 use crate::Args;
 use crate::ui;
@@ -526,11 +527,11 @@ impl App {
             return;
         }
         if self.active_modal.is_some() {
-            return self.handle_modal(key.code);
+            return self.handle_modal(key);
         }
         match self.input_focus {
-            InputFocus::BrowseSearch => return self.handle_search(key.code),
-            InputFocus::OptionEdit(_) => return self.handle_edit(key.code),
+            InputFocus::BrowseSearch => return self.handle_search(key),
+            InputFocus::OptionEdit(_) => return self.handle_edit(key),
             InputFocus::Normal => {}
         }
         match key.code {
@@ -551,10 +552,11 @@ impl App {
         }
     }
 
-    fn handle_modal(&mut self, code: KeyCode) {
+    fn handle_modal(&mut self, key: KeyEvent) {
+        let code = key.code;
         match &mut self.active_modal {
             Some(Modal::Info(_)) => self.handle_info(code),
-            Some(Modal::Folder(_)) => self.handle_folder(code),
+            Some(Modal::Folder(_)) => self.handle_folder(key),
             Some(Modal::Help { scroll } | Modal::Mirrors { scroll }) => match code {
                 // The draw keeps this within the text
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
@@ -772,8 +774,8 @@ impl App {
     }
 
     /// Keys of the focused search bar
-    fn handle_search(&mut self, code: KeyCode) {
-        match code {
+    fn handle_search(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Esc => self.blur_search(),
             KeyCode::Enter => {
                 if self.search_query.is_empty() {
@@ -783,7 +785,7 @@ impl App {
                     self.load_feed(FeedSource::Search(self.search_query.clone()));
                 }
             }
-            code => edit_text(&mut self.search_query, &mut self.search_cursor, code),
+            _ => edit_text(&mut self.search_query, &mut self.search_cursor, key),
         }
     }
 
@@ -859,15 +861,15 @@ impl App {
         }
     }
 
-    fn handle_edit(&mut self, code: KeyCode) {
-        match code {
+    fn handle_edit(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Enter => {
                 self.commit_edit();
             }
             KeyCode::Esc => self.input_focus = InputFocus::Normal,
-            code => {
+            _ => {
                 if let InputFocus::OptionEdit(edit) = &mut self.input_focus {
-                    edit_text(&mut edit.text, &mut edit.cursor, code);
+                    edit_text(&mut edit.text, &mut edit.cursor, key);
                     edit.error = None;
                 }
             }
@@ -1382,27 +1384,6 @@ pub(crate) fn directory(text: &str, may_be_empty: bool) -> Result<String, String
         return Err(format!("Not a directory: {}", config::short(&path)));
     }
     Ok(path.to_string_lossy().into_owned())
-}
-
-/// The keys of a one-line text input; `cursor` stays between characters
-pub(crate) fn edit_text(text: &mut String, cursor: &mut usize, code: KeyCode) {
-    let before = text[..*cursor].chars().next_back().map_or(0, char::len_utf8);
-    let after = text[*cursor..].chars().next().map_or(0, char::len_utf8);
-    match code {
-        KeyCode::Backspace if before > 0 => {
-            *cursor -= before;
-            text.remove(*cursor);
-        }
-        KeyCode::Left => *cursor -= before,
-        KeyCode::Right => *cursor += after,
-        KeyCode::Home => *cursor = 0,
-        KeyCode::End => *cursor = text.len(),
-        KeyCode::Char(c) => {
-            text.insert(*cursor, c);
-            *cursor += c.len_utf8();
-        }
-        _ => {}
-    }
 }
 
 /// Byte offset of the character shown at `column` of `text`, or its end

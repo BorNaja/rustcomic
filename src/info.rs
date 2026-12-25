@@ -1,10 +1,11 @@
 //! The Info pane: details of one comic, fetched when asked for.
 
-use crate::app::{directory, edit_text, App, Message, Modal};
+use crate::app::{directory, App, Message, Modal};
+use crate::input::edit_text;
 use crate::comicvine::{self, ComicVineMatch, MergedMetadata};
 use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent};
 
 /// A folder being typed for one download
 pub struct FolderPrompt {
@@ -188,9 +189,9 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_folder(&mut self, code: KeyCode) {
+    pub(crate) fn handle_folder(&mut self, key: KeyEvent) {
         let Some(Modal::Folder(prompt)) = &mut self.active_modal else { return };
-        match code {
+        match key.code {
             KeyCode::Esc => self.close_modal(),
             KeyCode::Enter => match directory(&prompt.text, false) {
                 Ok(dir) => {
@@ -204,8 +205,8 @@ impl App {
                 }
                 Err(why) => prompt.error = Some(why),
             },
-            code => {
-                edit_text(&mut prompt.text, &mut prompt.cursor, code);
+            _ => {
+                edit_text(&mut prompt.text, &mut prompt.cursor, key);
                 prompt.error = None;
             }
         }
@@ -218,7 +219,7 @@ mod tests {
     use crate::app::{Load, Target};
     use crate::scraper::{Batch, FeedSource};
     use clap::Parser;
-    use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{backend::TestBackend, Terminal};
 
     fn fresh() -> Load {

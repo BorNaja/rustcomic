@@ -1085,7 +1085,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
 
 type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
 
-const HELP: [HelpGroup; 6] = [
+const HELP: [HelpGroup; 7] = [
     ("Everywhere", &[
         ("Tab/Shift+Tab", "Next / previous tab"),
         ("Esc", "Close popup, stop typing, leave search,"),
@@ -1093,6 +1093,13 @@ const HELP: [HelpGroup; 6] = [
         ("?", "Show or close this help"),
         ("q", "Quit"),
         ("Ctrl+C", "Quit, also while typing"),
+    ]),
+    ("Typing", &[
+        ("←/→", "Move; with Ctrl, or Alt+B/F, by word"),
+        ("Ctrl+A/E", "Start / end of line, as Home / End"),
+        ("Ctrl+W", "Delete word back, as Ctrl/Alt+Backspace"),
+        ("Alt+D", "Delete word forward, as Ctrl+Delete"),
+        ("Ctrl+U/K", "Delete to start / end of line"),
     ]),
     ("Browse", &[
         ("↑/k ↓/j", "Move up / down"),
@@ -1137,9 +1144,9 @@ const HELP: [HelpGroup; 6] = [
 /// The shortcuts, those of the current tab first
 fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
     let current = match app.active_tab {
-        ActiveTab::Browse => 1,
-        ActiveTab::Downloads => 2,
-        ActiveTab::Options => 4,
+        ActiveTab::Browse => 2,
+        ActiveTab::Downloads => 3,
+        ActiveTab::Options => 5,
     };
     let mut order: Vec<usize> = (0..HELP.len()).collect();
     order.sort_by_key(|&i| i != current);
