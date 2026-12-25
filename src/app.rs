@@ -1657,6 +1657,52 @@ mod tests {
     }
 
     #[test]
+    fn resizing_changes_the_columns_and_what_follows_them() {
+        let mut a = app(&[]);
+        a.view_choice = Some(ViewMode::Grid);
+        a.config.grid_results = 60;
+        show(&mut a, q(), 1, comics(&["T"; 60]));
+        // Cards on the first row, after checking that all of them are on screen
+        let first_row = |a: &App, width: u16, height: u16| {
+            let cards: Vec<Rect> = a
+                .areas
+                .targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::Result(_)))
+                .map(|(area, _)| *area)
+                .collect();
+            assert!(cards.iter().all(|c| c.right() < width && c.bottom() < height && c.width >= 24));
+            cards.iter().filter(|c| c.y == cards[0].y).count()
+        };
+        for (width, height, columns) in [(80, 24, 3), (242, 60, 10), (50, 30, 2), (80, 24, 3)] {
+            draw(&mut a, width, height);
+            assert_eq!((a.grid_columns, first_row(&a, width, height)), (columns, columns));
+            // The cursor is on screen at the new size, and moves by the new rows
+            place(&a, Target::Result(cursor(&a)));
+            let from = cursor(&a);
+            keys(&mut a, &[KeyCode::Char('j')]);
+            assert_eq!(cursor(&a), from + columns);
+            keys(&mut a, &[KeyCode::Char('l')]);
+            assert_eq!(cursor(&a), from + columns + 1);
+            keys(&mut a, &[KeyCode::Char('h')]);
+            // A click on the card under the cursor finds it again
+            draw(&mut a, width, height);
+            let at = cursor(&a);
+            a.results_state.select(Some(0));
+            click(&mut a, Target::Result(at));
+            assert_eq!(cursor(&a), from + columns);
+        }
+        // Shrinking with the cursor at the end scrolls it back into view
+        a.results_state.select(Some(59));
+        draw(&mut a, 242, 60);
+        draw(&mut a, 80, 24);
+        place(&a, Target::Result(59));
+        assert_eq!(a.grid_scroll_row, 19);
+        // The setting counts results, not columns
+        assert_eq!(a.comics.len(), 60);
+    }
+
+    #[test]
     fn wheel_scrolls_within_bounds() {
         // Four rows of three cards, the last with one card; then a short list
         for (count, width, height, down) in [(10, 80, 40, vec![3, 6, 9, 9, 9]), (9, 60, 14, vec![1, 2, 3, 4, 5, 6, 7, 8, 8])] {

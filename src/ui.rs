@@ -515,6 +515,8 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
     app.grid_scroll_row = grid::scroll(app.grid_scroll_row, cursor / columns, rows, visible_rows);
 
     let card_width = area.width / columns as u16;
+    // What does not divide evenly goes to both sides
+    let margin = (area.width - card_width * columns as u16) / 2;
     let first = app.grid_scroll_row * columns;
     let visible = first..app.comics.len().min(first + visible_rows * columns);
     // The next row peeks into the room left under the whole ones
@@ -524,7 +526,7 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
     app.covers.trim(&on_screen);
     for (position, index) in visible.enumerate() {
         let card = Rect {
-            x: area.x + (position % columns) as u16 * card_width,
+            x: area.x + margin + (position % columns) as u16 * card_width,
             y: area.y + (position / columns) as u16 * card_height,
             width: card_width,
             height: card_height,

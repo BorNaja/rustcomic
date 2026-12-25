@@ -190,6 +190,8 @@ Only `.zip` files are unpacked, never `.cbz`. A single folder around everything 
 
 Results open in the view set by **Results view** in Options. The default, Auto, is a grid of covers when the terminal is at least 80 columns wide, and a list otherwise. Press `v`, or click `[v] List | Grid | Scroll`, to switch at any time; your choice then stays until you quit or change the setting. The list is the compact view and never loads covers.
 
+The grid has as many columns as fit cards of at least 24 cells, and draws as many rows as the height holds, the last one cut off. Both follow the terminal when it is resized. The result counts above set how many comics a page holds, not its shape, so a small count on a large terminal leaves room empty.
+
 Scroll is the grid with all results in it: moving down near the end adds the next batch below, until there are no more. It starts at the first result. Next and previous page are not used there.
 
 A page holds **Grid results** or **List results** comics, whatever size getcomics.org's own pages are: several are fetched when needed, and kept until the feed is loaded again. Changing view shows the page with the comic under the cursor; selected comics outside that page are dropped. One request stops after 12 pages of getcomics.org, so strict filters can leave a page short; `n` searches on. In the grid, the next row shows cut off where there is room; Sixel and iTerm2 draw no cover in a cut row.

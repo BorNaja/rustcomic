@@ -1,7 +1,7 @@
 //! Cursor and scroll arithmetic of the cover grid
 
+/// Wide enough for a 14 line cover and its title; wider terminals get more cards
 const MIN_CARD_WIDTH: u16 = 24;
-const MAX_COLUMNS: u16 = 5;
 
 pub enum Step {
     Left,
@@ -11,7 +11,7 @@ pub enum Step {
 }
 
 pub fn columns(width: u16) -> usize {
-    (width / MIN_CARD_WIDTH).clamp(1, MAX_COLUMNS).into()
+    (width / MIN_CARD_WIDTH).max(1).into()
 }
 
 /// Where the cursor goes from `cursor` in a grid of `len` items
@@ -39,7 +39,8 @@ mod tests {
 
     #[test]
     fn columns_follow_width() {
-        for (width, expected) in [(0, 1), (23, 1), (48, 2), (78, 3), (120, 5), (u16::MAX, 5)] {
+        // 78 is the inside of an 80 column terminal
+        for (width, expected) in [(0, 1), (23, 1), (47, 1), (48, 2), (78, 3), (118, 4), (198, 8), (318, 13)] {
             assert_eq!(columns(width), expected, "{width}");
         }
     }
