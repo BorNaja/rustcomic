@@ -343,6 +343,10 @@ While drawing, `ui.rs` records the screen area of everything clickable. `app.rs`
 | CLI | `clap` | Argument parsing |
 | Errors | `anyhow` | Error handling |
 
+## AI disclosure
+
+RustComic is designed, programmed, reviewed and tested by its developer, with AI tools assisting in part of the development. Changes are verified against the test suite (`cargo test`) and CI.
+
 ## License
 
 GPL v2. See [LICENSE](LICENSE).
