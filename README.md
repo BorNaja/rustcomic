@@ -19,6 +19,14 @@ A terminal UI for searching and downloading comics from [getcomics.org](https://
 
 Interrupted downloads are not resumed: the partial file is removed.
 
+## Terminal support
+
+Covers are drawn with the best method the terminal supports:
+
+- **Recommended, Kitty graphics protocol:** Kitty or Ghostty. Sharp covers, and a popup cuts cleanly around them.
+- **Also supported, Sixel or iTerm2:** iTerm2, WezTerm, foot or Konsole. Sharp covers; background covers are cleared while a popup is open.
+- **Fallback, Unicode half blocks:** any truecolor terminal, such as Alacritty, `st` or GNOME Terminal. Works out of the box, with lower-resolution covers.
+
 ## Installation
 
 ### Prebuilt binaries
