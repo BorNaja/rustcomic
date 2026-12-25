@@ -1,5 +1,6 @@
 //! Settings of the Options screen, and the file that keeps them between sessions.
 
+use crate::app::ViewMode;
 use crate::Args;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub struct AppConfig {
     pub date: Option<u32>,
     pub min: Option<u32>,
     pub max: Option<u32>,
+    /// The view that results open in; without one, the terminal width decides
+    pub view: Option<ViewMode>,
 }
 
 impl Default for AppConfig {
@@ -38,6 +41,7 @@ impl Default for AppConfig {
             date: None,
             min: None,
             max: None,
+            view: None,
         }
     }
 }
@@ -160,6 +164,7 @@ mod tests {
             date: Some(2020),
             min: Some(2),
             max: None,
+            view: Some(ViewMode::Scroll),
         }
     }
 

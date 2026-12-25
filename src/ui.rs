@@ -271,6 +271,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
         let heading = match item {
             OptionItem::Date => Some("Search Filters"),
             OptionItem::OutputDir => Some("Downloads & Organization"),
+            OptionItem::DefaultView => Some("Display"),
             _ => None,
         };
         if let Some(heading) = heading {
@@ -334,6 +335,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::GroupBySeries => "Group by series",
         OptionItem::UseLocalStaging => "Local staging",
         OptionItem::StagingDir => "Staging directory",
+        OptionItem::DefaultView => "Results view",
     };
     let dim = Style::default().fg(Color::DarkGray);
 
@@ -360,6 +362,12 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::Date => Span::raw(number(app.config.date)),
         OptionItem::Min => Span::raw(number(app.config.min)),
         OptionItem::Max => Span::raw(number(app.config.max)),
+        OptionItem::DefaultView => Span::raw(match app.config.view {
+            None => "Auto",
+            Some(ViewMode::List) => "List",
+            Some(ViewMode::Grid) => "Grid",
+            Some(ViewMode::Scroll) => "Scroll",
+        }),
         _ => match item.text(&mut app.config) {
             Some(text) if !text.is_empty() => Span::raw(text.clone()),
             _ => Span::styled("(system temp)", dim),
@@ -386,6 +394,7 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         },
         OptionItem::GroupBySeries => "Save to <output>/<series>/ instead of <output>/<file name>/.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
+        OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
         OptionItem::StagingDir => {
             let off = if app.config.use_local_staging { "" } else { " (local staging is off)" };
             let blank = if app.config.staging_dir.trim().is_empty() { "Blank uses " } else { "Work goes into " };
@@ -396,7 +405,7 @@ fn option_hint(app: &App, item: OptionItem) -> String {
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     let [buttons_area, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    app.view_mode = app.view_choice.unwrap_or(if f.area().width >= MIN_GRID_WIDTH {
+    app.view_mode = app.wanted_view().unwrap_or(if f.area().width >= MIN_GRID_WIDTH {
         ViewMode::Grid
     } else {
         ViewMode::List

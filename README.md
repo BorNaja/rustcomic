@@ -44,7 +44,7 @@ Opens the terminal UI.
 rustcomic --query "batman"
 
 # Only comics from 2023 or later
-rustcomic --query "spiderman" --date 2023
+rustcomic --query "spider-man" --date 2023
 
 # Only issues 5 to 10
 rustcomic --query "xmen" --min 5 --max 10
@@ -78,6 +78,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Group by series | off | Save to `<output>/<series>/`, the series taken from the title, instead of `<output>/<file name>/` |
 | Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory |
 | Staging directory | empty | Blank uses `$XDG_CACHE_HOME/rustcomic/staging`, or `~/.cache/rustcomic/staging` |
+| Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 
 | Key or mouse | Action |
 |--------------|--------|
@@ -139,7 +140,7 @@ Only `.zip` files are unpacked, never `.cbz`. A single folder around everything 
 
 ### Results views
 
-Results start as a grid of covers when the terminal is at least 80 columns wide, and as a list otherwise. Press `v`, or click `[v] List | Grid | Scroll`, to switch at any time; your choice then stays until you quit. The list is the compact view and never loads covers.
+Results open in the view set by **Results view** in Options. The default, Auto, is a grid of covers when the terminal is at least 80 columns wide, and a list otherwise. Press `v`, or click `[v] List | Grid | Scroll`, to switch at any time; your choice then stays until you quit or change the setting. The list is the compact view and never loads covers.
 
 Scroll is the grid with all results in it: moving down near the end adds the next page below, until there are no more. It starts at page 1, so switching to it from a later page loads page 1 again and clears the selection. Next and previous page are not used there.
 

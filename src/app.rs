@@ -14,6 +14,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use ratatui::{
     layout::{Position, Rect},
     widgets::ListState,
@@ -64,7 +65,8 @@ pub enum Screen {
 }
 
 /// How the results are shown
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ViewMode {
     List,
     Grid,
@@ -85,11 +87,12 @@ pub enum OptionItem {
     GroupBySeries,
     UseLocalStaging,
     StagingDir,
+    DefaultView,
 }
 
 impl OptionItem {
-    /// In the order shown: the search filters, then downloads and organization
-    pub const ALL: [OptionItem; 10] = [
+    /// In the order shown: the search filters, downloads and organization, then display
+    pub const ALL: [OptionItem; 11] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -100,6 +103,7 @@ impl OptionItem {
         Self::GroupBySeries,
         Self::UseLocalStaging,
         Self::StagingDir,
+        Self::DefaultView,
     ];
 
     /// The setting behind a checkbox
@@ -188,7 +192,7 @@ pub struct App {
     pub selected_indices: Vec<usize>,
     /// The cursor of both views, and the scroll offset of the list
     pub results_state: ListState,
-    /// The view the user switched to; without one, the terminal width decides
+    /// The view the user switched to with `v`, over the one in the settings
     pub view_choice: Option<ViewMode>,
     /// The view and grid layout last drawn
     pub view_mode: ViewMode,
@@ -513,6 +517,19 @@ impl App {
         // Its result would switch the screen again
         self.cancel_search();
         self.previous_screen = std::mem::replace(&mut self.screen, screen);
+        self.fill_scroll();
+    }
+
+    /// The view asked for; without one, the terminal width decides
+    pub fn wanted_view(&self) -> Option<ViewMode> {
+        self.view_choice.or(self.config.view)
+    }
+
+    /// All results start at the first page: load it if Scroll is showing a later one
+    fn fill_scroll(&mut self) {
+        if self.screen == Screen::Results && self.wanted_view() == Some(ViewMode::Scroll) && self.first_page > 1 {
+            self.load_page(self.results_query.clone(), 1);
+        }
     }
 
     fn toggle_selected(&mut self, index: usize) {
@@ -591,6 +608,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('b') => {
                 self.screen = self.previous_screen.clone();
+                self.fill_scroll();
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.options_cursor = self.options_cursor.saturating_sub(1);
@@ -632,7 +650,16 @@ impl App {
     /// Flip the checkbox at the cursor, or start editing its text field
     fn activate_option(&mut self) {
         let item = OptionItem::ALL[self.options_cursor];
-        if let Some(flag) = item.flag(&mut self.config) {
+        if item == OptionItem::DefaultView {
+            self.config.view = match self.config.view {
+                None => Some(ViewMode::List),
+                Some(ViewMode::List) => Some(ViewMode::Grid),
+                Some(ViewMode::Grid) => Some(ViewMode::Scroll),
+                Some(ViewMode::Scroll) => None,
+            };
+            // The new setting shows right away, not the view last switched to
+            self.view_choice = None;
+        } else if let Some(flag) = item.flag(&mut self.config) {
             *flag = !*flag;
         } else if let Some(text) = item.text(&mut self.config) {
             let text = text.clone();
@@ -727,9 +754,8 @@ impl App {
                 if self.view_mode == ViewMode::Scroll {
                     // A page on its way would replace the list instead of adding to it
                     self.cancel_search();
-                } else if next == ViewMode::Scroll && self.first_page > 1 {
-                    // All results start at the first page
-                    self.load_page(self.results_query.clone(), 1);
+                } else {
+                    self.fill_scroll();
                 }
             }
             KeyCode::Char(' ') => {
@@ -900,7 +926,7 @@ impl App {
         };
         self.current_page = page;
         // Added below what is shown: cursor, selection and screen stay
-        if next && self.view_choice == Some(ViewMode::Scroll) {
+        if next && self.wanted_view() == Some(ViewMode::Scroll) {
             self.comics.extend(found);
             return;
         }
@@ -1170,6 +1196,29 @@ mod tests {
         click(&mut a, Target::Key(KeyCode::Char('v')));
         draw(&mut a, 200, 40);
         assert_eq!(a.view_mode, ViewMode::List);
+    }
+
+    #[tokio::test]
+    async fn default_view_comes_from_the_settings() {
+        let mut a = results(9, 100, 40);
+        a.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        a.open_tab(Screen::Options);
+        a.options_cursor = OptionItem::ALL.len() - 1;
+        // Auto, then List: it wins over the view switched to before
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        a.open_tab(Screen::Results);
+        draw(&mut a, 100, 40);
+        assert_eq!(a.view_mode, ViewMode::List);
+
+        // Scroll, chosen while a later page is up, loads from the first one
+        a.show_page("q".into(), 3, Ok(comics(&["T"; 9])));
+        a.open_tab(Screen::Options);
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.is_loading && a.status_message.contains("page 1"));
+        draw(&mut a, 100, 40);
+        assert_eq!(a.view_mode, ViewMode::Scroll);
     }
 
     #[tokio::test]
