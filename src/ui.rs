@@ -54,7 +54,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     // Draw error popup if present
     if let Some(ref err) = app.error_message {
-        draw_error_popup(f, size, err);
+        let popup = draw_error_popup(f, size, err);
+        app.areas.hide_covers(popup);
+    }
+
+    for (area, url) in std::mem::take(&mut app.areas.covers) {
+        app.covers.draw(f, area, url.as_deref());
     }
 }
 
@@ -617,10 +622,8 @@ fn draw_card(f: &mut Frame, app: &mut App, area: Rect, index: usize, cursor: boo
     let lines = two_lines(&comic.title, title.width.into()).map(Line::from);
     f.render_widget(Paragraph::new(lines.to_vec()).centered().style(text), title);
 
-    // A popup drawn over an image would leave holes in it, or be hidden by it
-    if !app.has_popup() && !cover.is_empty() {
-        let url = app.comics[index].thumbnail_url.as_deref();
-        app.covers.draw(f, cover, url);
+    if !cover.is_empty() {
+        app.areas.covers.push((cover, app.comics[index].thumbnail_url.clone()));
     }
 }
 
@@ -781,6 +784,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect) {
     let popup = if area.width < 100 || area.height < 24 { area } else { centered_rect(90, 90, area) };
     app.areas.targets.clear();
     app.areas.popup = popup;
+    app.areas.hide_covers(popup);
 
     let block = Block::bordered()
         .title(" Info (↑↓ scroll) ")
@@ -839,9 +843,8 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(info) = &mut app.info {
         info.scroll = scroll;
     }
-    // Images cannot lie under another popup
-    if let Some(cover) = cover.filter(|_| !app.show_help && app.error_message.is_none()) {
-        app.covers.draw(f, cover, url.as_deref());
+    if let Some(cover) = cover {
+        app.areas.covers.push((cover, url));
     }
 }
 
@@ -1001,6 +1004,7 @@ fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect) {
         .title(" Mirrors (↑↓ scroll, other keys close) ")
         .border_style(Style::default().fg(Color::Yellow))
         .style(Style::default().bg(Color::Black));
+    app.areas.hide_covers(popup);
     f.render_widget(Clear, popup);
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), popup);
 }
@@ -1179,6 +1183,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
     let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     app.areas.targets.clear();
     app.areas.popup = popup;
+    app.areas.hide_covers(popup);
 
     let block = Block::bordered()
         .title(" Help (↑↓ scroll) ")
@@ -1193,7 +1198,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
     draw_buttons(f, &mut app.areas, footer, &[("[Esc / ?] Close", KeyCode::Esc)]);
 }
 
-fn draw_error_popup(f: &mut Frame, area: Rect, error: &str) {
+fn draw_error_popup(f: &mut Frame, area: Rect, error: &str) -> Rect {
     let popup_area = centered_rect(60, 40, area);
     f.render_widget(Clear, popup_area);
 
@@ -1215,6 +1220,7 @@ fn draw_error_popup(f: &mut Frame, area: Rect, error: &str) {
     .wrap(Wrap { trim: false });
 
     f.render_widget(error_text, popup_area);
+    popup_area
 }
 
 /// Draw a row of buttons that act like keys. One that does not fit is left out.
@@ -1388,6 +1394,21 @@ mod tests {
             app.show_help = true;
             screen_of(&mut app, width, height);
         }
+    }
+
+    #[test]
+    fn help_hides_only_the_covers_under_it() {
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.screen = Screen::Results;
+        app.view_choice = Some(ViewMode::Grid);
+        app.comics = (0..30)
+            .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
+            .collect();
+        let covers = |app: &mut App| screen_of(app, 200, 40).matches("[No Cover]").count();
+        let all = covers(&mut app);
+        app.show_help = true;
+        let beside = covers(&mut app);
+        assert!(beside > 0 && beside < all, "{beside} of {all}");
     }
 
     #[test]

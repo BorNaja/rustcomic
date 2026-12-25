@@ -186,6 +186,9 @@ pub struct LayoutAreas {
     pub targets: Vec<(Rect, Target)>,
     /// The modal popup; a click outside of it closes it
     pub popup: Rect,
+    /// Drawn last: a popup drawn over an image would leave holes in it, or be
+    /// hidden by it, so each popup drops those it covers
+    pub covers: Vec<(Rect, Option<String>)>,
     /// The results or downloads list, which the wheel scrolls
     pub viewport: Rect,
     /// Columns hidden to the left of the text input on screen
@@ -195,6 +198,10 @@ pub struct LayoutAreas {
 impl LayoutAreas {
     pub fn add(&mut self, area: Rect, target: Target) {
         self.targets.push((area, target));
+    }
+
+    pub fn hide_covers(&mut self, popup: Rect) {
+        self.covers.retain(|(area, _)| !area.intersects(popup));
     }
 
     /// The target drawn last, and so on top, at this position
