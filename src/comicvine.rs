@@ -116,6 +116,8 @@ pub struct MergedMetadata {
     pub story_arcs: Vec<String>,
     pub summary: String,
     pub url: String,
+    /// Of the issue the title names, if it was found
+    pub issue_id: Option<u64>,
 }
 
 fn words(name: &str) -> HashSet<String> {
@@ -291,6 +293,7 @@ impl ComicVine {
         let data = &answer["results"];
 
         let mut meta = MergedMetadata {
+            issue_id,
             title: issue_id.and_then(|_| text(&data["name"])),
             series: found.name.clone(),
             number: parsed.issue.clone(),

@@ -1,6 +1,7 @@
 //! Pushing finished downloads elsewhere with the system `rsync`.
 
 use crate::config::{self, AppConfig};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +12,7 @@ use tokio::process::Command;
 const BATCH_SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10";
 
 /// Where a finished download stands
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum SyncState {
     #[default]
     None,

@@ -8,6 +8,7 @@ mod diskcache;
 mod download;
 mod filter;
 mod grid;
+mod history;
 mod info;
 mod input;
 mod kitty;
@@ -56,9 +57,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     let mut app = App::new(args, config::path())?;
-    // Also shown in the app; this copy stays in the terminal after it quits
-    if let Some(warning) = &app.error_message {
-        eprintln!("{warning}");
+    if let Some(path) = history::path() {
+        app.load_history(path);
     }
 
     if let Some(dir) = config::cache_dir("covers") {
@@ -67,6 +67,11 @@ async fn main() -> Result<()> {
     }
 
     app.vine.cache = config::cache_dir("comicvine").map(|dir| diskcache::DiskCache { dir, extension: "json" });
+
+    // Also shown in the app; this copy stays in the terminal after it quits
+    if let Some(warning) = &app.error_message {
+        eprintln!("{warning}");
+    }
 
     // `init` also installs a panic hook that restores the terminal.
     let mut terminal = ratatui::init();

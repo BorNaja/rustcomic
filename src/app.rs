@@ -8,6 +8,7 @@ use crate::download::{
 };
 use crate::filter;
 use crate::grid::{self, Step};
+use crate::history::{History, Metadata};
 use crate::info::{FolderPrompt, InfoPane, VineAnswer, VineState};
 use crate::input::edit_text;
 use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
@@ -26,6 +27,7 @@ use ratatui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -371,6 +373,7 @@ pub struct App {
     // Downloads
     pub downloads: Vec<DownloadTask>,
     pub downloads_state: ListState,
+    history: History,
     /// Detail pages fetched in this session, by URL
     pub details: HashMap<String, ComicDetails>,
     pub(crate) fetching_details: HashSet<String>,
@@ -461,6 +464,7 @@ impl App {
             broken_config,
             extractor: Extractor::find(),
             downloads: Vec::new(),
+            history: History::default(),
             downloads_state: ListState::default().with_selected(Some(0)),
             details: HashMap::new(),
             fetching_details: HashSet::new(),
@@ -483,6 +487,51 @@ impl App {
             last_id: 0,
             search_id: 0,
         })
+    }
+
+    /// Bring back the downloads of earlier sessions, and record this one's
+    pub fn load_history(&mut self, path: PathBuf) {
+        let (history, warning) = History::load(path);
+        self.history = history;
+        self.error_message = warning.or(self.error_message.take());
+        let auto_sync = self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty();
+        let mut tasks = Vec::new();
+        for entry in &self.history.entries {
+            self.last_id = self.last_id.max(entry.id);
+            if entry.cleared_from_ui {
+                continue;
+            }
+            let mut task = entry.task();
+            let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
+            if let Some(lookup) = [&mut options.tag, &mut options.series].into_iter().flatten().next() {
+                lookup.picked = task.meta.choice();
+            }
+            if task.status == DownloadStatus::Pending {
+                options.resume = entry.resume();
+                task.bytes_downloaded = options.resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len());
+                task.error = None;
+            }
+            task.options = options;
+            // What a sync was doing when the app quit is not known
+            if matches!(task.sync, SyncState::Queued | SyncState::Syncing) {
+                let there = entry.files.iter().any(|f| f.exists());
+                task.sync = match (there, auto_sync) {
+                    (false, _) => SyncState::Failed("The local files are gone".into()),
+                    (true, true) => SyncState::Queued,
+                    (true, false) => SyncState::Failed("Interrupted".into()),
+                };
+            }
+            tasks.push(task);
+        }
+        self.downloads = tasks;
+        self.record_history(&[]);
+    }
+
+    /// Called on every change of state, not of progress
+    fn record_history(&mut self, cleared: &[u64]) {
+        if let Err(e) = self.history.record(&self.downloads, cleared) {
+            self.error_message = Some(format!("Cannot save the download history: {e}"));
+        }
     }
 
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -1027,20 +1076,30 @@ impl App {
             self.queue(comic.title, comic.page_url, output_dir.clone(), folder.clone());
         }
         self.update_downloads();
+        self.record_history(&[]);
         self.switch_tab(ActiveTab::Downloads);
     }
 
     /// Add a download. Later changes of the settings leave it alone.
     pub(crate) fn queue(&mut self, title: String, page_url: String, output_dir: String, folder: Option<String>) {
         self.last_id += 1;
-        let task = DownloadTask::new(self.last_id, title, page_url);
+        let mut task = DownloadTask::new(self.last_id, title, page_url);
+        task.meta = Metadata::from_title(&task.title);
+        if let Some(found) = self.picked_match(&task.url) {
+            task.meta.matched(&found);
+            task.meta.picked = true;
+        }
+        task.options = self.options_for(&task.url, output_dir, folder);
+        self.downloads.push(task);
+    }
+
+    fn options_for(&self, url: &str, output_dir: String, folder: Option<String>) -> DownloadOptions {
         let config = AppConfig { output_dir, ..self.config.clone() };
-        let tag = self.lookup(&task.url).filter(|_| config.embed_comicinfo_xml);
+        let tag = self.lookup(url).filter(|_| config.embed_comicinfo_xml);
         // Only under the download root: a folder typed by the user is left as it is
         let at_root = folder.is_none() && config.output_path() == self.config.output_path();
-        let series = self.lookup(&task.url).filter(|_| at_root && config.organize_series_folders);
-        let options = DownloadOptions { config, extractor: self.extractor, tag, series, folder };
-        self.downloads.push(DownloadTask { options, ..task });
+        let series = self.lookup(url).filter(|_| at_root && config.organize_series_folders);
+        DownloadOptions { config, extractor: self.extractor, tag, series, folder, ..DownloadOptions::default() }
     }
 
     /// How to look up the comic of a page, if ComicVine can be asked
@@ -1091,7 +1150,10 @@ impl App {
                 // Cancel selected download
                 if let Some(task) = self.downloads.get_mut(selected(&self.downloads_state)) {
                     match task.status {
-                        DownloadStatus::Pending => task.status = DownloadStatus::Cancelled,
+                        DownloadStatus::Pending => {
+                            task.status = DownloadStatus::Cancelled;
+                            discard_partial(task);
+                        }
                         DownloadStatus::Downloading | DownloadStatus::Extracting => {
                             task.status = DownloadStatus::Cancelled;
                             if let Some(active) = &mut self.active_download {
@@ -1101,14 +1163,28 @@ impl App {
                         _ => {}
                     }
                 }
+                self.record_history(&[]);
             }
             KeyCode::Char('d') => {
                 // Remove completed/failed downloads
                 use DownloadStatus::{Downloading, Extracting, Pending};
-                self.downloads.retain(|t| {
-                    matches!(t.status, Pending | Downloading | Extracting)
-                        || matches!(t.sync, SyncState::Queued | SyncState::Syncing)
+                // As they are now, before they leave the list
+                self.record_history(&[]);
+                let running = self.active_download.as_ref().map(|a| a.id);
+                let mut cleared = Vec::new();
+                self.downloads.retain_mut(|t| {
+                    let keep = matches!(t.status, Pending | Downloading | Extracting)
+                        || matches!(t.sync, SyncState::Queued | SyncState::Syncing);
+                    if !keep {
+                        cleared.push(t.id);
+                        // The running one removes its own
+                        if running != Some(t.id) {
+                            discard_partial(t);
+                        }
+                    }
+                    keep
                 });
+                self.record_history(&cleared);
                 let last = self.downloads.len().saturating_sub(1);
                 self.downloads_state.select(Some(selected(&self.downloads_state).min(last)));
             }
@@ -1334,6 +1410,7 @@ impl App {
             report(DownloadEvent::Finished(result));
         });
         self.active_download = Some(ActiveDownload { id, cancel: Some(cancel), handle });
+        self.record_history(&[]);
     }
 
     fn handle_download_event(&mut self, id: u64, event: DownloadEvent) {
@@ -1381,6 +1458,16 @@ impl App {
             DownloadEvent::Progress { downloaded, total } => {
                 task.bytes_downloaded = downloaded;
                 task.total_bytes = total;
+                return;
+            }
+            DownloadEvent::Started { resume, offset } => {
+                task.bytes_downloaded = offset;
+                task.total_bytes = resume.total;
+                task.options.resume = Some(resume);
+            }
+            DownloadEvent::Matched(found) => {
+                let picked = task.meta.picked;
+                task.meta = Metadata { picked, issue_id: found.issue_id.or(task.meta.issue_id), ..found };
             }
             DownloadEvent::Extracting { size } => {
                 // It may have been cancelled while this was on its way
@@ -1397,6 +1484,7 @@ impl App {
                 task.total_bytes = saved.size;
                 task.error = saved.note.clone();
                 task.saved = Some(saved);
+                task.options.resume = None;
                 if self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty() {
                     task.sync = SyncState::Queued;
                 }
@@ -1408,10 +1496,12 @@ impl App {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 task.error = Some(format!("open the links in {name}"));
                 task.links_file = Some(path);
+                task.options.resume = None;
             }
             DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
                 task.status = DownloadStatus::Cancelled;
                 task.error = None;
+                discard_partial(task);
             }
             DownloadEvent::Finished(Err(e)) => {
                 if task.status != DownloadStatus::Cancelled {
@@ -1420,6 +1510,7 @@ impl App {
                 }
             }
         }
+        self.record_history(&[]);
     }
 
     /// Queue the completed downloads in `range` that are neither synced nor on their way
@@ -1436,6 +1527,7 @@ impl App {
                 task.sync = SyncState::Queued;
             }
         }
+        self.record_history(&[]);
     }
 
     /// Start the next queued rsync if none is running. Returns whether one started.
@@ -1458,6 +1550,7 @@ impl App {
             // Fails only when the app is quitting
             let _ = sender.send(Message::Synced { id, result });
         }));
+        self.record_history(&[]);
         true
     }
 
@@ -1469,6 +1562,7 @@ impl App {
                 Err(why) => SyncState::Failed(why),
             };
         }
+        self.record_history(&[]);
     }
 
     /// Stop background tasks, giving a download time to remove its partial file
@@ -1479,9 +1573,20 @@ impl App {
             sync.abort();
         }
         if let Some(active) = self.active_download.take() {
+            // Not cancelled by the user: its partial file is resumed next time
+            if let (Some(_), Some(task)) = (&active.cancel, self.downloads.iter().find(|t| t.id == active.id)) {
+                task.options.keep_partial.store(true, Ordering::Relaxed);
+            }
             drop(active.cancel);
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, active.handle).await;
         }
+    }
+}
+
+/// Remove the partial file of a download that will not go on
+fn discard_partial(task: &mut DownloadTask) {
+    if let Some(resume) = task.options.resume.take() {
+        resume.discard(&task.options.config);
     }
 }
 
@@ -2218,6 +2323,85 @@ mod tests {
         // Clearing keeps what has yet to be synced
         press(&mut a, 'd');
         assert_eq!(syncs(&a), [SyncState::Queued]);
+    }
+
+    #[tokio::test]
+    async fn history_is_recovered_on_the_next_start() {
+        use DownloadStatus::*;
+        let dir = crate::download::tests::temp_dir();
+        let history = dir.join("history.json");
+        let file = dir.join("a.cbz");
+        std::fs::write(&file, "a").unwrap();
+        let part = dir.join("b.part");
+        std::fs::write(&part, "PK").unwrap();
+        let start = |auto_sync: bool| {
+            let mut a = App::new(Args::parse_from(["x", "--output", dir.to_str().unwrap()]), None).unwrap();
+            a.config.rsync_destination = "host:/c".into();
+            a.config.rsync_auto_sync = auto_sync;
+            a.load_history(history.clone());
+            a
+        };
+        let statuses = |a: &App| a.downloads.iter().map(|t| t.status.clone()).collect::<Vec<_>>();
+        let syncs = |a: &App| a.downloads.iter().map(|t| t.sync.clone()).collect::<Vec<_>>();
+        let interrupted = SyncState::Failed("Interrupted".into());
+        let gone = SyncState::Failed("The local files are gone".into());
+
+        let mut a = start(false);
+        for n in 1..=6 {
+            a.queue(format!("Saga #{n}"), "u".into(), dir.to_str().unwrap().into(), None);
+        }
+        let saved = |path: PathBuf| Saved { size: 1, folder: dir.clone(), files: None, note: None, paths: vec![path] };
+        for (task, sync, path) in [
+            (0, SyncState::Syncing, file.clone()),
+            (1, SyncState::Queued, dir.join("missing.cbz")),
+            // Removed by "delete local after sync"
+            (2, SyncState::Synced, dir.join("sent.cbz")),
+        ] {
+            a.downloads[task].status = Completed;
+            a.downloads[task].saved = Some(saved(path));
+            a.downloads[task].sync = sync;
+        }
+        a.downloads[3].status = Downloading;
+        a.downloads[3].options.resume = Some(download::Resume { part: part.clone(), url: "m".into(), total: 9 });
+        a.downloads[5].status = Cancelled;
+        a.record_history(&[]);
+        drop(a);
+
+        let a = start(false);
+        assert_eq!(statuses(&a), [Completed, Completed, Completed, Pending, Pending, Cancelled]);
+        assert_eq!(syncs(&a)[..3], [interrupted, gone.clone(), SyncState::Synced]);
+        let resume = a.downloads[3].options.resume.as_ref().unwrap();
+        assert_eq!((&resume.part, resume.total, a.downloads[3].bytes_downloaded), (&part, 9, 2));
+        assert_eq!(a.last_id, 6);
+        drop(a);
+
+        // With automatic sync, what was interrupted is queued again
+        let mut a = start(false);
+        a.downloads[0].sync = SyncState::Syncing;
+        a.record_history(&[]);
+        drop(a);
+        let mut a = start(true);
+        assert_eq!(syncs(&a)[..3], [SyncState::Queued, gone, SyncState::Synced]);
+
+        // A retry finds the files gone before anything is sent
+        std::fs::remove_file(&file).unwrap();
+        assert!(a.update_syncs());
+        let message = a.messages.recv().await.unwrap();
+        a.handle_message(message);
+        assert_eq!(a.downloads[0].sync, SyncState::Failed("The local files are gone".into()));
+
+        // Clearing hides what is over, and keeps the record of it
+        a.handle_downloads(KeyCode::Char('d'));
+        assert_eq!(statuses(&a), [Pending, Pending]);
+        drop(a);
+        let a = start(false);
+        assert_eq!(a.downloads.len(), 2);
+        assert_eq!(a.history.entries.len(), 6);
+        let owned = |e: &&crate::history::Entry| e.state == crate::history::State::Finished && e.cleared_from_ui;
+        assert_eq!(a.history.entries.iter().filter(owned).count(), 3);
+        assert!(a.history.entries[2].synced_at.is_some());
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn screen(app: &mut App) -> String {

@@ -2,20 +2,21 @@ use crate::archive::{self, Extractor, Rules};
 use crate::comicinfo;
 use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle};
 use crate::config::AppConfig;
+use crate::history::Metadata;
 use crate::naming::{self, safe_filename};
 use crate::rsync::SyncState;
 use crate::scraper::{self, DownloadMirror, SourceType};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::{
-    header::{CONTENT_DISPOSITION, CONTENT_TYPE, REFERER},
-    Client, Response, Url,
+    header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE, REFERER},
+    Client, Response, StatusCode, Url,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -67,6 +68,44 @@ pub struct DownloadOptions {
     /// The folder under the output directory, over the default; empty is that
     /// directory itself
     pub folder: Option<String>,
+    /// The partial file of the download, to go on with
+    pub resume: Option<Resume>,
+    /// Set when the app quits: a cancelled download then leaves its partial file
+    pub keep_partial: Arc<AtomicBool>,
+}
+
+/// A partial file and where its bytes came from
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resume {
+    pub part: PathBuf,
+    pub url: String,
+    /// The size of the whole file, 0 if the server did not say
+    pub total: u64,
+}
+
+impl Resume {
+    /// Whether `part` is in a staging directory, or None if it is nowhere this
+    /// app would have put it: the path is from a file, and gets deleted
+    fn staged(&self, config: &AppConfig) -> Option<bool> {
+        let dir = self.part.parent()?;
+        if self.part.extension()? != "part" {
+            None
+        } else if dir == config.output_path() {
+            Some(false)
+        } else {
+            let own = dir.file_name()?.to_str()?.starts_with("rustcomic-");
+            (own && dir.parent()? == config.staging_root()).then_some(true)
+        }
+    }
+
+    /// Remove the partial file, and its staging directory
+    pub fn discard(&self, config: &AppConfig) {
+        let _ = match (self.staged(config), self.part.parent()) {
+            (Some(true), Some(dir)) => std::fs::remove_dir_all(dir),
+            (Some(false), _) => std::fs::remove_file(&self.part),
+            _ => Ok(()),
+        };
+    }
 }
 
 /// How to look a download up on ComicVine
@@ -92,15 +131,24 @@ impl Lookup {
         Ok(best.filter(|m| m.confidence() != Confidence::Low))
     }
 
-    async fn xml(&self, title: &str) -> Result<String> {
+    /// The `ComicInfo.xml` of a comic, adding what was found to `known`
+    async fn xml(&self, title: &str, known: &mut Metadata) -> Result<String> {
         let parsed = comicvine::parse_title(title);
         let found = self.find(&parsed).await?.context("no confident ComicVine match")?;
-        Ok(comicinfo::xml(&self.vine.metadata(&parsed, &found).await?))
+        let meta = self.vine.metadata(&parsed, &found).await?;
+        known.matched(&found);
+        known.issue_id = meta.issue_id;
+        Ok(comicinfo::xml(&meta))
     }
 
     /// `Volume name (start year)`, the same for every issue of a series. None
     /// for a weekly pack, or if ComicVine has no answer in time.
     pub async fn folder(&self, title: &str) -> Option<String> {
+        self.series(title).await.map(|(folder, _)| folder)
+    }
+
+    /// The folder, and the match it was named after
+    async fn series(&self, title: &str) -> Option<(String, ComicVineMatch)> {
         if naming::is_weekly_pack(title) {
             return None;
         }
@@ -113,7 +161,8 @@ impl Lookup {
             let date = meta.ok().and_then(Result::ok).and_then(|m| m.date);
             year = date.and_then(|d| d.get(..4)?.parse().ok()).or(parsed.year);
         }
-        naming::series_folder(&found.name, year)
+        let folder = naming::series_folder(&found.name, year)?;
+        Some((folder, ComicVineMatch { start_year: year, ..found }))
     }
 }
 
@@ -135,6 +184,7 @@ pub struct DownloadTask {
     pub error: Option<String>,
     pub sync: SyncState,
     pub options: DownloadOptions,
+    pub meta: Metadata,
 }
 
 impl DownloadTask {
@@ -152,6 +202,7 @@ impl DownloadTask {
             error: None,
             sync: SyncState::None,
             options: DownloadOptions::default(),
+            meta: Metadata::default(),
         }
     }
 
@@ -191,6 +242,10 @@ pub enum DownloadEvent {
     /// What happened to the mirror at this index
     Mirror { index: usize, state: MirrorState },
     Progress { downloaded: u64, total: u64 },
+    /// A file is being written: where to, from where, and how much of it is there
+    Started { resume: Resume, offset: u64 },
+    /// What ComicVine knows of the comic
+    Matched(Metadata),
     /// A zip of this many bytes is about to be unpacked
     Extracting { size: u64 },
     Finished(Result<Outcome>),
@@ -265,11 +320,17 @@ pub async fn download_comic(
     report(DownloadEvent::Mirrors(mirrors.clone()));
     let mut options = options.clone();
     if let Some(series) = &options.series {
-        options.folder = tokio::select! {
+        let found = tokio::select! {
             biased;
             _ = &mut cancel => return Ok(Outcome::Cancelled),
-            folder = series.folder(title) => folder,
+            found = series.series(title) => found,
         };
+        options.folder = found.map(|(folder, found)| {
+            let mut known = Metadata::from_title(title);
+            known.matched(&found);
+            report(DownloadEvent::Matched(known));
+            folder
+        });
     }
     download_from_mirrors(client, &mirrors, title, &options, cancel, report).await
 }
@@ -290,14 +351,19 @@ async fn download_from_mirrors(
         .map(|m| (m.label.as_str(), m.url.clone()))
         .collect();
 
-    let direct = mirrors.iter().enumerate().filter(|(_, m)| m.source_type == SourceType::Direct);
+    let mut resume = options.resume.clone().filter(|r| r.staged(&options.config).is_some() && r.part.is_file());
+    let mut direct: Vec<_> = mirrors.iter().enumerate().filter(|(_, m)| m.source_type == SourceType::Direct).collect();
+    // The mirror the partial file came from goes first
+    if let Some(resume) = &resume {
+        direct.sort_by_key(|(_, m)| m.url != resume.url);
+    }
     for (index, mirror) in direct {
         if is_cancelled(&mut cancel) {
             return Ok(Outcome::Cancelled);
         }
         let update = |state| report(DownloadEvent::Mirror { index, state });
         update(MirrorState::Trying);
-        match try_mirror(client, &mirror.url, title, options, &mut cancel, report).await? {
+        match try_mirror(client, &mirror.url, title, options, &mut resume, &mut cancel, report).await? {
             Attempt::Saved(saved) => {
                 update(MirrorState::Succeeded);
                 return Ok(Outcome::Saved(saved));
@@ -391,15 +457,22 @@ async fn try_mirror(
     url: &str,
     title: &str,
     options: &DownloadOptions,
+    resume: &mut Option<Resume>,
     cancel: &mut oneshot::Receiver<()>,
     report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Attempt> {
+    // How much is there, and the size the whole must still have
+    let partial = resume.as_ref().and_then(|r| {
+        let len = std::fs::metadata(&r.part).ok()?.len();
+        // Without a size to compare, only the same link is sure to be the same file
+        (len > 0 && (r.total > 0 || r.url == url)).then_some((len, r.total))
+    });
     let opened = tokio::select! {
         biased;
         _ = &mut *cancel => return Ok(Attempt::Cancelled),
-        opened = open_download(client, url) => opened,
+        opened = open_download(client, url, partial) => opened,
     };
-    let (response, browser_url) = match opened {
+    let (response, browser_url, offset) = match opened {
         Ok(opened) => opened,
         Err(failure) => return Ok(Attempt::Failed(failure)),
     };
@@ -407,11 +480,16 @@ async fn try_mirror(
     // After redirects, the final URL usually carries the real filename
     let disposition = response.headers().get(CONTENT_DISPOSITION).and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
     let config = &options.config;
-    let staging = config
-        .use_local_staging
-        .then(|| Staging::new(&config.staging_root()))
-        .transpose()
-        .context("Failed to create staging directory")?;
+    // A partial file stays where it is, even if it is started over
+    let resumed = resume.take();
+    let mut staging = match &resumed {
+        Some(r) => r.part.parent().filter(|_| r.staged(config) == Some(true)).map(|dir| Staging { path: dir.into(), keep: false }),
+        None => config
+            .use_local_staging
+            .then(|| Staging::new(&config.staging_root()))
+            .transpose()
+            .context("Failed to create staging directory")?,
+    };
     let dir = staging.as_ref().map_or_else(|| config.output_path(), |s| s.path.clone());
     let mut name = comic_filename(response.url(), disposition, title);
     if config.clean_filenames {
@@ -420,15 +498,22 @@ async fn try_mirror(
     let dest = dir.join(name);
 
     // Download to a temp file, so that a finished name means a finished file
-    let temp_path = dest.with_extension("part");
-    let written = match write_body(response, &temp_path, cancel, report).await {
+    let temp_path = resumed.map_or_else(|| dest.with_extension("part"), |r| r.part);
+    let total = response.content_length().map_or(0, |length| offset + length);
+    let from = Resume { part: temp_path.clone(), url: url.into(), total };
+    report(DownloadEvent::Started { resume: from, offset });
+    let written = match write_body(response, &temp_path, offset, cancel, report).await {
         Ok(Some(size)) => tokio::fs::rename(&temp_path, &dest)
             .await
             .map(|()| Some(size))
             .context("Failed to finalize download"),
         stopped => stopped,
     };
-    if !matches!(written, Ok(Some(_))) {
+    if matches!(written, Ok(None)) && options.keep_partial.load(Ordering::Relaxed) {
+        if let Some(staging) = &mut staging {
+            staging.keep = true;
+        }
+    } else if !matches!(written, Ok(Some(_))) {
         let _ = tokio::fs::remove_file(&temp_path).await;
     }
     match written {
@@ -440,6 +525,7 @@ async fn try_mirror(
             // A failed lookup costs the tags, never the download
             let mut xml = None;
             let mut warning = None;
+            let mut known = Metadata::from_title(title);
             if let Some(tag) = options.tag.as_ref().filter(|_| will_be_cbz) {
                 tokio::select! {
                     biased;
@@ -448,11 +534,14 @@ async fn try_mirror(
                         let _ = tokio::fs::remove_file(&dest).await;
                         return Ok(Attempt::Cancelled);
                     }
-                    found = tag.xml(title) => match found {
+                    found = tag.xml(title, &mut known) => match found {
                         Ok(found) => xml = Some(found),
                         Err(e) => warning = Some(format!("no ComicInfo.xml: {e:#}")),
                     },
                 }
+            }
+            if known.volume_id.is_some() {
+                report(DownloadEvent::Matched(known));
             }
             if (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr) {
                 report(DownloadEvent::Extracting { size });
@@ -606,8 +695,14 @@ fn network_reason(error: &reqwest::Error) -> &'static str {
 
 /// Request the file, rejecting error responses and web pages. A Pixeldrain file
 /// page is swapped for its API URL, whether it is the link or a redirect leads there.
-/// Also returns the page to open in a browser if the body turns out to be unusable.
-async fn open_download(client: &Client, url: &str) -> Result<(Response, Option<Url>), Failure> {
+/// Also returns the page to open in a browser if the body turns out to be unusable,
+/// and where in the file the body starts: `partial` is how much is already there
+/// and the size of the whole, and a server that cannot go on from there sends 0.
+async fn open_download(
+    client: &Client,
+    url: &str,
+    mut partial: Option<(u64, u64)>,
+) -> Result<(Response, Option<Url>, u64), Failure> {
     let mut url = Url::parse(url).map_err(|_| Failure { reason: "invalid link".into(), browser_url: None })?;
     let requested_host = url.host_str().map(String::from);
     let mut viewer: Option<Url> = None;
@@ -615,7 +710,11 @@ async fn open_download(client: &Client, url: &str) -> Result<(Response, Option<U
         if let Some(api) = scraper::pixeldrain_api_url(&url) {
             viewer = Some(std::mem::replace(&mut url, api));
         }
-        let sent = client.get(url.clone()).header(REFERER, SITE_REFERER).send().await;
+        let mut request = client.get(url.clone()).header(REFERER, SITE_REFERER);
+        if let Some((len, _)) = partial {
+            request = request.header(RANGE, format!("bytes={len}-"));
+        }
+        let sent = request.send().await;
         let response = sent.map_err(|e| Failure {
             reason: network_reason(&e).into(),
             browser_url: viewer.clone().or_else(|| e.url().filter(|u| scraper::needs_browser(u)).cloned()),
@@ -623,6 +722,14 @@ async fn open_download(client: &Client, url: &str) -> Result<(Response, Option<U
         if viewer.is_none() && scraper::pixeldrain_api_url(response.url()).is_some() {
             url = response.url().clone();
             continue;
+        }
+        if let Some((len, total)) = partial {
+            let status = response.status();
+            let fits = status != StatusCode::PARTIAL_CONTENT || continues(&response, len, total);
+            if status == StatusCode::RANGE_NOT_SATISFIABLE || !fits {
+                partial = None;
+                continue;
+            }
         }
         break response;
     };
@@ -642,24 +749,39 @@ async fn open_download(client: &Client, url: &str) -> Result<(Response, Option<U
     } else if is_html {
         "web page instead of a comic".to_string()
     } else {
-        return Ok((response, browser_url));
+        let partly = response.status() == StatusCode::PARTIAL_CONTENT;
+        let offset = partial.filter(|_| partly).map_or(0, |(len, _)| len);
+        return Ok((response, browser_url, offset));
     };
     Err(Failure { reason, browser_url })
 }
 
-/// Stream the response body to `path`, returning its size, or None if cancelled
+/// Whether a 206 answer is the rest of a file of `total` bytes, from `len` on
+fn continues(response: &Response, len: u64, total: u64) -> bool {
+    let range = response.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok());
+    let Some((range, size)) = range.and_then(|r| r.strip_prefix("bytes ")?.split_once('/')) else { return false };
+    range.starts_with(&format!("{len}-")) && (total == 0 || size.parse() == Ok(total))
+}
+
+/// Stream the response body to `path` from `offset`, returning its size, or None if cancelled
 async fn write_body(
     response: Response,
     path: &Path,
+    offset: u64,
     cancel: &mut oneshot::Receiver<()>,
     report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Option<u64>> {
-    let total = response.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .context("Failed to create temp file")?;
-    let mut downloaded: u64 = 0;
+    let total = response.content_length().map_or(0, |length| offset + length);
     let mut head = Vec::new();
+    let mut file = if offset == 0 {
+        tokio::fs::File::create(path).await.context("Failed to create temp file")?
+    } else {
+        let start = tokio::fs::File::open(path).await.context("Failed to read temp file")?;
+        start.take(SNIFF_LEN as u64).read_to_end(&mut head).await.context("Failed to read temp file")?;
+        let mut append = tokio::fs::OpenOptions::new();
+        append.append(true).open(path).await.context("Failed to open temp file")?
+    };
+    let mut downloaded = offset;
     let mut last_report = Instant::now();
     let mut stream = response.bytes_stream();
 
@@ -891,6 +1013,102 @@ pub mod tests {
             ..AppConfig::default()
         };
         DownloadOptions { config, ..DownloadOptions::default() }
+    }
+
+    #[tokio::test]
+    async fn resumes_a_partial_file_or_starts_over() {
+        let partly = |range: &str, body: &str| response("206 Partial Content", &format!("Content-Range: bytes {range}\r\n"), body);
+        let whole = response("200 OK", "", "PK12345");
+        let refused = response("416 Range Not Satisfiable", "", "");
+        // What the server says to a Range request, how many requests it takes, and the file
+        for (ranged, requests_made, expected) in [
+            (partly("3-6/7", "rest"), 1, "PK-rest"),
+            (whole.clone(), 1, "PK12345"),
+            (refused, 2, "PK12345"),
+            // Another file, or another part of it
+            (partly("3-8/9", "rest!!"), 2, "PK12345"),
+            (partly("0-6/7", "PK12345"), 2, "PK12345"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Requests::default();
+            tokio::spawn({
+                let (requests, ranged, whole) = (requests.clone(), ranged.clone(), whole.clone());
+                async move {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut request = [0; 2048];
+                        let n = socket.read(&mut request).await.unwrap();
+                        let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                        let answer = if request.contains("range: bytes=3-") { &ranged } else { &whole };
+                        socket.write_all(answer.as_bytes()).await.unwrap();
+                        requests.lock().unwrap().push(request);
+                    }
+                }
+            });
+            let dir = temp_dir();
+            let part = dir.join("T.part");
+            std::fs::write(&part, "PK-").unwrap();
+            let url = format!("{base}/dls/x");
+            let mut options = into_dir(&dir);
+            options.resume = Some(Resume { part, url: url.clone(), total: 7 });
+            let mirrors = [DownloadMirror { label: "Main Server".into(), url, source_type: SourceType::Direct }];
+            let (_cancel, cancelled) = oneshot::channel();
+            let offsets = Mutex::new(Vec::new());
+            let report = |event| {
+                if let DownloadEvent::Started { offset, resume } = event {
+                    offsets.lock().unwrap().push((offset, resume.total));
+                }
+            };
+            let client = http_client().unwrap();
+            let result = download_from_mirrors(&client, &mirrors, "T", &options, cancelled, &report).await;
+            assert_eq!(saved_size(result), 7, "{ranged}");
+            assert_eq!(files_in(&dir), [("T/T.cbz".to_string(), expected.as_bytes().to_vec())], "{ranged}");
+            assert_eq!(requests.lock().unwrap().len(), requests_made, "{ranged}");
+            assert_eq!(*offsets.lock().unwrap(), [(if expected == "PK-rest" { 3 } else { 0 }, 7)]);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn quitting_keeps_the_partial_file_in_staging() {
+        let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK", true).await;
+        let root = temp_dir();
+        let mut options = into_dir(&root.join("out"));
+        options.config.use_local_staging = true;
+        options.config.staging_dir = root.join("stage").to_str().unwrap().into();
+        let (cancel, cancelled) = oneshot::channel();
+        let started = Arc::new(Mutex::new(None));
+        let task = tokio::spawn({
+            let (options, started) = (options.clone(), started.clone());
+            async move {
+                let report = |event| {
+                    if let DownloadEvent::Started { resume, .. } = event {
+                        *started.lock().unwrap() = Some(resume);
+                    }
+                };
+                download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &report).await
+            }
+        });
+        let resume = loop {
+            if let Some(resume) = started.lock().unwrap().clone().filter(|r| r.part.exists()) {
+                break resume;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        options.keep_partial.store(true, Ordering::Relaxed);
+        drop(cancel);
+        assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
+        assert!(resume.part.is_file() && resume.staged(&options.config) == Some(true));
+
+        // A path from elsewhere is never deleted
+        let other = root.join("keep.part");
+        std::fs::write(&other, "x").unwrap();
+        Resume { part: other.clone(), ..resume.clone() }.discard(&options.config);
+        assert!(other.exists());
+        resume.discard(&options.config);
+        assert!(!resume.part.parent().unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Returns the result and the files left in the download directory

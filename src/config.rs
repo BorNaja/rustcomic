@@ -203,12 +203,19 @@ pub fn load(path: &Path) -> Result<Option<AppConfig>> {
 
 /// Replace the file as a whole, so that it is never left half written
 pub fn save(path: &Path, config: &AppConfig) -> Result<()> {
+    Ok(write_atomic(path, toml::to_string_pretty(config)?.as_bytes())?)
+}
+
+/// Write to a file beside `path`, then rename it over `path`
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // A symlinked file, as dotfile managers make, stays a link
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).context("Cannot create the config directory")?;
+        fs::create_dir_all(parent)?;
     }
-    let temp = target.with_extension("toml.tmp");
+    let mut temp = target.clone().into_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
     // The file may hold an API key, so only its owner may read it
     let mut options = fs::File::options();
     options.write(true).create(true).truncate(true);
@@ -216,9 +223,11 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     // A leftover of a killed run would keep its own permissions
     let _ = fs::remove_file(&temp);
-    options.open(&temp)?.write_all(toml::to_string_pretty(config)?.as_bytes())?;
-    fs::rename(&temp, &target)?;
-    Ok(())
+    let mut file = options.open(&temp)?;
+    file.write_all(bytes)?;
+    // On disk before the rename, so that a crash leaves the old or the new
+    file.sync_all()?;
+    fs::rename(&temp, &target)
 }
 
 #[cfg(test)]

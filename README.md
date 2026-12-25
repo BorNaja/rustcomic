@@ -205,7 +205,7 @@ rsync_extra_args = '--bwlimit=2000'
 ```
 
 - The path under the download directory is kept, so `Void Rivals (2023)/issue.cbz` arrives under that folder. The command is `rsync -aR`, run in the download directory. A download saved outside it with `D` is sent by its path under the folder you typed.
-- One `rsync` runs at a time. Quitting stops it; queued syncs are not kept.
+- One `rsync` runs at a time. Quitting stops it. On the next start an unfinished sync is queued again with **Sync after download**, and else shows as `Sync failed: Interrupted`, to retry with `s`.
 - SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. With your own `-e`, add `-o BatchMode=yes` to it.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
 
@@ -223,6 +223,12 @@ Pixeldrain file links (`pixeldrain.com/u/<id>`) are downloaded through Pixeldrai
 Mediafire, Mega, Terabox, Pixeldrain albums (`/l/<id>`) and other hosts need a browser. If no direct mirror works, their links are saved to `<Title>_links.txt` in the download folder, together with why each direct mirror failed, and the download shows as `Saved Links`. A Pixeldrain file that could not be downloaded is listed there too. Without any such link, the download shows as `Failed`.
 
 Press `v` on a download to see every mirror, its URL and what happened to it.
+
+### History and resume
+
+The Downloads list is kept between sessions in `history.json`, in `~/.local/share/rustcomic/` on Linux (`$XDG_DATA_HOME` if set) and the platform's data directory elsewhere. A download that was running or waiting when the app quit starts again, and goes on from its partial file if the server supports HTTP `Range` and the file is still the same size. Otherwise it starts over. `c` removes the partial file.
+
+`d` hides finished, failed and cancelled downloads from the list. Their records stay in the file. A broken `history.json` is renamed to `history.corrupt-<time>.json`, and the app starts with an empty list. A second `rustcomic` running at the same time records nothing.
 
 ### Where downloads go
 
@@ -351,7 +357,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `config.rs` holds the settings and their file, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 
