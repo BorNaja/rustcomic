@@ -7,7 +7,7 @@ use crate::download::{
 };
 use crate::filter;
 use crate::grid::{self, Step};
-use crate::info::{InfoPane, VineAnswer, VineState};
+use crate::info::{FolderPrompt, InfoPane, VineAnswer, VineState};
 use crate::scraper::{self, ComicDetails, ComicResult, FeedSource, SourceType};
 use crate::Args;
 use crate::ui;
@@ -66,14 +66,32 @@ struct ActiveDownload {
     handle: JoinHandle<()>,
 }
 
-/// Which screen/panel the user is currently on
-#[derive(Debug, Clone, PartialEq)]
-pub enum Screen {
-    MainMenu,
-    Search,
-    Options,
-    Results,
+/// The top-level tabs, in the order of the header
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ActiveTab {
+    Browse,
     Downloads,
+    Options,
+}
+
+impl ActiveTab {
+    pub const ALL: [ActiveTab; 3] = [Self::Browse, Self::Downloads, Self::Options];
+}
+
+/// A popup over the tab; it takes every key and click while open.
+/// Errors are apart, as they may arrive over any of these.
+pub enum Modal {
+    Help { scroll: u16 },
+    Info(InfoPane),
+    Mirrors { scroll: u16 },
+    Folder(FolderPrompt),
+}
+
+/// Who gets the typed characters when no modal is open
+pub enum InputFocus {
+    Normal,
+    BrowseSearch,
+    OptionEdit(TextEdit),
 }
 
 /// How the results are shown
@@ -163,10 +181,11 @@ pub struct TextEdit {
 pub enum Target {
     /// Same as pressing this key, so that buttons and shortcuts cannot differ
     Key(KeyCode),
-    Tab(Screen),
+    Tab(ActiveTab),
+    Help,
     /// A tab of the feed strip
     Feed(usize),
-    Menu(usize),
+    ClearSearch,
     /// The text inside the search box
     SearchText,
     Option(usize),
@@ -212,8 +231,9 @@ impl LayoutAreas {
 
 /// Application state
 pub struct App {
-    pub screen: Screen,
-    pub previous_screen: Screen,
+    pub active_tab: ActiveTab,
+    pub active_modal: Option<Modal>,
+    pub input_focus: InputFocus,
 
     // Search state
     pub search_query: String,
@@ -221,8 +241,10 @@ pub struct App {
 
     // Results
     pub comics: Vec<ComicResult>,
-    /// The feed that `comics` came from
-    pub results_feed: Option<FeedSource>,
+    /// The feed that `comics` came from, or the one the app started with
+    pub active_feed: FeedSource,
+    /// The last feed asked for that is no search: where leaving a search goes
+    pub last_browse_feed: FeedSource,
     pub selected_indices: Vec<usize>,
     /// The cursor of both views, and the scroll offset of the list
     pub results_state: ListState,
@@ -246,8 +268,7 @@ pub struct App {
     pub options_cursor: usize,
     /// The scroll position of the options list
     pub options_state: ListState,
-    pub editing: Option<TextEdit>,
-    /// Feedback shown in the footer of the Options screen
+    /// Feedback shown under the options
     pub notice: Option<String>,
     pub config: AppConfig,
     /// What the config file holds, or the defaults without one
@@ -260,11 +281,6 @@ pub struct App {
     // Downloads
     pub downloads: Vec<DownloadTask>,
     pub downloads_state: ListState,
-    /// Scroll position of the mirror popup, while it is open
-    pub mirrors_scroll: Option<u16>,
-
-    /// The Info pane, while it is open
-    pub info: Option<InfoPane>,
     /// Detail pages fetched in this session, by URL
     pub details: HashMap<String, ComicDetails>,
     pub(crate) fetching_details: HashSet<String>,
@@ -272,13 +288,8 @@ pub struct App {
     /// ComicVine matches and the chosen one, by page URL
     pub vine_states: HashMap<String, VineState>,
 
-    // Main menu
-    pub menu_cursor: usize,
-
     // Error / status
     pub error_message: Option<String>,
-    pub show_help: bool,
-    pub help_scroll: u16,
     pub should_quit: bool,
 
     // Mouse
@@ -317,6 +328,11 @@ impl App {
         let mut config = saved_config.clone();
         config.apply(&args);
         let search_query = args.query.clone().unwrap_or_default();
+        let active_feed = if search_query.is_empty() {
+            FeedSource::Latest
+        } else {
+            FeedSource::Search(search_query.clone())
+        };
 
         let (sender, messages) = mpsc::unbounded_channel();
         let client = download::http_client()?;
@@ -325,7 +341,8 @@ impl App {
             search_cursor: search_query.len(),
             search_query,
             comics: Vec::new(),
-            results_feed: None,
+            active_feed,
+            last_browse_feed: FeedSource::Latest,
             selected_indices: Vec::new(),
             results_state: ListState::default().with_selected(Some(0)),
             view_choice: None,
@@ -340,7 +357,6 @@ impl App {
             status_message: String::new(),
             options_cursor: 0,
             options_state: ListState::default(),
-            editing: None,
             notice: None,
             config,
             saved_config,
@@ -349,22 +365,14 @@ impl App {
             extractor: Extractor::find(),
             downloads: Vec::new(),
             downloads_state: ListState::default().with_selected(Some(0)),
-            mirrors_scroll: None,
-            info: None,
             details: HashMap::new(),
             fetching_details: HashSet::new(),
             vine: ComicVine::new(client.clone()),
             vine_states: HashMap::new(),
-            menu_cursor: 0,
-            screen: if args.query.is_some() {
-                Screen::Search
-            } else {
-                Screen::MainMenu
-            },
-            previous_screen: Screen::MainMenu,
+            active_tab: ActiveTab::Browse,
+            active_modal: None,
+            input_focus: InputFocus::Normal,
             error_message: warning,
-            show_help: false,
-            help_scroll: 0,
             should_quit: false,
             areas: LayoutAreas::default(),
             last_click: None,
@@ -380,12 +388,8 @@ impl App {
     }
 
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        // A query given on the command line is searched right away.
-        if self.search_query.is_empty() {
-            self.open_feed(0);
-        } else {
-            self.load_page(FeedSource::Search(self.search_query.clone()), 1);
-        }
+        // Latest, or the query given on the command line
+        self.load_page(self.active_feed.clone(), 1);
 
         let result = self.event_loop(terminal);
         self.shutdown().await;
@@ -401,7 +405,8 @@ impl App {
         while !self.should_quit {
             if changed {
                 // What was drawn changes completely, and may include images
-                let scene = (self.screen.clone(), self.view_choice, self.has_popup());
+                let popup = self.active_modal.as_ref().map(std::mem::discriminant);
+                let scene = (self.active_tab, self.view_choice, popup, self.error_message.is_some());
                 if last_scene.as_ref() != Some(&scene) && self.covers.leaves_artifacts() {
                     terminal.clear()?;
                 }
@@ -430,118 +435,148 @@ impl App {
         true
     }
 
+    /// One chain, highest priority first: quit, error, modal, text input, shortcuts
     pub(crate) fn handle_key(&mut self, key: KeyEvent) {
-        // Global quit
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
             return;
         }
-
-        // A field takes every key, "?" among them
-        if self.editing.is_some() && self.error_message.is_none() {
-            self.handle_edit(key.code);
+        // Any key dismisses an error, and does nothing else
+        if self.error_message.take().is_some() {
             return;
         }
-
-        if self.info.as_ref().is_some_and(|i| i.folder.is_some()) && self.error_message.is_none() && !self.show_help {
-            self.handle_folder(key.code);
-            return;
+        if self.active_modal.is_some() {
+            return self.handle_modal(key.code);
         }
-
-        // Toggle help
-        if key.code == KeyCode::Char('?') {
-            self.show_help = !self.show_help;
-            self.help_scroll = 0;
-            return;
+        match self.input_focus {
+            InputFocus::BrowseSearch => return self.handle_search(key.code),
+            InputFocus::OptionEdit(_) => return self.handle_edit(key.code),
+            InputFocus::Normal => {}
         }
+        match key.code {
+            KeyCode::Tab => self.cycle_tab(1),
+            KeyCode::BackTab => self.cycle_tab(ActiveTab::ALL.len() - 1),
+            KeyCode::Char('?') => self.active_modal = Some(Modal::Help { scroll: 0 }),
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Esc => match self.active_tab {
+                ActiveTab::Browse if self.is_searching() => self.exit_search(),
+                ActiveTab::Browse => {}
+                ActiveTab::Downloads | ActiveTab::Options => self.switch_tab(ActiveTab::Browse),
+            },
+            code => match self.active_tab {
+                ActiveTab::Browse => self.handle_browse(code),
+                ActiveTab::Downloads => self.handle_downloads(code),
+                ActiveTab::Options => self.handle_options(code),
+            },
+        }
+    }
 
-        if self.show_help {
-            match key.code {
-                KeyCode::Esc => self.show_help = false,
+    fn handle_modal(&mut self, code: KeyCode) {
+        match &mut self.active_modal {
+            Some(Modal::Info(_)) => self.handle_info(code),
+            Some(Modal::Folder(_)) => self.handle_folder(code),
+            Some(Modal::Help { scroll } | Modal::Mirrors { scroll }) => match code {
                 // The draw keeps this within the text
-                KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::Esc => self.close_modal(),
+                KeyCode::Char('?') if matches!(self.active_modal, Some(Modal::Help { .. })) => self.close_modal(),
+                KeyCode::Char('v') if matches!(self.active_modal, Some(Modal::Mirrors { .. })) => self.close_modal(),
                 _ => {}
-            }
-            return;
-        }
-
-        // Dismiss error popup on any key
-        if self.error_message.is_some() {
-            self.error_message = None;
-            return;
-        }
-
-        if self.info.is_some() {
-            self.handle_info(key.code);
-            return;
-        }
-
-        // Arrows scroll the mirror popup, any other key closes it
-        if let Some(scroll) = self.mirrors_scroll {
-            self.mirrors_scroll = match key.code {
-                KeyCode::Up | KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
-                KeyCode::Down | KeyCode::Char('j') => Some(scroll.saturating_add(1)),
-                _ => None,
-            };
-            return;
-        }
-
-        if self.screen != Screen::Search {
-            match key.code {
-                KeyCode::Char('/') => return self.open_search(),
-                _ if self.screen == Screen::Options => {}
-                KeyCode::Char(c @ '1'..='6') => return self.open_feed(c as usize - '1' as usize),
-                KeyCode::Char('[') => return self.cycle_feed(FeedSource::TABS.len() - 1),
-                KeyCode::Char(']') => return self.cycle_feed(1),
-                _ => {}
-            }
-        }
-
-        match self.screen {
-            Screen::MainMenu => self.handle_main_menu(key),
-            Screen::Search => self.handle_search(key),
-            Screen::Options => self.handle_options(key),
-            Screen::Results => self.handle_results(key),
-            Screen::Downloads => self.handle_downloads(key),
+            },
+            None => {}
         }
     }
 
-    fn open_search(&mut self) {
-        self.cancel_search();
-        self.previous_screen = std::mem::replace(&mut self.screen, Screen::Search);
-        self.search_cursor = self.search_query.len();
-    }
-
-    /// Show the results screen and load the first page of a tab
-    fn open_feed(&mut self, tab: usize) {
-        self.previous_screen = std::mem::replace(&mut self.screen, Screen::Results);
-        self.load_page(FeedSource::TABS[tab].clone(), 1);
-    }
-
-    /// Move `by` tabs on from the one shown or on its way
-    fn cycle_feed(&mut self, by: usize) {
-        let current = self.loading_feed.as_ref().or(self.results_feed.as_ref());
-        let index = current.and_then(|f| FeedSource::TABS.iter().position(|t| t == f));
-        let count = FeedSource::TABS.len();
-        // From a search, "]" goes to the first tab and "[" to the last
-        let next = match index {
-            Some(index) => (index + by) % count,
-            None if by == 1 => 0,
-            None => count - 1,
+    /// Close only the top popup: the folder prompt goes back to the Info pane it came from
+    pub(crate) fn close_modal(&mut self) {
+        self.active_modal = match self.active_modal.take() {
+            Some(Modal::Folder(prompt)) => prompt.back.map(Modal::Info),
+            _ => None,
         };
-        self.open_feed(next);
+    }
+
+    fn cycle_tab(&mut self, by: usize) {
+        let index = ActiveTab::ALL.iter().position(|t| *t == self.active_tab).unwrap_or(0);
+        self.switch_tab(ActiveTab::ALL[(index + by) % ActiveTab::ALL.len()]);
+    }
+
+    /// Leaves everything in the tabs, and a page on its way, as it is
+    pub(crate) fn switch_tab(&mut self, tab: ActiveTab) {
+        if tab != self.active_tab {
+            self.active_tab = tab;
+            self.fill_scroll();
+        }
+    }
+
+    /// The feed on its way, or the one shown
+    pub fn current_feed(&self) -> &FeedSource {
+        self.loading_feed.as_ref().unwrap_or(&self.active_feed)
+    }
+
+    pub fn is_searching(&self) -> bool {
+        matches!(self.current_feed(), FeedSource::Search(_))
+    }
+
+    pub fn editing(&self) -> Option<&TextEdit> {
+        match &self.input_focus {
+            InputFocus::OptionEdit(edit) => Some(edit),
+            _ => None,
+        }
+    }
+
+    /// Load the first page of a feed, dropping the typed query
+    fn open_feed(&mut self, feed: FeedSource) {
+        self.search_query.clear();
+        self.search_cursor = 0;
+        self.load_page(feed, 1);
+    }
+
+    /// Back to the last feed. Results of it that are still shown stay as they are.
+    fn exit_search(&mut self) {
+        if self.active_feed == self.last_browse_feed && !self.comics.is_empty() {
+            self.cancel_search();
+            self.search_query.clear();
+            self.search_cursor = 0;
+        } else {
+            self.open_feed(self.last_browse_feed.clone());
+        }
+    }
+
+    /// Move `by` feeds on from the current one; from a search, from the last feed
+    fn cycle_feed(&mut self, by: usize) {
+        let current = if self.is_searching() { &self.last_browse_feed } else { self.current_feed() };
+        let index = FeedSource::TABS.iter().position(|t| t == current).unwrap_or(0);
+        self.open_feed(FeedSource::TABS[(index + by) % FeedSource::TABS.len()].clone());
     }
 
     /// The shown feed again, from `page`
     fn reload(&mut self, page: u32) {
-        if let Some(feed) = self.results_feed.clone() {
-            self.load_page(feed, page);
+        self.load_page(self.active_feed.clone(), page);
+    }
+
+    fn focus_search(&mut self) {
+        if let FeedSource::Search(term) = self.current_feed() {
+            self.search_query = term.clone();
+        }
+        self.search_cursor = self.search_query.len();
+        self.input_focus = InputFocus::BrowseSearch;
+    }
+
+    /// Give up typing: the bar shows the current search again, or nothing
+    fn blur_search(&mut self) {
+        if matches!(self.input_focus, InputFocus::BrowseSearch) {
+            self.input_focus = InputFocus::Normal;
+            self.search_query = match self.current_feed() {
+                FeedSource::Search(term) => term.clone(),
+                _ => String::new(),
+            };
+            self.search_cursor = self.search_query.len();
         }
     }
 
     pub fn has_popup(&self) -> bool {
-        self.show_help || self.error_message.is_some() || self.mirrors_scroll.is_some() || self.info.is_some()
+        self.active_modal.is_some() || self.error_message.is_some()
     }
 
     /// Returns false for events that do nothing, such as plain movement
@@ -549,35 +584,27 @@ impl App {
         let position = Position::new(mouse.column, mouse.row);
         let popup = self.has_popup();
         match mouse.kind {
-            // The buttons of the help and the Info pane work; a click outside closes them
-            MouseEventKind::Down(MouseButton::Left)
-                if (self.show_help || self.info.is_some()) && self.error_message.is_none() =>
-            {
+            // A click dismisses an error, and nothing under it reacts
+            MouseEventKind::Down(MouseButton::Left) if self.error_message.is_some() => self.error_message = None,
+            // The buttons of a modal work; a click outside of it closes it
+            MouseEventKind::Down(MouseButton::Left) if self.active_modal.is_some() => {
                 match self.areas.hit(position) {
                     Some((area, target)) => self.click(area, target, mouse.column, now),
-                    None if !self.areas.popup.contains(position) => {
-                        if self.show_help {
-                            self.show_help = false;
-                        } else {
-                            self.info = None;
-                        }
-                    }
+                    None if !self.areas.popup.contains(position) => self.close_modal(),
                     None => return false,
                 }
             }
-            // A click closes a popup, and nothing under it reacts
-            MouseEventKind::Down(MouseButton::Left) if popup => {
-                self.error_message = None;
-                self.mirrors_scroll = None;
-            }
             MouseEventKind::Down(MouseButton::Middle) if !popup => match self.areas.hit(position) {
-                Some((_, Target::Result(index) | Target::ResultMark(index))) => self.open_info(index),
+                Some((_, Target::Result(index) | Target::ResultMark(index))) => {
+                    self.blur_search();
+                    self.open_info(index);
+                }
                 _ => return false,
             },
-            MouseEventKind::ScrollUp if self.mirrors_scroll.is_some() || self.info.is_some() || self.show_help => {
+            MouseEventKind::ScrollUp if self.active_modal.is_some() && self.error_message.is_none() => {
                 self.scroll(KeyCode::Up);
             }
-            MouseEventKind::ScrollDown if self.mirrors_scroll.is_some() || self.info.is_some() || self.show_help => {
+            MouseEventKind::ScrollDown if self.active_modal.is_some() && self.error_message.is_none() => {
                 self.scroll(KeyCode::Down);
             }
             MouseEventKind::Down(MouseButton::Left) => match self.areas.hit(position) {
@@ -605,30 +632,34 @@ impl App {
         let double = previous.is_some_and(|(at, t)| t == target && now.duration_since(at) <= DOUBLE_CLICK);
 
         // A click elsewhere ends an edit, dropping text that cannot be committed
-        if self.editing.is_some() && !matches!(target, Target::Key(_) | Target::FieldText) && !self.commit_edit() {
-            self.editing = None;
+        if self.editing().is_some() && !matches!(target, Target::Key(_) | Target::FieldText) && !self.commit_edit() {
+            self.input_focus = InputFocus::Normal;
+        }
+        if !matches!(target, Target::Key(_) | Target::SearchText) {
+            self.blur_search();
         }
 
         match target {
             Target::Key(code) => self.handle_key(KeyEvent::from(code)),
-            Target::Tab(screen) => self.open_tab(screen),
-            Target::Feed(tab) => self.open_feed(tab),
-            Target::Menu(index) => {
-                self.menu_cursor = index;
-                self.handle_key(KeyEvent::from(KeyCode::Enter));
-            }
+            Target::Tab(tab) => self.switch_tab(tab),
+            Target::Help => self.active_modal = Some(Modal::Help { scroll: 0 }),
+            Target::Feed(tab) => self.open_feed(FeedSource::TABS[tab].clone()),
+            Target::ClearSearch => self.exit_search(),
             Target::SearchText => {
+                if !matches!(self.input_focus, InputFocus::BrowseSearch) {
+                    self.focus_search();
+                }
                 let column = column - area.x + self.areas.text_scroll;
                 self.search_cursor = byte_at_column(&self.search_query, column.into());
             }
             Target::FieldText => {
-                if let Some(edit) = &mut self.editing {
+                if let InputFocus::OptionEdit(edit) = &mut self.input_focus {
                     let column = column - area.x + self.areas.text_scroll;
                     edit.cursor = byte_at_column(&edit.text, column.into());
                 }
             }
             Target::FolderText => {
-                if let Some(prompt) = self.info.as_mut().and_then(|i| i.folder.as_mut()) {
+                if let Some(Modal::Folder(prompt)) = &mut self.active_modal {
                     let column = column - area.x + self.areas.text_scroll;
                     prompt.cursor = byte_at_column(&prompt.text, column.into());
                 }
@@ -654,24 +685,15 @@ impl App {
         }
     }
 
-    fn open_tab(&mut self, screen: Screen) {
-        if screen == self.screen {
-            return;
-        }
-        // Its result would switch the screen again
-        self.cancel_search();
-        self.previous_screen = std::mem::replace(&mut self.screen, screen);
-        self.fill_scroll();
-    }
-
     /// The view asked for; without one, the terminal width decides
     pub fn wanted_view(&self) -> Option<ViewMode> {
         self.view_choice.or(self.config.view)
     }
 
-    /// All results start at the first page: load it if Scroll is showing a later one
+    /// All results start at the first page: load it when Scroll takes over from a later one
     fn fill_scroll(&mut self) {
-        if self.screen == Screen::Results && self.wanted_view() == Some(ViewMode::Scroll) && self.first_page > 1 {
+        let switched = self.view_mode != ViewMode::Scroll && self.wanted_view() == Some(ViewMode::Scroll);
+        if self.active_tab == ActiveTab::Browse && switched && self.first_page > 1 {
             self.reload(1);
         }
     }
@@ -685,60 +707,15 @@ impl App {
         }
     }
 
-    fn handle_main_menu(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.menu_cursor > 0 {
-                    self.menu_cursor -= 1;
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.menu_cursor < 3 {
-                    self.menu_cursor += 1;
-                }
-            }
+    /// Keys of the focused search bar
+    fn handle_search(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => self.blur_search(),
             KeyCode::Enter => {
-                match self.menu_cursor {
-                    0 => {
-                        // Search
-                        self.previous_screen = Screen::MainMenu;
-                        self.screen = Screen::Search;
-                        self.search_cursor = self.search_query.len();
-                    }
-                    1 => {
-                        // Options
-                        self.previous_screen = Screen::MainMenu;
-                        self.screen = Screen::Options;
-                        self.options_cursor = 0;
-                    }
-                    2 => {
-                        // Downloads
-                        self.previous_screen = Screen::MainMenu;
-                        self.screen = Screen::Downloads;
-                        self.downloads_state.select(Some(0));
-                    }
-                    3 => {
-                        // Quit
-                        self.should_quit = true;
-                    }
-                    _ => {}
-                }
-            }
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_search(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.cancel_search();
-                self.screen = Screen::MainMenu;
-            }
-            KeyCode::Enter => {
-                if !self.search_query.is_empty() {
+                if self.search_query.is_empty() {
+                    self.blur_search();
+                } else {
+                    self.input_focus = InputFocus::Normal;
                     self.load_page(FeedSource::Search(self.search_query.clone()), 1);
                 }
             }
@@ -746,14 +723,10 @@ impl App {
         }
     }
 
-    fn handle_options(&mut self, key: KeyEvent) {
+    fn handle_options(&mut self, code: KeyCode) {
         self.notice = None;
         let item = OptionItem::ALL[self.options_cursor];
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('b') => {
-                self.screen = self.previous_screen.clone();
-                self.fill_scroll();
-            }
+        match code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.options_cursor = self.options_cursor.saturating_sub(1);
             }
@@ -807,7 +780,7 @@ impl App {
             *flag = !*flag;
         } else if let Some(text) = item.text(&mut self.config) {
             let text = text.clone();
-            self.editing = Some(TextEdit { item, cursor: text.len(), text, error: None });
+            self.input_focus = InputFocus::OptionEdit(TextEdit { item, cursor: text.len(), text, error: None });
         }
     }
 
@@ -816,9 +789,9 @@ impl App {
             KeyCode::Enter => {
                 self.commit_edit();
             }
-            KeyCode::Esc => self.editing = None,
+            KeyCode::Esc => self.input_focus = InputFocus::Normal,
             code => {
-                if let Some(edit) = &mut self.editing {
+                if let InputFocus::OptionEdit(edit) = &mut self.input_focus {
                     edit_text(&mut edit.text, &mut edit.cursor, code);
                     edit.error = None;
                 }
@@ -828,7 +801,7 @@ impl App {
 
     /// Store the edited text. Returns false, and goes on editing, if it is no directory.
     fn commit_edit(&mut self) -> bool {
-        let Some(edit) = &mut self.editing else { return true };
+        let InputFocus::OptionEdit(edit) = &mut self.input_focus else { return true };
         if let Some(value) = edit.item.text(&mut self.config) {
             // Untouched text stays as written, with its "~"
             if edit.item == OptionItem::ComicVineKey {
@@ -843,7 +816,7 @@ impl App {
                 }
             }
         }
-        self.editing = None;
+        self.input_focus = InputFocus::Normal;
         true
     }
 
@@ -872,24 +845,16 @@ impl App {
         }
     }
 
-    fn handle_results(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.cancel_search();
-                self.screen = Screen::Search;
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.step_results(Step::Up);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.step_results(Step::Down);
-            }
-            KeyCode::Left | KeyCode::Char('h') if self.view_mode != ViewMode::List => {
-                self.step_results(Step::Left);
-            }
-            KeyCode::Right | KeyCode::Char('l') if self.view_mode != ViewMode::List => {
-                self.step_results(Step::Right);
-            }
+    fn handle_browse(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('/') => self.focus_search(),
+            KeyCode::Char(c @ '1'..='6') => self.open_feed(FeedSource::TABS[c as usize - '1' as usize].clone()),
+            KeyCode::Char('[') => self.cycle_feed(FeedSource::TABS.len() - 1),
+            KeyCode::Char(']') => self.cycle_feed(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step_results(Step::Up),
+            KeyCode::Down | KeyCode::Char('j') => self.step_results(Step::Down),
+            KeyCode::Left | KeyCode::Char('h') => self.step_results(Step::Left),
+            KeyCode::Right | KeyCode::Char('l') => self.step_results(Step::Right),
             KeyCode::Char('v') => {
                 let next = match self.view_mode {
                     ViewMode::List => ViewMode::Grid,
@@ -904,12 +869,14 @@ impl App {
                     self.fill_scroll();
                 }
             }
-            KeyCode::Char(' ') => {
-                self.toggle_selected(selected(&self.results_state));
-            }
+            KeyCode::Char(' ') => self.toggle_selected(selected(&self.results_state)),
             KeyCode::Char('a') => {
-                // Select all
-                self.selected_indices = (0..self.comics.len()).collect();
+                // Select all, or nothing when all are
+                self.selected_indices = if self.selected_indices.len() == self.comics.len() {
+                    Vec::new()
+                } else {
+                    (0..self.comics.len()).collect()
+                };
             }
             KeyCode::Char('n') if self.view_mode != ViewMode::Scroll => {
                 if !self.is_loading {
@@ -923,27 +890,36 @@ impl App {
             }
             KeyCode::Char('i') => self.open_info(selected(&self.results_state)),
             KeyCode::Enter if !self.comics.is_empty() => {
-                // Start downloads for selected (or current if none selected)
-                let indices: Vec<usize> = if self.selected_indices.is_empty() {
-                    vec![selected(&self.results_state)]
-                } else {
-                    self.selected_indices.clone()
-                };
-
-                for idx in indices {
-                    if let Some(comic) = self.comics.get(idx) {
-                        let output = self.config.output_dir.clone();
-                        self.queue(comic.title.clone(), comic.page_url.clone(), output);
-                    }
-                }
-
-                // Start downloads
-                self.update_downloads();
+                let comics = self.chosen_comics();
                 self.selected_indices.clear();
-                self.screen = Screen::Downloads;
+                self.download(comics, self.config.output_dir.clone());
+            }
+            KeyCode::Char('D') if !self.comics.is_empty() => {
+                let text = self.config.output_dir.clone();
+                let comics = self.chosen_comics();
+                self.active_modal = Some(Modal::Folder(FolderPrompt::new(text, comics, None)));
             }
             _ => {}
         }
+    }
+
+    /// The selected results, or the one under the cursor without a selection
+    fn chosen_comics(&self) -> Vec<ComicResult> {
+        let indices = if self.selected_indices.is_empty() {
+            vec![selected(&self.results_state)]
+        } else {
+            self.selected_indices.clone()
+        };
+        indices.iter().filter_map(|&i| self.comics.get(i).cloned()).collect()
+    }
+
+    /// Queue these comics into `output_dir`, and show the downloads
+    pub(crate) fn download(&mut self, comics: Vec<ComicResult>, output_dir: String) {
+        for comic in comics {
+            self.queue(comic.title, comic.page_url, output_dir.clone());
+        }
+        self.update_downloads();
+        self.switch_tab(ActiveTab::Downloads);
     }
 
     /// Add a download. Later changes of the settings leave it alone.
@@ -987,11 +963,8 @@ impl App {
         }
     }
 
-    fn handle_downloads(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.screen = Screen::MainMenu;
-            }
+    fn handle_downloads(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Up | KeyCode::Char('k') => {
                 move_up(&mut self.downloads_state);
             }
@@ -1023,7 +996,7 @@ impl App {
             KeyCode::Char('v') => {
                 // View the URLs of the selected download
                 if selected(&self.downloads_state) < self.downloads.len() {
-                    self.mirrors_scroll = Some(0);
+                    self.active_modal = Some(Modal::Mirrors { scroll: 0 });
                 }
             }
             _ => {}
@@ -1038,6 +1011,7 @@ impl App {
         self.is_loading = true;
         self.status_message = format!("Loading {} (page {page})...", feed.label());
         self.loading_feed = Some(feed.clone());
+        self.remember(&feed);
 
         let (id, client, sender) = (self.search_id, self.client.clone(), self.sender.clone());
         self.search = Some(tokio::spawn(async move {
@@ -1045,6 +1019,12 @@ impl App {
             // Fails only when the app is quitting
             let _ = sender.send(Message::Search { id, feed, page, result });
         }));
+    }
+
+    fn remember(&mut self, feed: &FeedSource) {
+        if !matches!(feed, FeedSource::Search(_)) {
+            self.last_browse_feed = feed.clone();
+        }
     }
 
     fn cancel_search(&mut self) {
@@ -1083,7 +1063,7 @@ impl App {
                 return;
             }
         };
-        let next = self.results_feed.as_ref() == Some(&feed) && page == self.current_page + 1;
+        let next = self.active_feed == feed && page == self.current_page + 1;
         if found.is_empty() {
             self.no_more |= next;
             let message = if page == 1 { "No results found." } else { "No more results." };
@@ -1100,21 +1080,21 @@ impl App {
             format!("Page {} - {} of {} results match the filters", page, found.len(), total)
         };
         self.current_page = page;
-        // Added below what is shown: cursor, selection and screen stay
+        // Added below what is shown: cursor and selection stay
         if next && self.wanted_view() == Some(ViewMode::Scroll) {
             self.comics.extend(found);
             return;
         }
         self.covers.start_page();
         self.comics = found;
-        self.results_feed = Some(feed);
+        self.remember(&feed);
+        self.active_feed = feed;
         self.first_page = page;
         self.no_more = false;
         self.selected_indices.clear();
         self.last_click = None;
         self.results_state = ListState::default().with_selected(Some(0));
         self.grid_scroll_row = 0;
-        self.screen = Screen::Results;
     }
 
     /// Start the next waiting download if none is running
@@ -1317,12 +1297,6 @@ mod tests {
             .collect()
     }
 
-    fn press(app: &mut App, codes: &[KeyCode]) {
-        for &code in codes {
-            app.handle_search(KeyEvent::from(code));
-        }
-    }
-
     /// Draw the app in a terminal of this size, as the event loop does before each event
     fn draw(app: &mut App, width: u16, height: u16) {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -1381,17 +1355,17 @@ mod tests {
     async fn default_view_comes_from_the_settings() {
         let mut a = results(9, 100, 40);
         a.handle_key(KeyEvent::from(KeyCode::Char('v')));
-        a.open_tab(Screen::Options);
+        a.switch_tab(ActiveTab::Options);
         a.options_cursor = index_of(OptionItem::DefaultView);
         // Auto, then List: it wins over the view switched to before
         a.handle_key(KeyEvent::from(KeyCode::Enter));
-        a.open_tab(Screen::Results);
+        a.switch_tab(ActiveTab::Browse);
         draw(&mut a, 100, 40);
         assert_eq!(a.view_mode, ViewMode::List);
 
         // Scroll, chosen while a later page is up, loads from the first one
         a.show_page(q(), 3, Ok(comics(&["T"; 9])));
-        a.open_tab(Screen::Options);
+        a.switch_tab(ActiveTab::Options);
         a.handle_key(KeyEvent::from(KeyCode::Enter));
         a.handle_key(KeyEvent::from(KeyCode::Enter));
         a.handle_key(KeyEvent::from(KeyCode::Esc));
@@ -1415,15 +1389,15 @@ mod tests {
         a.handle_key(KeyEvent::from(KeyCode::Down));
         assert!(a.is_loading && a.status_message.contains("page 2"));
 
-        // The page arrives while another screen is up
-        a.screen = Screen::Downloads;
+        // The page arrives while another tab is up
+        a.active_tab = ActiveTab::Downloads;
         a.show_page(q(), 2, Ok(comics(&["U"; 3])));
         assert_eq!((a.comics.len(), a.first_page, a.current_page), (12, 1, 2));
         assert_eq!((cursor(&a), a.selected_indices.clone()), (4, vec![1]));
-        assert_eq!(a.screen, Screen::Downloads);
+        assert_eq!(a.active_tab, ActiveTab::Downloads);
 
         // Past the last page, nothing more is asked for
-        a.screen = Screen::Results;
+        a.active_tab = ActiveTab::Browse;
         a.cancel_search();
         a.show_page(q(), 3, Ok(Vec::new()));
         for _ in 0..4 {
@@ -1462,9 +1436,7 @@ mod tests {
         draw(&mut a, 100, 40);
         click(&mut a, Target::Feed(3));
         assert_eq!(loading(&a), FeedSource::Image);
-        keys(&mut a, &[KeyCode::Char('/')]);
-        assert!(a.screen == Screen::Search && a.loading_feed.is_none());
-        keys(&mut a, &[KeyCode::Char('1'), KeyCode::Char('/')]);
+        keys(&mut a, &[KeyCode::Char('/'), KeyCode::Char('1'), KeyCode::Char('/')]);
         assert_eq!(a.search_query, "1/");
     }
 
@@ -1527,14 +1499,14 @@ mod tests {
     fn wheel_is_safe_without_items() {
         let mut a = app(&["--min", "5"]);
         a.show_page(q(), 1, Ok(comics(&["A #1"])));
-        for screen in [Screen::Results, Screen::Downloads] {
-            a.screen = screen;
+        for tab in [ActiveTab::Browse, ActiveTab::Downloads] {
+            a.active_tab = tab;
             draw(&mut a, 100, 30);
             for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
                 mouse(&mut a, kind, (5, 10), Instant::now());
             }
         }
-        a.screen = Screen::Results;
+        a.active_tab = ActiveTab::Browse;
         a.handle_key(KeyEvent::from(KeyCode::Char(' ')));
         assert!(a.selected_indices.is_empty() && cursor(&a) == 0);
     }
@@ -1544,8 +1516,9 @@ mod tests {
         let mut a = results(9, 100, 40);
         click(&mut a, Target::Key(KeyCode::Char('n')));
         assert!(a.is_loading && a.status_message.contains("page 2"));
-        click(&mut a, Target::Tab(Screen::Options));
-        assert!(!a.is_loading && a.screen == Screen::Options);
+        click(&mut a, Target::Tab(ActiveTab::Options));
+        // The page stays on its way
+        assert!(a.is_loading && a.active_tab == ActiveTab::Options);
 
         draw(&mut a, 100, 40);
         click(&mut a, Target::Option(1));
@@ -1553,25 +1526,24 @@ mod tests {
         click(&mut a, Target::Key(KeyCode::Char('+')));
         assert_eq!(a.config.min, Some(1));
         click(&mut a, Target::Key(KeyCode::Esc));
-        assert_eq!(a.screen, Screen::Results);
+        assert_eq!(a.active_tab, ActiveTab::Browse);
 
-        a.screen = Screen::MainMenu;
         draw(&mut a, 100, 40);
-        click(&mut a, Target::Menu(3));
-        assert!(a.should_quit);
+        click(&mut a, Target::Help);
+        assert!(matches!(a.active_modal, Some(Modal::Help { .. })));
     }
 
     #[test]
     fn popup_takes_the_click() {
         let mut a = results(9, 100, 40);
         let third = place(&a, Target::Result(3));
-        a.show_help = true;
+        a.active_modal = Some(Modal::Help { scroll: 0 });
         // The wheel scrolls the help, not what is under it
         mouse(&mut a, MouseEventKind::ScrollDown, third, Instant::now());
         assert_eq!(cursor(&a), 0);
         draw(&mut a, 100, 40);
         click_at(&mut a, (0, 0), Instant::now());
-        assert!(!a.show_help && cursor(&a) == 0);
+        assert!(a.active_modal.is_none() && cursor(&a) == 0);
     }
 
     #[test]
@@ -1585,6 +1557,7 @@ mod tests {
             assert_eq!(a.search_cursor, expected, "column {column}");
         }
         // A long query is scrolled to its end
+        a.input_focus = InputFocus::BrowseSearch;
         a.search_query = "x".repeat(100);
         a.search_cursor = 100;
         draw(&mut a, 60, 24);
@@ -1596,12 +1569,13 @@ mod tests {
     fn search_box_handles_multibyte_input() {
         use KeyCode::{Backspace, Char, Left, Right};
         let mut a = app(&[]);
-        press(&mut a, &"Astérix".chars().map(Char).collect::<Vec<_>>());
-        press(&mut a, &[Left, Left, Left, Backspace, Char('é'), Char('a'), Right, Right, Right, Right, Char('!')]);
+        keys(&mut a, &[KeyCode::Char('/')]);
+        keys(&mut a, &"Astérix".chars().map(Char).collect::<Vec<_>>());
+        keys(&mut a, &[Left, Left, Left, Backspace, Char('é'), Char('a'), Right, Right, Right, Right, Char('!')]);
         assert_eq!(a.search_query, "Astéarix!");
-        press(&mut a, &[Left; 20]);
+        keys(&mut a, &[Left; 20]);
         assert_eq!(a.search_cursor, 0);
-        press(&mut a, &[Backspace, Char('é')]);
+        keys(&mut a, &[Backspace, Char('é')]);
         assert_eq!(a.search_query, "éAstéarix!");
     }
 
@@ -1610,15 +1584,124 @@ mod tests {
         assert_eq!(app(&["-q", "Astérix"]).search_cursor, "Astérix".len());
     }
 
+    #[tokio::test]
+    async fn launches_into_browse_and_query_escapes_to_latest() {
+        let a = app(&[]);
+        assert!(a.active_tab == ActiveTab::Browse && a.active_feed == FeedSource::Latest);
+        let mut a = app(&["-q", "saga"]);
+        assert!(a.active_tab == ActiveTab::Browse && a.is_searching());
+        assert_eq!(a.last_browse_feed, FeedSource::Latest);
+        keys(&mut a, &[KeyCode::Esc]);
+        assert_eq!(a.loading_feed, Some(FeedSource::Latest));
+        assert!(!a.is_searching() && a.search_query.is_empty());
+    }
+
     #[test]
-    fn quit_keys_quit() {
-        let mut a = app(&[]);
-        a.handle_main_menu(KeyEvent::from(KeyCode::Char('q')));
+    fn tabs_cycle_and_keep_browse_state() {
+        let mut a = results(9, 100, 40);
+        a.show_page(FeedSource::Marvel, 3, Ok(comics(&["T"; 9])));
+        keys(&mut a, &[KeyCode::Right, KeyCode::Char(' ')]);
+        for expected in [ActiveTab::Downloads, ActiveTab::Options, ActiveTab::Browse] {
+            keys(&mut a, &[KeyCode::Tab]);
+            draw(&mut a, 100, 40);
+            assert_eq!(a.active_tab, expected);
+        }
+        for expected in [ActiveTab::Options, ActiveTab::Downloads, ActiveTab::Browse] {
+            keys(&mut a, &[KeyCode::BackTab]);
+            assert_eq!(a.active_tab, expected);
+        }
+        assert_eq!((a.active_feed.clone(), a.current_page, a.comics.len()), (FeedSource::Marvel, 3, 9));
+        assert_eq!((cursor(&a), a.selected_indices.clone()), (1, vec![1]));
+        assert!(!a.is_loading);
+    }
+
+    #[tokio::test]
+    async fn escape_unwinds_one_layer_at_a_time() {
+        let mut a = results(9, 100, 40);
+        // Modal, then what is under it
+        keys(&mut a, &[KeyCode::Char('i'), KeyCode::Char('D'), KeyCode::Esc]);
+        assert!(matches!(a.active_modal, Some(Modal::Info(_))));
+        keys(&mut a, &[KeyCode::Esc]);
+        assert!(a.active_modal.is_none() && a.is_searching());
+        // Typing, without leaving the search
+        keys(&mut a, &[KeyCode::Char('/'), KeyCode::Char('x'), KeyCode::Esc]);
+        assert!(matches!(a.input_focus, InputFocus::Normal) && a.is_searching() && !a.is_loading);
+        assert_eq!(a.search_query, "q");
+        // Search results
+        keys(&mut a, &[KeyCode::Esc]);
+        assert_eq!(a.loading_feed, Some(FeedSource::Latest));
+        // Other tabs
+        for tab in [ActiveTab::Downloads, ActiveTab::Options] {
+            a.active_tab = tab;
+            keys(&mut a, &[KeyCode::Esc]);
+            assert_eq!(a.active_tab, ActiveTab::Browse);
+        }
+        // Nothing left
+        a.cancel_search();
+        a.show_page(FeedSource::Latest, 1, Ok(comics(&["T"; 3])));
+        keys(&mut a, &[KeyCode::Esc]);
+        assert!(!a.is_loading && !a.should_quit && a.active_tab == ActiveTab::Browse);
+        keys(&mut a, &[KeyCode::Char('q')]);
         assert!(a.should_quit);
+    }
+
+    #[tokio::test]
+    async fn every_way_out_of_a_search_reaches_its_feed() {
+        let searching = || {
+            let mut a = results(9, 100, 40);
+            a.last_browse_feed = FeedSource::DC;
+            a
+        };
+        let mut a = searching();
+        click(&mut a, Target::ClearSearch);
+        assert_eq!(a.loading_feed, Some(FeedSource::DC));
+        let mut a = searching();
+        click(&mut a, Target::Feed(1));
+        assert_eq!(a.loading_feed, Some(FeedSource::Marvel));
+        for (n, feed) in FeedSource::TABS.iter().enumerate() {
+            let mut a = searching();
+            keys(&mut a, &[KeyCode::Char(char::from(b'1' + n as u8))]);
+            assert_eq!(a.loading_feed.as_ref(), Some(feed));
+            assert!(a.search_query.is_empty() && !a.is_searching());
+        }
+        // Submitting searches and leaves the bar
+        let mut a = searching();
+        keys(&mut a, &[KeyCode::Char('/'), KeyCode::Char('z'), KeyCode::Enter]);
+        assert!(matches!(a.input_focus, InputFocus::Normal));
+        assert_eq!(a.loading_feed, Some(FeedSource::Search("qz".into())));
+        assert_eq!(a.last_browse_feed, FeedSource::DC);
+    }
+
+    #[test]
+    fn typing_never_fires_shortcuts() {
+        use KeyCode::{BackTab, Char, Enter, Tab};
+        let typed: Vec<KeyCode> = "q?123456jkhl/Dv".chars().map(Char).chain([Tab, BackTab]).collect();
         let mut a = app(&[]);
-        a.menu_cursor = 3;
-        a.handle_main_menu(KeyEvent::from(KeyCode::Enter));
-        assert!(a.should_quit);
+        keys(&mut a, &[Char('/')]);
+        keys(&mut a, &typed);
+        assert_eq!(a.search_query, "q?123456jkhl/Dv");
+        assert!(a.active_tab == ActiveTab::Browse && a.active_modal.is_none() && !a.should_quit && !a.is_loading);
+
+        let mut a = options(&[]);
+        a.options_cursor = index_of(OptionItem::ComicVineKey);
+        keys(&mut a, &[Enter]);
+        keys(&mut a, &typed);
+        assert_eq!(a.editing().unwrap().text, "q?123456jkhl/Dv");
+        assert!(a.active_tab == ActiveTab::Options && a.active_modal.is_none() && !a.should_quit);
+    }
+
+    #[tokio::test]
+    async fn folder_prompt_downloads_the_selection() {
+        let dir = crate::download::tests::temp_dir();
+        let mut a = results(3, 100, 40);
+        a.config.output_dir = dir.to_str().unwrap().into();
+        keys(&mut a, &[KeyCode::Char('a'), KeyCode::Char('a')]);
+        assert!(a.selected_indices.is_empty());
+        keys(&mut a, &[KeyCode::Char('a'), KeyCode::Char('D'), KeyCode::Enter]);
+        assert_eq!((a.downloads.len(), a.active_tab), (3, ActiveTab::Downloads));
+        assert!(a.selected_indices.is_empty() && a.active_modal.is_none());
+        a.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1654,7 +1737,7 @@ mod tests {
             source_type,
         };
         let mut a = app(&[]);
-        a.screen = Screen::Downloads;
+        a.active_tab = ActiveTab::Downloads;
         a.downloads = vec![DownloadTask::new(1, "T".into(), "https://page/".into())];
         a.downloads[0].status = DownloadStatus::Downloading;
         a.handle_download_event(
@@ -1675,7 +1758,7 @@ mod tests {
         a.handle_download_event(1, DownloadEvent::Finished(Ok(Outcome::LinksSaved("/d/T_links.txt".into()))));
         assert!(screen(&mut a).contains("[Saved Links]"));
 
-        a.handle_downloads(KeyEvent::from(KeyCode::Char('v')));
+        a.handle_downloads(KeyCode::Char('v'));
         let shown = screen(&mut a);
         for part in ["https://one/", "https://two/", "https://three/", "failed: HTTP 403", "/d/T_links.txt"] {
             assert!(shown.contains(part), "{part} is not shown");
@@ -1683,9 +1766,11 @@ mod tests {
         a.handle_key(KeyEvent::from(KeyCode::Down));
         screen(&mut a);
         // Everything fits, so there is nothing to scroll
-        assert_eq!(a.mirrors_scroll, Some(0));
+        assert!(matches!(a.active_modal, Some(Modal::Mirrors { scroll: 0 })));
         a.handle_key(KeyEvent::from(KeyCode::Char('c')));
-        assert_eq!(a.mirrors_scroll, None);
+        assert!(a.active_modal.is_some());
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.active_modal.is_none());
     }
 
     #[tokio::test]
@@ -1701,9 +1786,9 @@ mod tests {
         a.update_downloads();
         assert_eq!(status(&a), [Downloading, Pending, Pending]);
 
-        a.handle_downloads(KeyEvent::from(KeyCode::Char('c')));
-        a.handle_downloads(KeyEvent::from(KeyCode::Down));
-        a.handle_downloads(KeyEvent::from(KeyCode::Char('c')));
+        a.handle_downloads(KeyCode::Char('c'));
+        a.handle_downloads(KeyCode::Down);
+        a.handle_downloads(KeyCode::Char('c'));
         assert_eq!(status(&a), [Cancelled, Cancelled, Pending]);
 
         // The next one starts once the cancelled one has cleaned up
@@ -1714,9 +1799,9 @@ mod tests {
         assert_eq!(status(&a), [Cancelled, Cancelled, Downloading]);
         a.handle_download_event(3, DownloadEvent::Extracting { size: 5 });
         assert_eq!(status(&a), [Cancelled, Cancelled, Extracting]);
-        a.handle_downloads(KeyEvent::from(KeyCode::Char('d')));
+        a.handle_downloads(KeyCode::Char('d'));
         assert_eq!(status(&a), [Extracting]);
-        a.screen = Screen::Downloads;
+        a.active_tab = ActiveTab::Downloads;
         assert!(screen(&mut a).contains("[Extracting...]"));
         let saved = Saved { size: 5, folder: "/d/Pack".into(), files: Some(5), note: None };
         a.handle_download_event(3, DownloadEvent::Finished(Ok(Outcome::Saved(saved))));
@@ -1733,7 +1818,7 @@ mod tests {
 
     fn options(args: &[&str]) -> App {
         let mut a = app(args);
-        a.screen = Screen::Options;
+        a.active_tab = ActiveTab::Options;
         a
     }
 
@@ -1768,7 +1853,7 @@ mod tests {
             draw(&mut a, 100, 40);
             click(&mut a, Target::Option(index_of(item)));
             assert_eq!((flag(&mut a, item), a.options_cursor), (!start, index_of(item)), "{item:?}");
-            assert!(a.unsaved() && a.editing.is_none());
+            assert!(a.unsaved() && a.editing().is_none());
         }
     }
 
@@ -1803,13 +1888,13 @@ mod tests {
         let before = a.config.clone();
         a.options_cursor = index_of(OptionItem::OutputDir);
         keys(&mut a, &[Enter, Home]);
-        assert_eq!(a.editing.as_ref().unwrap().cursor, 0);
+        assert_eq!(a.editing().unwrap().cursor, 0);
         keys(&mut a, &[End, Char('/'), Char('é'), Char('漫'), Char('?'), Left, Left, Backspace, Right, Char(' ')]);
-        assert_eq!(a.editing.as_ref().unwrap().text, "~/Downloads/Comics/漫 ?");
-        assert!(!a.show_help);
+        assert_eq!(a.editing().unwrap().text, "~/Downloads/Comics/漫 ?");
+        assert!(a.active_modal.is_none());
         assert!(screen(&mut a).contains("~/Downloads/Comics/漫"));
         keys(&mut a, &[Esc]);
-        assert!(a.editing.is_none() && a.screen == Screen::Options);
+        assert!(a.editing().is_none() && a.active_tab == ActiveTab::Options);
         assert_eq!(a.config, before);
 
         // Committing untouched text leaves it as written
@@ -1833,16 +1918,16 @@ mod tests {
             retype(&mut a, "~/Bandes dessinées");
             let value = item.text(&mut a.config).unwrap().clone();
             assert_eq!(PathBuf::from(&value), home.join("Bandes dessinées"));
-            assert!(a.editing.is_none());
+            assert!(a.editing().is_none());
 
             retype(&mut a, "~nobody/x");
-            assert!(a.editing.as_ref().unwrap().error.is_some());
+            assert!(a.editing().unwrap().error.is_some());
             keys(&mut a, &[Esc]);
             assert_eq!(*item.text(&mut a.config).unwrap(), value);
 
             // Only the staging directory may be empty
             retype(&mut a, "");
-            assert_eq!(a.editing.is_some(), item == OptionItem::OutputDir);
+            assert_eq!(a.editing().is_some(), item == OptionItem::OutputDir);
         }
     }
 
@@ -1854,11 +1939,11 @@ mod tests {
         draw(&mut a, 100, 30);
         let (area, _) = a.areas.targets.iter().find(|(_, t)| *t == Target::FieldText).cloned().unwrap();
         click_at(&mut a, (area.x + 2, area.y), Instant::now());
-        assert_eq!(a.editing.as_ref().unwrap().cursor, 2);
+        assert_eq!(a.editing().unwrap().cursor, 2);
         keys(&mut a, &[KeyCode::Char('x')]);
         draw(&mut a, 100, 30);
         click(&mut a, Target::Option(0));
-        assert!(a.editing.is_none() && a.options_cursor == 0);
+        assert!(a.editing().is_none() && a.options_cursor == 0);
         assert!(a.config.output_dir.ends_with("/xDownloads/Comics"), "{}", a.config.output_dir);
     }
 
@@ -1869,7 +1954,7 @@ mod tests {
         let open = |args: &[&str]| {
             let args = Args::parse_from([&["x"], args].concat());
             let mut a = App::new(args, Some(path.clone())).unwrap();
-            a.screen = Screen::Options;
+            a.active_tab = ActiveTab::Options;
             a
         };
         let mut a = open(&[]);

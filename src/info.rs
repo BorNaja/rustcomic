@@ -1,6 +1,6 @@
 //! The Info pane: details of one comic, fetched when asked for.
 
-use crate::app::{directory, edit_text, App, Message, Screen};
+use crate::app::{directory, edit_text, App, Message, Modal};
 use crate::comicvine::{self, ComicVineMatch, MergedMetadata};
 use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
@@ -11,6 +11,16 @@ pub struct FolderPrompt {
     pub text: String,
     pub cursor: usize,
     pub error: Option<String>,
+    /// What goes into it
+    pub comics: Vec<ComicResult>,
+    /// The Info pane it was opened from
+    pub back: Option<InfoPane>,
+}
+
+impl FolderPrompt {
+    pub fn new(text: String, comics: Vec<ComicResult>, back: Option<InfoPane>) -> Self {
+        Self { cursor: text.len(), text, error: None, comics, back }
+    }
 }
 
 /// What is known from ComicVine about one page, kept for the session
@@ -38,14 +48,22 @@ pub struct InfoPane {
     pub scroll: u16,
     /// Why the details could not be loaded
     pub error: Option<String>,
-    pub folder: Option<FolderPrompt>,
 }
 
 impl App {
+    /// The Info pane, also while the folder prompt is over it
+    fn info_mut(&mut self) -> Option<&mut InfoPane> {
+        match &mut self.active_modal {
+            Some(Modal::Info(info)) => Some(info),
+            Some(Modal::Folder(prompt)) => prompt.back.as_mut(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn open_info(&mut self, index: usize) {
         let Some(comic) = self.comics.get(index) else { return };
         self.results_state.select(Some(index));
-        self.info = Some(InfoPane { comic: comic.clone(), scroll: 0, error: None, folder: None });
+        self.active_modal = Some(Modal::Info(InfoPane { comic: comic.clone(), scroll: 0, error: None }));
         let url = comic.page_url.clone();
         // Again after a failure, not after an answer
         if !self.vine_states.get(&url).is_some_and(|s| s.loading || s.meta.is_some()) {
@@ -65,7 +83,7 @@ impl App {
 
     /// Fetch the matches of the shown comic, and the details of the one at `chosen`
     fn ask_vine(&mut self, chosen: usize) {
-        let Some(info) = &self.info else { return };
+        let Some(Modal::Info(info)) = &self.active_modal else { return };
         let Some(vine) = self.vine_client() else { return };
         let (url, title) = (info.comic.page_url.clone(), info.comic.title.clone());
         let state = self.vine_states.entry(url.clone()).or_default();
@@ -112,7 +130,7 @@ impl App {
 
     /// `m`: the next of the matches, or another try after a failure
     fn next_match(&mut self) {
-        let Some(info) = &self.info else { return };
+        let Some(Modal::Info(info)) = &self.active_modal else { return };
         let Some(state) = self.vine_states.get_mut(&info.comic.page_url) else {
             return self.ask_vine(0);
         };
@@ -132,7 +150,7 @@ impl App {
                 self.details.insert(url, details);
             }
             Err(e) => {
-                if let Some(info) = self.info.as_mut().filter(|i| i.comic.page_url == url) {
+                if let Some(info) = self.info_mut().filter(|i| i.comic.page_url == url) {
                     info.error = Some(format!("{e:#}"));
                 }
             }
@@ -140,29 +158,50 @@ impl App {
     }
 
     pub(crate) fn handle_info(&mut self, code: KeyCode) {
-        let Some(info) = &mut self.info else { return };
         match code {
-            KeyCode::Esc | KeyCode::Char('i') => self.info = None,
+            KeyCode::Esc | KeyCode::Char('i') => self.close_modal(),
             // The draw keeps this within the text
-            KeyCode::Up | KeyCode::Char('k') => info.scroll = info.scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => info.scroll = info.scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(info) = self.info_mut() {
+                    info.scroll = info.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(info) = self.info_mut() {
+                    info.scroll = info.scroll.saturating_add(1);
+                }
+            }
             KeyCode::Char('m') => self.next_match(),
-            KeyCode::Enter => self.download_shown(self.config.output_dir.clone()),
+            KeyCode::Enter => {
+                if let Some(Modal::Info(info)) = self.active_modal.take() {
+                    self.download(vec![info.comic], self.config.output_dir.clone());
+                }
+            }
             KeyCode::Char('D') => {
-                let text = self.config.output_dir.clone();
-                info.folder = Some(FolderPrompt { cursor: text.len(), text, error: None });
+                if let Some(Modal::Info(info)) = self.active_modal.take() {
+                    let text = self.config.output_dir.clone();
+                    let prompt = FolderPrompt::new(text, vec![info.comic.clone()], Some(info));
+                    self.active_modal = Some(Modal::Folder(prompt));
+                }
             }
             _ => {}
         }
     }
 
     pub(crate) fn handle_folder(&mut self, code: KeyCode) {
-        let Some(info) = &mut self.info else { return };
-        let Some(prompt) = &mut info.folder else { return };
+        let Some(Modal::Folder(prompt)) = &mut self.active_modal else { return };
         match code {
-            KeyCode::Esc => info.folder = None,
+            KeyCode::Esc => self.close_modal(),
             KeyCode::Enter => match directory(&prompt.text, false) {
-                Ok(dir) => self.download_shown(dir),
+                Ok(dir) => {
+                    let comics = std::mem::take(&mut prompt.comics);
+                    // From the results, the selection has been used up
+                    if prompt.back.is_none() {
+                        self.selected_indices.clear();
+                    }
+                    self.active_modal = None;
+                    self.download(comics, dir);
+                }
                 Err(why) => prompt.error = Some(why),
             },
             code => {
@@ -170,14 +209,6 @@ impl App {
                 prompt.error = None;
             }
         }
-    }
-
-    /// Download the comic of the pane into `output_dir`, and go to the downloads
-    fn download_shown(&mut self, output_dir: String) {
-        let Some(info) = self.info.take() else { return };
-        self.queue(info.comic.title, info.comic.page_url, output_dir);
-        self.update_downloads();
-        self.screen = Screen::Downloads;
     }
 }
 
@@ -256,7 +287,7 @@ mod tests {
             screen(&mut app, 100, 20);
         }
         // Bounded: the end of the text stays on screen
-        assert!(app.info.as_ref().unwrap().scroll < 500);
+        assert!(app.info_mut().unwrap().scroll < 500);
         assert!(screen(&mut app, 100, 20).contains("Venom #250"));
         for size in [(1, 1), (10, 5), (30, 9), (200, 60)] {
             screen(&mut app, size.0, size.1);
@@ -272,16 +303,16 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.handle_mouse(click, std::time::Instant::now());
-        assert!(app.info.is_none());
+        assert!(app.active_modal.is_none());
 
         // Cached: reopening needs no fetch
         app.handle_key(KeyEvent::from(KeyCode::Char('i')));
         assert!(app.fetching_details.is_empty() && screen(&mut app, 100, 30).contains("422 MB"));
         app.handle_key(KeyEvent::from(KeyCode::Char('D')));
         app.handle_key(KeyEvent::from(KeyCode::Char('?')));
-        assert!(!app.show_help && app.info.as_ref().unwrap().folder.as_ref().unwrap().text.ends_with('?'));
+        assert!(matches!(&app.active_modal, Some(Modal::Folder(p)) if p.text.ends_with('?')));
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         app.handle_key(KeyEvent::from(KeyCode::Esc));
-        assert!(app.info.is_none());
+        assert!(app.active_modal.is_none());
     }
 }

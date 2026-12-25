@@ -41,13 +41,19 @@ rustcomic
 
 Opens the terminal UI on the latest releases.
 
-### Feeds
+### Navigation
 
-A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image**, **Indie** and **Weekly**: click a tab, press `1`-`6`, or cycle with `[` and `]`. `/` opens the search, and a search adds its own `Search: "…"` label to the strip. getcomics.org has no weekly pack tag at present, so **Weekly** then shows a search for "Weekly Pack". The saved filters apply to feeds as they do to searches.
+The header holds three tabs, **Browse**, **Downloads** and **Options**, and `[?] Help`. Click a tab or cycle with `Tab` / `Shift+Tab`. Switching keeps the results, page, cursor and selection. The bottom line shows the keys of the current tab; on narrow terminals the less important ones are left out.
+
+`Esc` undoes one layer at a time: it closes the popup, else stops typing, else leaves a search for the last feed, else returns from Downloads or Options to Browse. On a feed in Browse it does nothing. `q` quits.
+
+### Feeds and search
+
+A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image**, **Indie** and **Weekly**: click a tab, press `1`-`6`, or cycle with `[` and `]`. Beside it (below it under 100 columns) is the search bar: press `/` or click it, type, and press `Enter`. The feeds stay usable while results show; `[×]`, `Esc` or any feed leaves the search. While typing, every key goes into the bar. getcomics.org has no weekly pack tag at present, so **Weekly** then shows a search for "Weekly Pack". The saved filters apply to feeds as they do to searches, and the results title names those that are set.
 
 ### Info pane
 
-`i`, `[i] Info` or a middle click shows the comic under the cursor: cover, year, size, language, synopsis, contained issues and mirrors. `↑`/`↓` or the wheel scroll. `Enter` downloads it, `D` asks for a folder for this one download, `Esc` closes. A page is fetched once per session.
+`i`, `[i] Info` or a middle click shows the comic under the cursor: cover, year, size, language, synopsis, contained issues and mirrors. `↑`/`↓` or the wheel scroll. `Enter` downloads it, `D` asks for a folder for this one download, `Esc` closes. In the results, `D` asks for a folder for the selected comics. A page is fetched once per session.
 
 ### ComicVine (experimental)
 
@@ -73,6 +79,8 @@ max_cover_cache_mb = 250
 ```
 
 ### Starting with a search
+
+`--query` opens Browse on the search; `Esc` or `[×]` goes on to Latest.
 
 ```bash
 # Start with a search for Batman comics
@@ -127,7 +135,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | `Enter` / `Esc` | Apply or cancel the edit. A click elsewhere applies it, if it is valid |
 | `s` | Save the current settings as defaults |
 | `r` | Restore the built-in defaults; the file changes only on the next save |
-| `Esc` / `b` | Go back |
+| `Esc` | Back to Browse |
 
 `~` and `~/...` are expanded in directories. `(unsaved)` shows while the settings differ from the saved ones. A change applies to downloads queued after it; queued and running downloads keep their settings.
 
@@ -200,42 +208,49 @@ Covers are drawn with the best method the terminal supports, detected at startup
 
 | Action | Effect |
 |--------|--------|
-| Click a tab, menu item or `[key]` button | Do what it says |
+| Click a tab, `[?] Help` or `[key]` button | Do what it says |
+| Click a feed, the search bar or `[×]` | Show the feed, type a search, leave it |
 | Click a result or download | Move the cursor to it |
 | Click an option | Flip its checkbox or edit its directory |
 | Double-click a result, or click its `○` | Toggle selection |
 | Click in the search box | Place the text cursor |
 | Scroll wheel over results, downloads or options | Move the cursor and scroll; one row of covers per step in the grid |
 | Middle click a result | Open its Info pane |
-| Click outside the help or Info pane | Close it |
-| Click while an error or mirror popup is open | Close it |
+| Click outside a popup | Close it |
+| Click while an error is shown | Dismiss it |
 
 ### Keyboard navigation
 
-| Key | Action |
-|-----|--------|
-| `↑`/`k` | Move cursor up |
-| `↓`/`j` | Move cursor down |
-| `←`/`h`, `→`/`l` | Move cursor left / right (grid, scroll) |
-| `Enter` | Confirm / Select |
-| `Esc` | Go back |
-| `Space` | Toggle selection (results), flip a checkbox (options) |
-| `a` | Select all (results) |
-| `n` | Next page (list, grid) |
-| `p` | Previous page (list, grid) |
-| `c` | Cancel download or unpacking |
-| `d` | Clear finished downloads |
-| `1`-`6` | Latest, Marvel, DC, Image, Indie, Weekly (not while searching or in Options) |
-| `[` / `]` | Previous / next feed (same screens) |
-| `/` | Search |
-| `i` | Info pane (results) |
-| `D` | Download to a folder (Info pane) |
-| `m` | Next ComicVine match (Info pane) |
-| `v` | Switch between list, grid and scroll (results), show the download's mirrors and URLs (downloads) |
-| `s` / `r` | Save / reset the settings (options) |
-| `?` | Toggle help |
-| `q` | Quit (main menu) |
-| `Ctrl+C` | Quit, cancelling the running download |
+While typing a search or a setting, only `Enter`, `Esc`, `Ctrl+C` and the editing keys act. While a popup is open, only its own keys do.
+
+| Where | Key | Action |
+|-------|-----|--------|
+| Everywhere | `Tab` / `Shift+Tab` | Next / previous tab |
+| | `?` | Help |
+| | `Esc` | Close popup, stop typing, leave search, back to Browse |
+| | `q` | Quit |
+| | `Ctrl+C` | Quit, cancelling the running download |
+| Browse | `↑`/`k` `↓`/`j` `←`/`h` `→`/`l` | Move the cursor |
+| | `/` | Type a search |
+| | `1`-`6` | Latest, Marvel, DC, Image, Indie, Weekly |
+| | `[` / `]` | Previous / next feed |
+| | `n` / `p` | Next / previous page (list, grid) |
+| | `v` | List, grid or scroll view |
+| | `Space` / `a` | Select one / all or none |
+| | `Enter` / `D` | Download / download to a folder |
+| | `i` | Info pane |
+| Info pane | `↑`/`k` `↓`/`j` | Scroll |
+| | `Enter` / `D` | Download / download to a folder |
+| | `m` | Next ComicVine match |
+| | `i` / `Esc` | Close |
+| Downloads | `↑`/`k` `↓`/`j` | Move |
+| | `c` | Cancel download or unpacking |
+| | `d` | Clear finished downloads |
+| | `v` | Mirrors and URLs (`v` or `Esc` closes) |
+| Options | `↑`/`k` `↓`/`j` | Move |
+| | `Space` / `Enter` | Toggle or edit |
+| | `d`, `+`/`-` | Change a search filter |
+| | `s` / `r` | Save / reset the settings |
 
 ## Architecture
 
