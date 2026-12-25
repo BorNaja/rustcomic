@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zip::{result::ZipError, write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
@@ -477,9 +478,11 @@ pub fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Copy under a temporary name first, so that a finished name means a finished file
 fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
+    // Its own, as two downloads may bring a file of the same name at once
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = std::ffi::OsString::from(".");
     name.push(to.file_name().unwrap_or_default());
-    name.push(".part");
+    name.push(format!(".{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let part = to.with_file_name(name);
     if let Err(e) = fs::copy(from, &part).and_then(|_| fs::rename(&part, to)) {
         let _ = fs::remove_file(&part);

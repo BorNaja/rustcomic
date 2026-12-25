@@ -286,6 +286,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::SeriesFolders => "Organize into series folders",
         OptionItem::UseLocalStaging => "Local staging",
         OptionItem::StagingDir => "Staging directory",
+        OptionItem::ParallelDownloads => "Parallel downloads",
         OptionItem::DefaultView => "Results view",
         OptionItem::GridResults => "Grid results",
         OptionItem::ListResults => "List results",
@@ -335,6 +336,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::GridResults => Span::raw(app.config.page_size(ViewMode::Grid).to_string()),
         OptionItem::ListResults => Span::raw(app.config.page_size(ViewMode::List).to_string()),
         OptionItem::MaxColumns => Span::raw(app.config.grid_columns().to_string()),
+        OptionItem::ParallelDownloads => Span::raw(app.config.concurrent_downloads().to_string()),
         OptionItem::ComicVineKey => match app.config.comicvine_api_key.as_str() {
             "" if app.config.comicvine_key().is_empty() => Span::styled("(none)", dim),
             "" => Span::styled("(from COMICVINE_API_KEY)", dim),
@@ -381,6 +383,7 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::GroupBySeries => "Save to <output>/<series>/, not /<file name>/. A series folder replaces it.".into(),
         OptionItem::SeriesFolders => "Save to <output>/<Title (Year)>/, named by ComicVine. No double nesting.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
+        OptionItem::ParallelDownloads => "How many comics download at once, 1 to 5. rsync stays one at a time. +/- changes.".into(),
         OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
         OptionItem::GridResults => "Results per grid page, and per batch of the scroll view. +/- changes.".into(),
         OptionItem::ListResults => "Results per list page. +/- changes.".into(),
@@ -1106,7 +1109,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             match OptionItem::ALL[app.options_cursor] {
                 OptionItem::Date => buttons.push(("[d] Next year", KeyCode::Char('d'))),
                 OptionItem::Min | OptionItem::Max | OptionItem::GridResults | OptionItem::ListResults
-                | OptionItem::MaxColumns => {
+                | OptionItem::MaxColumns | OptionItem::ParallelDownloads => {
                     buttons.extend([("[-] Less", KeyCode::Char('-')), ("[+] More", KeyCode::Char('+'))]);
                 }
                 _ => {}

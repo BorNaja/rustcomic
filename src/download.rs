@@ -91,10 +91,12 @@ impl Resume {
         if self.part.extension()? != "part" {
             None
         } else if dir == config.output_path() {
+            // Loose there, as earlier versions left it without local staging
             Some(false)
         } else {
             let own = dir.file_name()?.to_str()?.starts_with("rustcomic-");
-            (own && dir.parent()? == config.staging_root()).then_some(true)
+            let root = dir.parent()?;
+            (own && (root == config.staging_root() || root == config.output_path())).then_some(true)
         }
     }
 
@@ -153,6 +155,8 @@ impl Lookup {
             return None;
         }
         let parsed = comicvine::parse_title(title);
+        // One at a time, so that waiting for the others does not use up the timeout
+        let _turn = self.vine.turn.lock().await;
         let deadline = tokio::time::Instant::now() + FOLDER_TIMEOUT;
         let found = tokio::time::timeout_at(deadline, self.find(&parsed)).await.ok()?.ok()??;
         let mut year = found.start_year;
@@ -484,11 +488,11 @@ async fn try_mirror(
     let resumed = resume.take();
     let mut staging = match &resumed {
         Some(r) => r.part.parent().filter(|_| r.staged(config) == Some(true)).map(|dir| Staging { path: dir.into(), keep: false }),
-        None => config
-            .use_local_staging
-            .then(|| Staging::new(&config.staging_root()))
-            .transpose()
-            .context("Failed to create staging directory")?,
+        // Its own even without local staging, so that downloads of one name stay apart
+        None => {
+            let root = if config.use_local_staging { config.staging_root() } else { config.output_path() };
+            Some(Staging::new(&root).context("Failed to create staging directory")?)
+        }
     };
     let dir = staging.as_ref().map_or_else(|| config.output_path(), |s| s.path.clone());
     let mut name = comic_filename(response.url(), disposition, title);
@@ -874,6 +878,7 @@ pub mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     #[test]
     fn filename_comes_from_url_or_title() {
@@ -985,14 +990,45 @@ pub mod tests {
         serve_routes(&[("/", page.as_str()), (FILE, file_response)], stall.then_some(FILE)).await.0
     }
 
-    async fn wait_for(path: &Path) {
+    /// Until exactly `count` downloads have a partial file somewhere under `dir`
+    pub async fn wait_for_parts(dir: &Path, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !path.exists() {
+            while files_in(dir).iter().filter(|(name, _)| name.ends_with(".part")).count() != count {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("download never started");
+        .unwrap_or_else(|_| panic!("never {count} partial files: {:?}", files_in(dir)));
+    }
+
+    /// Serves a comic page at every path but that of its file `name`, which
+    /// stops halfway until `true` is sent
+    pub async fn gated_server(name: &str, body: &[u8]) -> (String, watch::Sender<bool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let page = detail_page(&[("Download now", "{base}/dls/x")]).replace("{base}", &base);
+        let file = attachment(name, body);
+        let half = file.len() - body.len() / 2;
+        let (gate, open) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (page, file, mut open) = (page.clone(), file.clone(), open.clone());
+                tokio::spawn(async move {
+                    let mut request = [0; 2048];
+                    let n = socket.read(&mut request).await.unwrap();
+                    // The client may be gone, when cancelled
+                    if request[..n].starts_with(b"GET /dls/x ") {
+                        let _ = socket.write_all(&file[..half]).await;
+                        let _ = open.wait_for(|open| *open).await;
+                        let _ = socket.write_all(&file[half..]).await;
+                    } else {
+                        let _ = socket.write_all(page.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (base, gate)
     }
 
     pub fn temp_dir() -> PathBuf {
@@ -1072,43 +1108,45 @@ pub mod tests {
 
     #[tokio::test]
     async fn quitting_keeps_the_partial_file_in_staging() {
-        let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK", true).await;
-        let root = temp_dir();
-        let mut options = into_dir(&root.join("out"));
-        options.config.use_local_staging = true;
-        options.config.staging_dir = root.join("stage").to_str().unwrap().into();
-        let (cancel, cancelled) = oneshot::channel();
-        let started = Arc::new(Mutex::new(None));
-        let task = tokio::spawn({
-            let (options, started) = (options.clone(), started.clone());
-            async move {
-                let report = |event| {
-                    if let DownloadEvent::Started { resume, .. } = event {
-                        *started.lock().unwrap() = Some(resume);
-                    }
-                };
-                download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &report).await
-            }
-        });
-        let resume = loop {
-            if let Some(resume) = started.lock().unwrap().clone().filter(|r| r.part.exists()) {
-                break resume;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        options.keep_partial.store(true, Ordering::Relaxed);
-        drop(cancel);
-        assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
-        assert!(resume.part.is_file() && resume.staged(&options.config) == Some(true));
+        for staged in [false, true] {
+            let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK", true).await;
+            let root = temp_dir();
+            let mut options = into_dir(&root.join("out"));
+            options.config.use_local_staging = staged;
+            options.config.staging_dir = root.join("stage").to_str().unwrap().into();
+            let (cancel, cancelled) = oneshot::channel();
+            let started = Arc::new(Mutex::new(None));
+            let task = tokio::spawn({
+                let (options, started) = (options.clone(), started.clone());
+                async move {
+                    let report = |event| {
+                        if let DownloadEvent::Started { resume, .. } = event {
+                            *started.lock().unwrap() = Some(resume);
+                        }
+                    };
+                    download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &report).await
+                }
+            });
+            let resume = loop {
+                if let Some(resume) = started.lock().unwrap().clone().filter(|r| r.part.exists()) {
+                    break resume;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            options.keep_partial.store(true, Ordering::Relaxed);
+            drop(cancel);
+            assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
+            assert!(resume.part.is_file() && resume.staged(&options.config) == Some(true));
 
-        // A path from elsewhere is never deleted
-        let other = root.join("keep.part");
-        std::fs::write(&other, "x").unwrap();
-        Resume { part: other.clone(), ..resume.clone() }.discard(&options.config);
-        assert!(other.exists());
-        resume.discard(&options.config);
-        assert!(!resume.part.parent().unwrap().exists());
-        std::fs::remove_dir_all(root).unwrap();
+            // A path from elsewhere is never deleted
+            let other = root.join("keep.part");
+            std::fs::write(&other, "x").unwrap();
+            Resume { part: other.clone(), ..resume.clone() }.discard(&options.config);
+            assert!(other.exists());
+            resume.discard(&options.config);
+            assert!(!resume.part.parent().unwrap().exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// Returns the result and the files left in the download directory
@@ -1185,13 +1223,12 @@ pub mod tests {
     async fn cancel_removes_partial_file() {
         let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nPK", true).await;
         let dir = temp_dir();
-        let part = dir.join("x.part");
         let (cancel, cancelled) = oneshot::channel();
         let task = tokio::spawn({
             let options = into_dir(&dir);
             async move { download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &|_| ()).await }
         });
-        wait_for(&part).await;
+        wait_for_parts(&dir, 1).await;
 
         drop(cancel);
         assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
@@ -1290,13 +1327,12 @@ pub mod tests {
         ];
         let (url, requests) = serve_routes(&routes, Some("/one")).await;
         let dir = temp_dir();
-        let part = dir.join("T.part");
         let (cancel, cancelled) = oneshot::channel();
         let task = tokio::spawn({
             let options = into_dir(&dir);
             async move { download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &|_| ()).await }
         });
-        wait_for(&part).await;
+        wait_for_parts(&dir, 1).await;
 
         cancel.send(()).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), Outcome::Cancelled);
@@ -1533,6 +1569,45 @@ pub mod tests {
             options.series = Some(Lookup { vine, hint: None, picked: None });
             download_with("x.cbz", b"PK1", &options).await.unwrap();
             assert_eq!(files_in(&out), [(expected.to_string(), b"PK1".to_vec())]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_into_one_folder_at_once_do_not_collide() {
+        for staged in [false, true] {
+            let root = temp_dir();
+            let out = root.join("out");
+            let mut options = into_dir(&out);
+            options.config.use_local_staging = staged;
+            options.config.staging_dir = root.join("stage").to_str().unwrap().into();
+            options.folder = Some("Saga (2012)".into());
+            // Zips of one name, so partial, zip and unpack directory would all clash
+            let (one, open_one) = gated_server("p.zip", &zip_of(&[("One.cbz", b"1")])).await;
+            let (two, open_two) = gated_server("p.zip", &zip_of(&[("Two.cbz", b"2")])).await;
+            let client = http_client().unwrap();
+            let download = |url: String| {
+                let (client, options) = (client.clone(), options.clone());
+                async move {
+                    let (_cancel, cancelled) = oneshot::channel();
+                    download_comic(&client, &url, "T", &options, cancelled, &|_| ()).await
+                }
+            };
+            let both_underway = async {
+                wait_for_parts(&root, 2).await;
+                open_one.send(true).unwrap();
+                open_two.send(true).unwrap();
+            };
+            let (one, two, ()) = tokio::join!(download(one), download(two), both_underway);
+            for result in [one, two] {
+                assert!(matches!(result.unwrap(), Outcome::Saved(Saved { files: Some(1), .. })));
+            }
+            // Nothing is left over either
+            assert_eq!(
+                files_in(&root),
+                [("out/Saga (2012)/One.cbz".to_string(), b"1".to_vec()), ("out/Saga (2012)/Two.cbz".to_string(), b"2".to_vec())]
+            );
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
             std::fs::remove_dir_all(root).unwrap();
         }
     }

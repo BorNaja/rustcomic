@@ -9,9 +9,10 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use reqwest::{header::USER_AGENT, Client, Url};
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 const BASE: &str = "https://comicvine.gamespot.com/api";
 const AGENT: &str = concat!("rustcomic/", env!("CARGO_PKG_VERSION"));
@@ -175,6 +176,11 @@ pub struct ComicVine {
     pub cache: Option<DiskCache>,
     /// When the last request went out; shared by all clones
     last: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// The answers of this session by URL, so that one asked for by several at
+    /// once is requested once; shared by all clones
+    answers: Arc<Mutex<HashMap<String, Arc<OnceCell<Value>>>>>,
+    /// Held by the download looking up its series folder
+    pub turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Leaves out the key
@@ -186,7 +192,15 @@ impl std::fmt::Debug for ComicVine {
 
 impl ComicVine {
     pub fn new(client: Client) -> Self {
-        Self { client, key: String::new(), base: BASE.into(), cache: None, last: Arc::default() }
+        Self {
+            client,
+            key: String::new(),
+            base: BASE.into(),
+            cache: None,
+            last: Arc::default(),
+            answers: Arc::default(),
+            turn: Arc::default(),
+        }
     }
 
     pub fn with_key(&self, key: String) -> Self {
@@ -201,12 +215,19 @@ impl ComicVine {
         }
     }
 
-    /// One answer of the API, from the cache if it is fresh there
+    /// One answer of the API, asked for only once however many want it. A failed
+    /// request is not kept.
     async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
         let mut url = Url::parse_with_params(&format!("{}{path}", self.base), params)?;
         url.query_pairs_mut().append_pair("format", "json");
         // Without the key, so that it is not part of the file name either
         let name = url.to_string();
+        let answer = self.answers.lock().unwrap_or_else(|e| e.into_inner()).entry(name.clone()).or_default().clone();
+        answer.get_or_try_init(|| self.request(url, name)).await.cloned()
+    }
+
+    /// From the cache if it is fresh there, else from the API
+    async fn request(&self, mut url: Url, name: String) -> Result<Value> {
         let cached = self.cache.as_ref().and_then(|c| c.read(&name, Some(TTL)));
         if let Some(value) = cached.and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
             return Ok(value);
@@ -414,7 +435,8 @@ pub mod tests {
         assert!(sent[0].contains(&format!("user-agent: {AGENT}")) && sent[0].contains("format=json"));
         assert!(sent[1].contains("volume%3A1%2Cissue_number%3A3"));
 
-        // Asked again: answered from disk, where the key is not
+        // Asked again in another session: answered from disk, where the key is not
+        vine.answers = Arc::default();
         vine.search(&parsed, None).await.unwrap();
         vine.metadata(&parsed, &matches[0]).await.unwrap();
         assert_eq!(requests.lock().unwrap().len(), 3);
@@ -422,6 +444,17 @@ pub mod tests {
             assert!(!std::fs::read_to_string(file.unwrap().path()).unwrap().contains(KEY));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn issues_of_a_run_queued_together_are_looked_up_once() {
+        let (vine, requests) = mock("200 OK").await;
+        let (one, two) = (parse_title("Saga #1 (2012)"), parse_title("Saga #2 (2012)"));
+        // In flight together, on two clones
+        let other = vine.clone();
+        let (first, second) = tokio::join!(vine.search(&one, None), other.search(&two, None));
+        assert_eq!(first.unwrap()[0].volume_id, second.unwrap()[0].volume_id);
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

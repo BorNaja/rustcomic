@@ -11,7 +11,7 @@ A terminal UI for searching and downloading comics from [getcomics.org](https://
 - Search getcomics.org and page through the results
 - Browse results as a cover grid, a list, or one scrollable grid of all pages
 - Keyboard and mouse control
-- Background download queue, one download at a time, with progress and cancel
+- Background download queue, up to 5 downloads at once (2 by default), with progress and cancel
 - Falls back to the next mirror when one fails, and saves links that need a browser to a text file
 - Saves each comic in a folder for it or its series, with cleaned file names
 - Unpacks `.zip` packs and can repack `.cbr` files as `.cbz`
@@ -147,8 +147,9 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Convert .cbr → .cbz | off | Repack `.cbr` files, using `unrar`, `7z` or `bsdtar` (the first found at startup) |
 | Group by series | off | Save to `<output>/<series>/`, the series taken from the title, instead of `<output>/<file name>/` |
 | Organize into series folders | on | Needs ComicVine. Save to `<output>/<Title (Year)>/`, the volume's name and start year, over Group by series. Without a match, and for weekly packs, the folder is as without this |
-| Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory |
+| Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory, each download in a `rustcomic-*` folder of its own |
 | Staging directory | empty | Blank uses `$XDG_CACHE_HOME/rustcomic/staging`, or `~/.cache/rustcomic/staging` |
+| Parallel downloads | 2 | How many comics download at once (1 to 5, `+`/`-`), `max_concurrent_downloads` in `config.toml`. The rest wait as `Pending`. Raising it starts them at once; lowering it leaves running downloads alone |
 | ComicVine metadata | off | Experimental, see above |
 | ComicVine API key | empty | Blank uses `COMICVINE_API_KEY` |
 | Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
@@ -175,7 +176,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 
 `~` and `~/...` are expanded in directories. `(unsaved)` shows while the settings differ from the saved ones. A change applies to downloads queued after it; queued and running downloads keep their settings.
 
-The default staging directory is on disk, as many Linux systems hold `/tmp` in memory. Only if no cache or home directory can be found is `rustcomic-staging` in the system temp directory used. A killed run can leave `rustcomic-*` folders in the staging directory, and the cache is not cleared on reboot, so delete them by hand. A download that could not be moved is kept there too; the error names it.
+The default staging directory is on disk, as many Linux systems hold `/tmp` in memory. Only if no cache or home directory can be found is `rustcomic-staging` in the system temp directory used. A killed run can leave `rustcomic-*` folders in the staging directory (in the output directory with Local staging off), and the cache is not cleared on reboot, so delete them by hand. A download that could not be moved is kept there too; the error names it.
 
 ### Saved defaults
 
@@ -310,7 +311,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `?` | Help |
 | | `Esc` | Close popup, stop typing, leave search, back to Browse |
 | | `q` | Quit |
-| | `Ctrl+C` | Quit, cancelling the running download |
+| | `Ctrl+C` | Quit, stopping the running downloads |
 | Browse | `↑`/`k` `↓`/`j` `←`/`h` `→`/`l` | Move the cursor |
 | | `/` | Type a search |
 | | `1`-`5` | Latest, Marvel, DC, Image, Indie |

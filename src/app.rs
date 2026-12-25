@@ -15,6 +15,7 @@ use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceT
 use crate::Args;
 use crate::ui;
 use anyhow::Result;
+use futures_util::future::join_all;
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -86,7 +87,7 @@ pub struct Load {
 /// Year, lowest and highest issue
 pub type Filters = (Option<u32>, Option<u32>, Option<u32>);
 
-/// The one download that is running; the others wait as `Pending`
+/// A running download; those past the limit wait as `Pending`
 struct ActiveDownload {
     id: u64,
     /// Dropping this cancels the download
@@ -165,6 +166,7 @@ pub enum OptionItem {
     SeriesFolders,
     UseLocalStaging,
     StagingDir,
+    ParallelDownloads,
     DefaultView,
     GridResults,
     ListResults,
@@ -180,7 +182,7 @@ pub enum OptionItem {
 
 impl OptionItem {
     /// In the order shown: the search filters, downloads and organization, then display, experiments and rsync
-    pub const ALL: [OptionItem; 22] = [
+    pub const ALL: [OptionItem; 23] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -192,6 +194,7 @@ impl OptionItem {
         Self::SeriesFolders,
         Self::UseLocalStaging,
         Self::StagingDir,
+        Self::ParallelDownloads,
         Self::DefaultView,
         Self::GridResults,
         Self::ListResults,
@@ -209,7 +212,9 @@ impl OptionItem {
     pub fn count(self, config: &mut AppConfig) -> Option<(&mut usize, Steps)> {
         let results = Steps { min: config::MIN_RESULTS, max: config::MAX_RESULTS, step: config::RESULTS_STEP };
         let columns = Steps { min: config::MIN_COLUMNS, max: config::MAX_COLUMNS, step: 1 };
+        let parallel = Steps { min: config::MIN_CONCURRENT, max: config::MAX_CONCURRENT, step: 1 };
         match self {
+            Self::ParallelDownloads => Some((&mut config.max_concurrent_downloads, parallel)),
             Self::GridResults => Some((&mut config.grid_results, results)),
             Self::ListResults => Some((&mut config.list_results, results)),
             Self::MaxColumns => Some((&mut config.max_grid_columns, columns)),
@@ -396,7 +401,7 @@ pub struct App {
     pub(crate) messages: mpsc::UnboundedReceiver<Message>,
     pub(crate) sender: mpsc::UnboundedSender<Message>,
     search: Option<JoinHandle<()>>,
-    active_download: Option<ActiveDownload>,
+    active_downloads: Vec<ActiveDownload>,
     /// The one rsync that is running; the others wait as `Queued`
     active_sync: Option<JoinHandle<()>>,
     /// Last id given to a search or download
@@ -482,7 +487,7 @@ impl App {
             messages,
             sender,
             search: None,
-            active_download: None,
+            active_downloads: Vec::new(),
             active_sync: None,
             last_id: 0,
             search_id: 0,
@@ -1156,7 +1161,7 @@ impl App {
                         }
                         DownloadStatus::Downloading | DownloadStatus::Extracting => {
                             task.status = DownloadStatus::Cancelled;
-                            if let Some(active) = &mut self.active_download {
+                            if let Some(active) = self.active_downloads.iter_mut().find(|a| a.id == task.id) {
                                 active.cancel = None;
                             }
                         }
@@ -1170,15 +1175,15 @@ impl App {
                 use DownloadStatus::{Downloading, Extracting, Pending};
                 // As they are now, before they leave the list
                 self.record_history(&[]);
-                let running = self.active_download.as_ref().map(|a| a.id);
+                let running: Vec<u64> = self.active_downloads.iter().map(|a| a.id).collect();
                 let mut cleared = Vec::new();
                 self.downloads.retain_mut(|t| {
                     let keep = matches!(t.status, Pending | Downloading | Extracting)
                         || matches!(t.sync, SyncState::Queued | SyncState::Syncing);
                     if !keep {
                         cleared.push(t.id);
-                        // The running one removes its own
-                        if running != Some(t.id) {
+                        // A running one removes its own
+                        if !running.contains(&t.id) {
                             discard_partial(t);
                         }
                     }
@@ -1388,36 +1393,39 @@ impl App {
         self.display(load.page, load.keep);
     }
 
-    /// Start the next waiting download if none is running
+    /// Start waiting downloads while fewer run than the settings allow. A lowered
+    /// limit leaves the running ones alone.
     pub(crate) fn update_downloads(&mut self) {
-        if self.active_download.is_some() {
-            return;
-        }
-        let Some(task) = self.downloads.iter_mut().find(|t| t.status == DownloadStatus::Pending) else {
-            return;
-        };
-        task.status = DownloadStatus::Downloading;
-
-        let (id, page_url, title) = (task.id, task.url.clone(), task.title.clone());
-        let (client, options, sender) = (self.client.clone(), task.options.clone(), self.sender.clone());
-        let (cancel, cancelled) = oneshot::channel();
-        let handle = tokio::spawn(async move {
-            let report = |event| {
-                // Fails only when the app is quitting
-                let _ = sender.send(Message::Download { id, event });
+        let limit = self.config.concurrent_downloads();
+        let mut started = false;
+        while self.active_downloads.len() < limit {
+            let Some(task) = self.downloads.iter_mut().find(|t| t.status == DownloadStatus::Pending) else {
+                break;
             };
-            let result = download::download_comic(&client, &page_url, &title, &options, cancelled, &report).await;
-            report(DownloadEvent::Finished(result));
-        });
-        self.active_download = Some(ActiveDownload { id, cancel: Some(cancel), handle });
-        self.record_history(&[]);
+            task.status = DownloadStatus::Downloading;
+
+            let (id, page_url, title) = (task.id, task.url.clone(), task.title.clone());
+            let (client, options, sender) = (self.client.clone(), task.options.clone(), self.sender.clone());
+            let (cancel, cancelled) = oneshot::channel();
+            let handle = tokio::spawn(async move {
+                let report = |event| {
+                    // Fails only when the app is quitting
+                    let _ = sender.send(Message::Download { id, event });
+                };
+                let result = download::download_comic(&client, &page_url, &title, &options, cancelled, &report).await;
+                report(DownloadEvent::Finished(result));
+            });
+            self.active_downloads.push(ActiveDownload { id, cancel: Some(cancel), handle });
+            started = true;
+        }
+        if started {
+            self.record_history(&[]);
+        }
     }
 
     fn handle_download_event(&mut self, id: u64, event: DownloadEvent) {
-        if matches!(event, DownloadEvent::Finished(_))
-            && self.active_download.as_ref().is_some_and(|a| a.id == id)
-        {
-            self.active_download = None;
+        if matches!(event, DownloadEvent::Finished(_)) {
+            self.active_downloads.retain(|a| a.id != id);
         }
         // A cancelled task may have been cleared from the list already
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else {
@@ -1565,21 +1573,26 @@ impl App {
         self.record_history(&[]);
     }
 
-    /// Stop background tasks, giving a download time to remove its partial file
+    /// Stop background tasks, giving downloads time to remove their partial files
     async fn shutdown(&mut self) {
         self.cancel_search();
         // Kills the rsync
         if let Some(sync) = self.active_sync.take() {
             sync.abort();
         }
-        if let Some(active) = self.active_download.take() {
-            // Not cancelled by the user: its partial file is resumed next time
-            if let (Some(_), Some(task)) = (&active.cancel, self.downloads.iter().find(|t| t.id == active.id)) {
-                task.options.keep_partial.store(true, Ordering::Relaxed);
-            }
-            drop(active.cancel);
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, active.handle).await;
-        }
+        // All are told to stop before any is waited for
+        let handles: Vec<_> = std::mem::take(&mut self.active_downloads)
+            .into_iter()
+            .map(|active| {
+                // Not cancelled by the user: its partial file is resumed next time
+                if let (Some(_), Some(task)) = (&active.cancel, self.downloads.iter().find(|t| t.id == active.id)) {
+                    task.options.keep_partial.store(true, Ordering::Relaxed);
+                }
+                drop(active.cancel);
+                active.handle
+            })
+            .collect();
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, join_all(handles)).await;
     }
 }
 
@@ -2249,6 +2262,7 @@ mod tests {
     #[tokio::test]
     async fn downloads_run_one_at_a_time_and_cancel() {
         let mut a = app(&[]);
+        a.config.max_concurrent_downloads = 1;
         a.downloads = (1..=3)
             .map(|id| DownloadTask::new(id, "T".into(), "http://127.0.0.1:1/".into()))
             .collect();
@@ -2281,6 +2295,119 @@ mod tests {
         assert_eq!(status(&a), [Completed]);
         let shown = screen(&mut a);
         assert!(shown.contains("[Completed (5 files)]") && shown.contains("/d/Pack"), "{shown}");
+    }
+
+    /// An app with `count` comics of this server queued into `dir`
+    fn queued(dir: &std::path::Path, url: &str, limit: usize, count: usize) -> App {
+        let mut a = app(&[]);
+        a.config.use_local_staging = false;
+        a.config.max_concurrent_downloads = limit;
+        a.load_history(dir.join("history.json"));
+        for n in 1..=count {
+            a.queue(format!("Saga #{n}"), url.into(), dir.to_str().unwrap().into(), None);
+        }
+        a.record_history(&[]);
+        a
+    }
+
+    fn statuses(a: &App) -> Vec<DownloadStatus> {
+        a.downloads.iter().map(|t| t.status.clone()).collect()
+    }
+
+    /// Handle what downloads report until none waits or runs, never more than `limit` at once
+    async fn drain(a: &mut App, limit: usize) {
+        use DownloadStatus::{Downloading, Extracting};
+        a.update_downloads();
+        while !a.active_downloads.is_empty() {
+            let message = tokio::time::timeout(Duration::from_secs(10), a.messages.recv()).await.unwrap();
+            a.handle_message(message.unwrap());
+            a.update_downloads();
+            let running = statuses(a).iter().filter(|s| matches!(s, Downloading | Extracting)).count();
+            assert!(a.active_downloads.len() <= limit && running <= limit, "{:?}", statuses(a));
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_run_up_to_the_limit() {
+        use crate::download::tests::{gated_server, temp_dir, wait_for_parts};
+        use DownloadStatus::{Completed, Downloading as D, Pending as P};
+        let dir = temp_dir();
+        let (url, gate) = gated_server("a.cbz", b"PK1234").await;
+        let mut a = queued(&dir, &url, 2, 5);
+        a.update_downloads();
+        assert_eq!(statuses(&a), [D, D, P, P, P]);
+        wait_for_parts(&dir, 2).await;
+
+        // Raised, the next one starts; lowered, the running ones stay
+        a.config.max_concurrent_downloads = 3;
+        a.update_downloads();
+        assert_eq!(statuses(&a), [D, D, D, P, P]);
+        a.config.max_concurrent_downloads = 1;
+        a.update_downloads();
+        assert_eq!((statuses(&a), a.active_downloads.len()), (vec![D, D, D, P, P], 3));
+        a.config.max_concurrent_downloads = 3;
+
+        gate.send(true).unwrap();
+        drain(&mut a, 3).await;
+        assert!(statuses(&a).iter().all(|s| *s == Completed), "{:?}", statuses(&a));
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_download_leaves_the_others() {
+        use crate::download::tests::{gated_server, temp_dir, wait_for_parts};
+        use crate::history::State::{Cancelled, Finished};
+        let dir = temp_dir();
+        let (url, gate) = gated_server("a.cbz", b"PK1234").await;
+        let mut a = queued(&dir, &url, 3, 3);
+        a.update_downloads();
+        wait_for_parts(&dir, 3).await;
+
+        a.downloads_state.select(Some(1));
+        a.handle_downloads(KeyCode::Char('c'));
+        // Its partial file goes, and only that one
+        wait_for_parts(&dir, 2).await;
+        gate.send(true).unwrap();
+        drain(&mut a, 3).await;
+
+        use DownloadStatus::Completed;
+        assert_eq!(statuses(&a), [Completed, DownloadStatus::Cancelled, Completed]);
+        wait_for_parts(&dir, 0).await;
+        // No change of one was lost to another's
+        drop(a);
+        let (history, _) = History::load(dir.join("history.json"));
+        assert_eq!(history.entries.iter().map(|e| e.state).collect::<Vec<_>>(), [Finished, Cancelled, Finished]);
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovered_downloads_respect_the_limit() {
+        use DownloadStatus::{Downloading as D, Pending as P};
+        let dir = crate::download::tests::temp_dir();
+        drop(queued(&dir, "http://127.0.0.1:1/", 2, 5));
+        let mut a = queued(&dir, "", 2, 0);
+        assert_eq!(statuses(&a), vec![P; 5]);
+        a.update_downloads();
+        assert_eq!(statuses(&a), [D, D, P, P, P]);
+        a.shutdown().await;
+        assert!(a.active_downloads.is_empty());
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parallel_downloads_option_stays_in_bounds() {
+        let mut a = options(&[]);
+        a.options_cursor = index_of(OptionItem::ParallelDownloads);
+        keys(&mut a, &[KeyCode::Char('+'); 9]);
+        assert_eq!(a.config.max_concurrent_downloads, 5);
+        keys(&mut a, &[KeyCode::Enter]);
+        assert_eq!(a.config.max_concurrent_downloads, 1);
+        keys(&mut a, &[KeyCode::Char('-')]);
+        assert_eq!(a.config.max_concurrent_downloads, 1);
+        assert!(screen(&mut a).contains("Parallel downloads 1"));
     }
 
     #[tokio::test]

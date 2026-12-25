@@ -22,6 +22,8 @@ pub struct AppConfig {
     /// Save to `<output_dir>/<Title (Year)>/`, both taken from ComicVine
     pub organize_series_folders: bool,
     pub use_local_staging: bool,
+    /// How many comics download at once
+    pub max_concurrent_downloads: usize,
     /// Search filters
     pub date: Option<u32>,
     pub min: Option<u32>,
@@ -63,6 +65,7 @@ impl Default for AppConfig {
             group_by_series: false,
             organize_series_folders: true,
             use_local_staging: true,
+            max_concurrent_downloads: 2,
             date: None,
             min: None,
             max: None,
@@ -88,11 +91,18 @@ pub const MAX_RESULTS: usize = 96;
 pub const RESULTS_STEP: usize = 6;
 pub const MIN_COLUMNS: usize = 1;
 pub const MAX_COLUMNS: usize = 16;
+pub const MIN_CONCURRENT: usize = 1;
+pub const MAX_CONCURRENT: usize = 5;
 
 impl AppConfig {
     /// The column cap, within bounds whatever the file says
     pub fn grid_columns(&self) -> usize {
         self.max_grid_columns.clamp(MIN_COLUMNS, MAX_COLUMNS)
+    }
+
+    /// The download limit, within bounds whatever the file says
+    pub fn concurrent_downloads(&self) -> usize {
+        self.max_concurrent_downloads.clamp(MIN_CONCURRENT, MAX_CONCURRENT)
     }
 
     /// The results on one page of `view`, within bounds whatever the file says
@@ -246,6 +256,7 @@ mod tests {
             group_by_series: true,
             organize_series_folders: false,
             use_local_staging: false,
+            max_concurrent_downloads: 4,
             date: Some(2020),
             min: Some(2),
             max: None,
@@ -293,6 +304,17 @@ mod tests {
         assert_eq!(config.page_size(ViewMode::List), MAX_RESULTS);
         let columns = |max_grid_columns| AppConfig { max_grid_columns, ..AppConfig::default() }.grid_columns();
         assert_eq!((columns(0), columns(99)), (MIN_COLUMNS, MAX_COLUMNS));
+    }
+
+    #[test]
+    fn concurrent_downloads_default_and_clamp() {
+        assert_eq!(AppConfig::default().max_concurrent_downloads, 2);
+        // A file from before the setting
+        assert_eq!(toml::from_str::<AppConfig>("").unwrap().concurrent_downloads(), 2);
+        let clamped = |max_concurrent_downloads| {
+            AppConfig { max_concurrent_downloads, ..AppConfig::default() }.concurrent_downloads()
+        };
+        assert_eq!([0, 1, 3, 5, 99].map(clamped), [1, 1, 3, 5, 5]);
     }
 
     #[test]
