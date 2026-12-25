@@ -26,6 +26,10 @@ pub struct AppConfig {
     pub max: Option<u32>,
     /// The view that results open in; without one, the terminal width decides
     pub view: Option<ViewMode>,
+    /// Results on one page of the grid, also the batch the scroll view adds
+    pub grid_results: usize,
+    /// Results on one page of the list
+    pub list_results: usize,
     /// Size cap of the cover cache on disk, in MiB
     pub max_cover_cache_mb: u64,
     /// Experimental: look comics up on ComicVine
@@ -50,6 +54,8 @@ impl Default for AppConfig {
             min: None,
             max: None,
             view: None,
+            grid_results: 12,
+            list_results: 24,
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
@@ -58,7 +64,18 @@ impl Default for AppConfig {
     }
 }
 
+/// Bounds and step of the result counts
+pub const MIN_RESULTS: usize = 6;
+pub const MAX_RESULTS: usize = 96;
+pub const RESULTS_STEP: usize = 6;
+
 impl AppConfig {
+    /// The results on one page of `view`, within bounds whatever the file says
+    pub fn page_size(&self, view: ViewMode) -> usize {
+        let size = if view == ViewMode::List { self.list_results } else { self.grid_results };
+        size.clamp(MIN_RESULTS, MAX_RESULTS)
+    }
+
     /// Flags given on the command line win over the loaded settings
     pub fn apply(&mut self, args: &Args) {
         if let Some(output) = &args.output {
@@ -198,6 +215,8 @@ mod tests {
             min: Some(2),
             max: None,
             view: Some(ViewMode::Scroll),
+            grid_results: 30,
+            list_results: 48,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
             comicvine_api_key: "k".into(),
@@ -222,6 +241,14 @@ mod tests {
             assert!(load(&path).is_err(), "{broken}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn result_counts_are_clamped() {
+        let config = AppConfig { grid_results: 0, list_results: 5000, ..AppConfig::default() };
+        assert_eq!(config.page_size(ViewMode::Grid), MIN_RESULTS);
+        assert_eq!(config.page_size(ViewMode::Scroll), MIN_RESULTS);
+        assert_eq!(config.page_size(ViewMode::List), MAX_RESULTS);
     }
 
     #[test]

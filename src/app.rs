@@ -8,7 +8,7 @@ use crate::download::{
 use crate::filter;
 use crate::grid::{self, Step};
 use crate::info::{FolderPrompt, InfoPane, VineAnswer, VineState};
-use crate::scraper::{self, ComicDetails, ComicResult, FeedSource, SourceType};
+use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
 use crate::Args;
 use crate::ui;
 use anyhow::Result;
@@ -48,15 +48,29 @@ pub(crate) enum Message {
     },
     Search {
         id: u64,
-        feed: FeedSource,
-        page: u32,
-        result: Result<Vec<ComicResult>>,
+        load: Load,
+        result: Result<Batch>,
     },
     Download {
         id: u64,
         event: DownloadEvent,
     },
 }
+
+/// Why a feed is being fetched
+#[derive(Debug, Clone)]
+pub struct Load {
+    pub feed: FeedSource,
+    /// The page of results to show once it is there
+    pub page: u32,
+    /// From the start, replacing what was fetched before
+    pub fresh: bool,
+    /// Cursor and selection stay on their comics
+    pub keep: bool,
+}
+
+/// Year, lowest and highest issue
+pub type Filters = (Option<u32>, Option<u32>, Option<u32>);
 
 /// The one download that is running; the others wait as `Pending`
 struct ActiveDownload {
@@ -118,6 +132,8 @@ pub enum OptionItem {
     UseLocalStaging,
     StagingDir,
     DefaultView,
+    GridResults,
+    ListResults,
     ComicVine,
     ComicVineKey,
     EmbedComicInfo,
@@ -125,7 +141,7 @@ pub enum OptionItem {
 
 impl OptionItem {
     /// In the order shown: the search filters, downloads and organization, then display, then experiments
-    pub const ALL: [OptionItem; 14] = [
+    pub const ALL: [OptionItem; 16] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -137,10 +153,21 @@ impl OptionItem {
         Self::UseLocalStaging,
         Self::StagingDir,
         Self::DefaultView,
+        Self::GridResults,
+        Self::ListResults,
         Self::ComicVine,
         Self::ComicVineKey,
         Self::EmbedComicInfo,
     ];
+
+    /// The setting behind a result count
+    pub fn count(self, config: &mut AppConfig) -> Option<&mut usize> {
+        match self {
+            Self::GridResults => Some(&mut config.grid_results),
+            Self::ListResults => Some(&mut config.list_results),
+            _ => None,
+        }
+    }
 
     /// The setting behind a checkbox
     pub fn flag(self, config: &mut AppConfig) -> Option<&mut bool> {
@@ -207,7 +234,8 @@ pub struct LayoutAreas {
     pub popup: Rect,
     /// Drawn last: a popup drawn over an image would leave holes in it, or be
     /// hidden by it, so each popup drops those it covers
-    pub covers: Vec<(Rect, Option<String>)>,
+    /// Each with the part of its area that is on screen
+    pub covers: Vec<(Rect, Rect, Option<String>)>,
     /// The results or downloads list, which the wheel scrolls
     pub viewport: Rect,
     /// Columns hidden to the left of the text input on screen
@@ -220,7 +248,7 @@ impl LayoutAreas {
     }
 
     pub fn hide_covers(&mut self, popup: Rect) {
-        self.covers.retain(|(area, _)| !area.intersects(popup));
+        self.covers.retain(|(_, clip, _)| !clip.intersects(popup));
     }
 
     /// The target drawn last, and so on top, at this position
@@ -257,8 +285,17 @@ pub struct App {
     /// The pages in `comics`: only Scroll makes these differ
     pub first_page: u32,
     pub current_page: u32,
-    /// The page after `current_page` came back empty
-    no_more: bool,
+    /// All that was fetched of `active_feed`; `comics` is the part on screen
+    buffer: Vec<ComicResult>,
+    next_upstream: u32,
+    /// The feed has nothing past `buffer`
+    exhausted: bool,
+    /// The page size of `comics`, and whether it is for the scroll view
+    layout: (usize, bool),
+    /// The filters `buffer` was fetched with
+    pub filters: Filters,
+    /// The feed on its way replaces the buffer
+    loading_fresh: bool,
     pub is_loading: bool,
     /// The feed on its way
     pub loading_feed: Option<FeedSource>,
@@ -351,7 +388,12 @@ impl App {
             grid_scroll_row: 0,
             first_page: 1,
             current_page: 1,
-            no_more: false,
+            buffer: Vec::new(),
+            next_upstream: 1,
+            exhausted: false,
+            layout: (0, false),
+            filters: (config.date, config.min, config.max),
+            loading_fresh: false,
             is_loading: false,
             loading_feed: None,
             status_message: String::new(),
@@ -388,8 +430,12 @@ impl App {
     }
 
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        // Sizes the first fetch for the view the first draw will pick
+        if terminal.size()?.width >= ui::MIN_GRID_WIDTH {
+            self.view_mode = ViewMode::Grid;
+        }
         // Latest, or the query given on the command line
-        self.load_page(self.active_feed.clone(), 1);
+        self.load_feed(self.active_feed.clone());
 
         let result = self.event_loop(terminal);
         self.shutdown().await;
@@ -411,7 +457,13 @@ impl App {
                     terminal.clear()?;
                 }
                 last_scene = Some(scene);
+                let before = self.areas.popup;
                 terminal.draw(|f| ui::draw(f, self))?;
+                // A popup that changed size may leave pieces of images behind
+                if self.areas.popup != before && self.covers.leaves_artifacts() {
+                    terminal.clear()?;
+                    terminal.draw(|f| ui::draw(f, self))?;
+                }
             }
 
             changed = event::poll(Duration::from_millis(100))? && self.handle_event(event::read()?);
@@ -420,6 +472,8 @@ impl App {
                 changed = true;
             }
             changed |= self.covers.update();
+            // Only after a draw is the view of an "Auto" setting known
+            changed |= self.sync_page();
             self.update_downloads();
         }
         Ok(())
@@ -503,10 +557,7 @@ impl App {
 
     /// Leaves everything in the tabs, and a page on its way, as it is
     pub(crate) fn switch_tab(&mut self, tab: ActiveTab) {
-        if tab != self.active_tab {
-            self.active_tab = tab;
-            self.fill_scroll();
-        }
+        self.active_tab = tab;
     }
 
     /// The feed on its way, or the one shown
@@ -529,7 +580,7 @@ impl App {
     fn open_feed(&mut self, feed: FeedSource) {
         self.search_query.clear();
         self.search_cursor = 0;
-        self.load_page(feed, 1);
+        self.load_feed(feed);
     }
 
     /// Back to the last feed. Results of it that are still shown stay as they are.
@@ -548,11 +599,6 @@ impl App {
         let current = if self.is_searching() { &self.last_browse_feed } else { self.current_feed() };
         let index = FeedSource::TABS.iter().position(|t| t == current).unwrap_or(0);
         self.open_feed(FeedSource::TABS[(index + by) % FeedSource::TABS.len()].clone());
-    }
-
-    /// The shown feed again, from `page`
-    fn reload(&mut self, page: u32) {
-        self.load_page(self.active_feed.clone(), page);
     }
 
     fn focus_search(&mut self) {
@@ -690,14 +736,6 @@ impl App {
         self.view_choice.or(self.config.view)
     }
 
-    /// All results start at the first page: load it when Scroll takes over from a later one
-    fn fill_scroll(&mut self) {
-        let switched = self.view_mode != ViewMode::Scroll && self.wanted_view() == Some(ViewMode::Scroll);
-        if self.active_tab == ActiveTab::Browse && switched && self.first_page > 1 {
-            self.reload(1);
-        }
-    }
-
     fn toggle_selected(&mut self, index: usize) {
         if self.selected_indices.contains(&index) {
             self.selected_indices.retain(|&x| x != index);
@@ -716,7 +754,7 @@ impl App {
                     self.blur_search();
                 } else {
                     self.input_focus = InputFocus::Normal;
-                    self.load_page(FeedSource::Search(self.search_query.clone()), 1);
+                    self.load_feed(FeedSource::Search(self.search_query.clone()));
                 }
             }
             code => edit_text(&mut self.search_query, &mut self.search_cursor, code),
@@ -750,14 +788,22 @@ impl App {
             KeyCode::Char('+') | KeyCode::Char('=') => match item {
                 OptionItem::Min => self.config.min = Some(self.config.min.map_or(1, |v| v.saturating_add(1))),
                 OptionItem::Max => self.config.max = Some(self.config.max.map_or(999, |v| v.saturating_add(1))),
-                _ => {}
+                _ => {
+                    if let Some(count) = item.count(&mut self.config) {
+                        *count = step_count(*count, true);
+                    }
+                }
             },
             KeyCode::Char('-') => {
                 let less = |v: u32| (v > 1).then(|| v - 1);
                 match item {
                     OptionItem::Min => self.config.min = self.config.min.and_then(less),
                     OptionItem::Max => self.config.max = self.config.max.and_then(less),
-                    _ => {}
+                    _ => {
+                        if let Some(count) = item.count(&mut self.config) {
+                            *count = step_count(*count, false);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -767,7 +813,10 @@ impl App {
     /// Flip the checkbox at the cursor, or start editing its text field
     fn activate_option(&mut self) {
         let item = OptionItem::ALL[self.options_cursor];
-        if item == OptionItem::DefaultView {
+        if let Some(count) = item.count(&mut self.config) {
+            // Up a step, and round to the lowest after the highest
+            *count = if *count >= config::MAX_RESULTS { config::MIN_RESULTS } else { step_count(*count, true) };
+        } else if item == OptionItem::DefaultView {
             self.config.view = match self.config.view {
                 None => Some(ViewMode::List),
                 Some(ViewMode::List) => Some(ViewMode::Grid),
@@ -855,19 +904,13 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.step_results(Step::Down),
             KeyCode::Left | KeyCode::Char('h') => self.step_results(Step::Left),
             KeyCode::Right | KeyCode::Char('l') => self.step_results(Step::Right),
+            // The page is cut anew for the view once it is drawn
             KeyCode::Char('v') => {
-                let next = match self.view_mode {
+                self.view_choice = Some(match self.view_mode {
                     ViewMode::List => ViewMode::Grid,
                     ViewMode::Grid => ViewMode::Scroll,
                     ViewMode::Scroll => ViewMode::List,
-                };
-                self.view_choice = Some(next);
-                if self.view_mode == ViewMode::Scroll {
-                    // A page on its way would replace the list instead of adding to it
-                    self.cancel_search();
-                } else {
-                    self.fill_scroll();
-                }
+                });
             }
             KeyCode::Char(' ') => self.toggle_selected(selected(&self.results_state)),
             KeyCode::Char('a') => {
@@ -878,14 +921,10 @@ impl App {
                     (0..self.comics.len()).collect()
                 };
             }
-            KeyCode::Char('n') if self.view_mode != ViewMode::Scroll => {
-                if !self.is_loading {
-                    self.reload(self.current_page + 1);
-                }
-            }
+            KeyCode::Char('n') if self.view_mode != ViewMode::Scroll => self.next_page(),
             KeyCode::Char('p') if self.view_mode != ViewMode::Scroll => {
                 if !self.is_loading && self.first_page > 1 {
-                    self.reload(self.first_page - 1);
+                    self.turn_to(self.first_page - 1, false);
                 }
             }
             KeyCode::Char('i') => self.open_info(selected(&self.results_state)),
@@ -958,8 +997,8 @@ impl App {
         self.results_state.select(Some(cursor));
 
         let near_end = cursor + 2 * columns >= self.comics.len();
-        if self.view_mode == ViewMode::Scroll && forward && near_end && !self.is_loading && !self.no_more {
-            self.reload(self.current_page + 1);
+        if self.view_mode == ViewMode::Scroll && forward && near_end {
+            self.next_page();
         }
     }
 
@@ -1003,21 +1042,126 @@ impl App {
         }
     }
 
-    /// Load a page in the background. The shown results stay until it succeeds.
-    fn load_page(&mut self, feed: FeedSource, page: u32) {
+    /// The page size and kind the current view asks for
+    fn page_layout(&self) -> (usize, bool) {
+        let view = self.wanted_view().unwrap_or(self.view_mode);
+        (self.config.page_size(view), view == ViewMode::Scroll)
+    }
+
+    /// The next page, or the rest of this one if it came up short
+    fn next_page(&mut self) {
+        if self.is_loading {
+            return;
+        }
+        let short = !self.exhausted && self.buffer.len() < self.current_page as usize * self.layout.0;
+        let page = self.current_page + u32::from(!short);
+        let (size, scroll) = self.layout;
+        if self.exhausted && self.buffer.len() <= self.current_page as usize * size {
+            self.status_message = "No more results.".to_string();
+            return;
+        }
+        self.turn_to(page, short || scroll);
+    }
+
+    /// Show a page of the buffer, fetching what it lacks. With `keep`, what there
+    /// is of it shows meanwhile.
+    fn turn_to(&mut self, page: u32, keep: bool) {
+        let complete = self.exhausted || self.buffer.len() >= page as usize * self.page_layout().0;
+        if complete || keep {
+            self.display(page, keep);
+        }
+        if !complete {
+            self.fetch(Load { feed: self.active_feed.clone(), page, fresh: false, keep });
+        }
+    }
+
+    /// Cut the shown page again after the view or a result count changed.
+    /// Returns whether it did.
+    pub(crate) fn sync_page(&mut self) -> bool {
+        let (size, scroll) = self.page_layout();
+        // A new feed will be cut as asked when it arrives
+        if (size, scroll) == self.layout || self.buffer.is_empty() || (self.is_loading && self.loading_fresh) {
+            return false;
+        }
+        self.cancel_search();
+        let start = self.shown_from();
+        let at = start + selected(&self.results_state);
+        // Scroll goes on showing all that was on screen
+        let page = if scroll { (start + self.comics.len()).max(at + 1).div_ceil(size) } else { at / size + 1 };
+        self.turn_to(page as u32, true);
+        true
+    }
+
+    /// Where `comics` starts in the buffer
+    fn shown_from(&self) -> usize {
+        self.first_page.saturating_sub(1) as usize * self.layout.0
+    }
+
+    fn display(&mut self, page: u32, keep: bool) {
+        let (size, scroll) = self.page_layout();
+        let start = if scroll { 0 } else { (page as usize - 1) * size };
+        let end = (page as usize * size).min(self.buffer.len());
+        if start >= end && page > 1 {
+            self.status_message = if self.exhausted { "No more results." } else { "No matches yet; n searches on." }.to_string();
+            return;
+        }
+        let old_start = self.shown_from();
+        let cursor = old_start + selected(&self.results_state);
+        let marked: Vec<usize> = self.selected_indices.iter().map(|i| old_start + i).collect();
+
+        self.comics = self.buffer[start.min(end)..end].to_vec();
+        self.layout = (size, scroll);
+        self.first_page = if scroll { 1 } else { page };
+        self.current_page = page;
+        if keep {
+            let last = self.comics.len().saturating_sub(1);
+            self.results_state.select(Some(cursor.saturating_sub(start).min(last)));
+            self.selected_indices = marked.into_iter().filter(|i| (start..end).contains(i)).map(|i| i - start).collect();
+        } else {
+            self.covers.start_page();
+            self.selected_indices.clear();
+            self.results_state = ListState::default().with_selected(Some(0));
+            self.grid_scroll_row = 0;
+        }
+        self.last_click = None;
+        self.status_message = if scroll {
+            format!("{} results", self.comics.len())
+        } else {
+            format!("Page {} - {} results", page, self.comics.len())
+        };
+    }
+
+    /// Fetch a feed from its start. The shown results stay until it succeeds.
+    fn load_feed(&mut self, feed: FeedSource) {
+        self.fetch(Load { feed, page: 1, fresh: true, keep: false });
+    }
+
+    /// Fetch in the background what `load` needs
+    fn fetch(&mut self, load: Load) {
         self.cancel_search();
         self.last_id += 1;
         self.search_id = self.last_id;
         self.is_loading = true;
-        self.status_message = format!("Loading {} (page {page})...", feed.label());
-        self.loading_feed = Some(feed.clone());
-        self.remember(&feed);
+        self.loading_fresh = load.fresh;
+        self.status_message = format!("Loading {} (page {})...", load.feed.label(), load.page);
+        self.loading_feed = Some(load.feed.clone());
+        self.remember(&load.feed);
 
+        let size = load.page as usize * self.page_layout().0;
+        let (from, need, seen, filters) = if load.fresh {
+            (1, size, HashSet::new(), (self.config.date, self.config.min, self.config.max))
+        } else {
+            let seen = self.buffer.iter().map(|c| c.page_url.clone()).collect();
+            (self.next_upstream, size.saturating_sub(self.buffer.len()), seen, self.filters)
+        };
         let (id, client, sender) = (self.search_id, self.client.clone(), self.sender.clone());
         self.search = Some(tokio::spawn(async move {
-            let result = scraper::fetch_feed(&client, &feed, page).await;
+            let (date, min, max) = filters;
+            let keep = |c: &ComicResult| filter::matches(&c.title, date, min, max);
+            let (client, feed) = (&client, &load.feed);
+            let result = scraper::gather(from, need, seen, keep, |page| scraper::fetch_feed(client, feed, page)).await;
             // Fails only when the app is quitting
-            let _ = sender.send(Message::Search { id, feed, page, result });
+            let _ = sender.send(Message::Search { id, load, result });
         }));
     }
 
@@ -1040,12 +1184,12 @@ impl App {
 
     pub(crate) fn handle_message(&mut self, message: Message) {
         match message {
-            Message::Search { id, feed, page, result } => {
+            Message::Search { id, load, result } => {
                 if id == self.search_id {
                     self.search = None;
                     self.loading_feed = None;
                     self.is_loading = false;
-                    self.show_page(feed, page, result);
+                    self.show_page(load, result);
                 }
             }
             Message::Download { id, event } => self.handle_download_event(id, event),
@@ -1054,47 +1198,31 @@ impl App {
         }
     }
 
-    pub(crate) fn show_page(&mut self, feed: FeedSource, page: u32, result: Result<Vec<ComicResult>>) {
+    pub(crate) fn show_page(&mut self, load: Load, result: Result<Batch>) {
         self.status_message.clear();
-        let mut found = match result {
-            Ok(found) => found,
+        let batch = match result {
+            Ok(batch) => batch,
             Err(e) => {
                 self.error_message = Some(format!("Loading failed: {:#}", e));
                 return;
             }
         };
-        let next = self.active_feed == feed && page == self.current_page + 1;
-        if found.is_empty() {
-            self.no_more |= next;
-            let message = if page == 1 { "No results found." } else { "No more results." };
-            self.status_message = message.to_string();
-            return;
-        }
-
-        let total = found.len();
-        found
-            .retain(|c| filter::matches(&c.title, self.config.date, self.config.min, self.config.max));
-        self.status_message = if found.len() == total {
-            format!("Page {} - {} results", page, total)
+        if load.fresh {
+            // A search for nothing leaves the shown results
+            if batch.comics.is_empty() && batch.end {
+                self.status_message = "No results found.".to_string();
+                return;
+            }
+            self.remember(&load.feed);
+            self.active_feed = load.feed;
+            self.filters = (self.config.date, self.config.min, self.config.max);
+            self.buffer = batch.comics;
         } else {
-            format!("Page {} - {} of {} results match the filters", page, found.len(), total)
-        };
-        self.current_page = page;
-        // Added below what is shown: cursor and selection stay
-        if next && self.wanted_view() == Some(ViewMode::Scroll) {
-            self.comics.extend(found);
-            return;
+            self.buffer.extend(batch.comics);
         }
-        self.covers.start_page();
-        self.comics = found;
-        self.remember(&feed);
-        self.active_feed = feed;
-        self.first_page = page;
-        self.no_more = false;
-        self.selected_indices.clear();
-        self.last_click = None;
-        self.results_state = ListState::default().with_selected(Some(0));
-        self.grid_scroll_row = 0;
+        self.next_upstream = batch.next;
+        self.exhausted = batch.end;
+        self.display(load.page, load.keep);
     }
 
     /// Start the next waiting download if none is running
@@ -1214,6 +1342,13 @@ impl App {
     }
 }
 
+/// The next multiple of the step up or down, within bounds
+fn step_count(count: usize, up: bool) -> usize {
+    let step = config::RESULTS_STEP;
+    let next = if up { (count / step + 1) * step } else { count.saturating_sub(1) / step * step };
+    next.clamp(config::MIN_RESULTS, config::MAX_RESULTS)
+}
+
 /// The full path of a typed directory, or why it cannot be one
 pub(crate) fn directory(text: &str, may_be_empty: bool) -> Result<String, String> {
     let text = text.trim();
@@ -1303,10 +1438,25 @@ mod tests {
         terminal.draw(|f| ui::draw(f, app)).unwrap();
     }
 
+    /// Put these on page `page` of `feed`, as if the pages before had been fetched.
+    /// There is more to fetch after them.
+    fn show(a: &mut App, feed: FeedSource, page: u32, found: Vec<ComicResult>) {
+        a.buffer = comics(&[]);
+        let before = (page as usize - 1) * a.page_layout().0;
+        let mut all = vec![comics(&["x"]).remove(0); before];
+        all.extend(found);
+        let load = Load { feed, page, fresh: true, keep: false };
+        a.show_page(load, Ok(Batch { comics: all, next: page + 1, end: false }));
+    }
+
     /// An app showing `count` results at this size
     fn results(count: usize, width: u16, height: u16) -> App {
         let mut a = app(&[]);
-        a.show_page(q(), 1, Ok(comics(&vec!["T"; count])));
+        // As `run` does before the first fetch
+        if width >= ui::MIN_GRID_WIDTH {
+            a.view_mode = ViewMode::Grid;
+        }
+        show(&mut a, q(), 1, comics(&vec!["T"; count]));
         draw(&mut a, width, height);
         a
     }
@@ -1351,8 +1501,8 @@ mod tests {
         assert_eq!(a.view_mode, ViewMode::List);
     }
 
-    #[tokio::test]
-    async fn default_view_comes_from_the_settings() {
+    #[test]
+    fn default_view_comes_from_the_settings() {
         let mut a = results(9, 100, 40);
         a.handle_key(KeyEvent::from(KeyCode::Char('v')));
         a.switch_tab(ActiveTab::Options);
@@ -1362,61 +1512,96 @@ mod tests {
         a.switch_tab(ActiveTab::Browse);
         draw(&mut a, 100, 40);
         assert_eq!(a.view_mode, ViewMode::List);
+    }
 
-        // Scroll, chosen while a later page is up, loads from the first one
-        a.show_page(q(), 3, Ok(comics(&["T"; 9])));
-        a.switch_tab(ActiveTab::Options);
-        a.handle_key(KeyEvent::from(KeyCode::Enter));
-        a.handle_key(KeyEvent::from(KeyCode::Enter));
-        a.handle_key(KeyEvent::from(KeyCode::Esc));
-        assert!(a.is_loading && a.status_message.contains("page 1"));
-        draw(&mut a, 100, 40);
-        assert_eq!(a.view_mode, ViewMode::Scroll);
+    /// Comics named by their place in the feed
+    fn numbered(count: usize) -> Vec<ComicResult> {
+        (0..count)
+            .map(|i| ComicResult { title: i.to_string(), page_url: i.to_string(), thumbnail_url: None })
+            .collect()
+    }
+
+    fn shown(a: &App) -> (&str, usize) {
+        (&a.comics[0].title, a.comics.len())
+    }
+
+    #[test]
+    fn each_view_pages_by_its_own_count() {
+        let mut a = app(&[]);
+        a.view_choice = Some(ViewMode::Grid);
+        let load = Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false };
+        a.show_page(load, Ok(Batch { comics: numbered(50), next: 5, end: true }));
+        assert_eq!(shown(&a), ("0", 12));
+        keys(&mut a, &[KeyCode::Char('n'), KeyCode::Char('n'), KeyCode::Right, KeyCode::Char(' ')]);
+        assert_eq!((shown(&a), a.current_page), (("24", 12), 3));
+
+        // The list page holding the same comic, with the cursor and selection on it
+        a.view_choice = Some(ViewMode::List);
+        assert!(a.sync_page() && !a.sync_page());
+        assert_eq!((shown(&a), a.current_page), (("24", 24), 2));
+        assert_eq!((cursor(&a), a.selected_indices.clone()), (1, vec![1]));
+
+        // Scroll starts from the first one, without fetching
+        a.view_choice = Some(ViewMode::Scroll);
+        a.sync_page();
+        assert_eq!((shown(&a), a.first_page, cursor(&a)), (("0", 48), 1, 25));
+
+        a.view_choice = Some(ViewMode::Grid);
+        a.config.grid_results = 30;
+        a.sync_page();
+        assert_eq!((shown(&a), cursor(&a), a.selected_indices.clone()), (("0", 30), 25, vec![25]));
+        // The last page is short, and there is nothing after it
+        keys(&mut a, &[KeyCode::Char('n'), KeyCode::Char('n')]);
+        assert_eq!((shown(&a), a.current_page), (("30", 20), 2));
+        assert_eq!(a.status_message, "No more results.");
+        assert!(!a.is_loading);
+    }
+
+    #[tokio::test]
+    async fn a_short_page_is_filled_before_the_next() {
+        let mut a = app(&[]);
+        let load = Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false };
+        a.show_page(load.clone(), Ok(Batch { comics: numbered(20), next: 3, end: false }));
+        keys(&mut a, &[KeyCode::Down, KeyCode::Char('n')]);
+        assert!(a.is_loading && a.status_message.contains("page 1") && cursor(&a) == 1);
+        a.cancel_search();
+        let rest = numbered(30).split_off(20);
+        a.show_page(Load { fresh: false, keep: true, ..load }, Ok(Batch { comics: rest, next: 4, end: false }));
+        assert_eq!((shown(&a), cursor(&a), a.current_page), (("0", 24), 1, 1));
     }
 
     #[tokio::test]
     async fn scroll_view_adds_pages_below() {
-        // Three columns, so nine cards are three rows
-        let mut a = results(9, 80, 40);
+        // Three columns, so twelve cards are four rows
+        let mut a = results(12, 80, 40);
         let v = KeyEvent::from(KeyCode::Char('v'));
         a.handle_key(v);
         draw(&mut a, 80, 40);
+        a.sync_page();
         assert_eq!(a.view_mode, ViewMode::Scroll);
 
         a.handle_key(KeyEvent::from(KeyCode::Right));
         assert!(!a.is_loading);
         a.handle_key(KeyEvent::from(KeyCode::Char(' ')));
         a.handle_key(KeyEvent::from(KeyCode::Down));
+        a.handle_key(KeyEvent::from(KeyCode::Down));
         assert!(a.is_loading && a.status_message.contains("page 2"));
 
         // The page arrives while another tab is up
         a.active_tab = ActiveTab::Downloads;
-        a.show_page(q(), 2, Ok(comics(&["U"; 3])));
-        assert_eq!((a.comics.len(), a.first_page, a.current_page), (12, 1, 2));
-        assert_eq!((cursor(&a), a.selected_indices.clone()), (4, vec![1]));
+        a.cancel_search();
+        let load = Load { feed: q(), page: 2, fresh: false, keep: true };
+        a.show_page(load.clone(), Ok(Batch { comics: comics(&["U"; 3]), next: 3, end: true }));
+        assert_eq!((a.comics.len(), a.first_page, a.current_page), (15, 1, 2));
+        assert_eq!((cursor(&a), a.selected_indices.clone()), (7, vec![1]));
         assert_eq!(a.active_tab, ActiveTab::Downloads);
 
         // Past the last page, nothing more is asked for
         a.active_tab = ActiveTab::Browse;
-        a.cancel_search();
-        a.show_page(q(), 3, Ok(Vec::new()));
-        for _ in 0..4 {
+        for _ in 0..6 {
             a.handle_key(KeyEvent::from(KeyCode::Down));
         }
         assert!(!a.is_loading);
-
-        // Back to the list, the previous page is the one before the first shown
-        a.handle_key(v);
-        draw(&mut a, 80, 40);
-        a.handle_key(KeyEvent::from(KeyCode::Char('p')));
-        assert!(!a.is_loading);
-
-        // Entering from a later page starts again at page 1
-        a.show_page(q(), 5, Ok(comics(&["T"; 9])));
-        a.view_choice = Some(ViewMode::Grid);
-        draw(&mut a, 80, 40);
-        a.handle_key(v);
-        assert!(a.is_loading && a.status_message.contains("page 1"));
     }
 
     #[tokio::test]
@@ -1498,7 +1683,8 @@ mod tests {
     #[test]
     fn wheel_is_safe_without_items() {
         let mut a = app(&["--min", "5"]);
-        a.show_page(q(), 1, Ok(comics(&["A #1"])));
+        show(&mut a, q(), 1, comics(&["A #1"]));
+        a.comics.clear();
         for tab in [ActiveTab::Browse, ActiveTab::Downloads] {
             a.active_tab = tab;
             draw(&mut a, 100, 30);
@@ -1515,7 +1701,8 @@ mod tests {
     async fn buttons_act_like_keys() {
         let mut a = results(9, 100, 40);
         click(&mut a, Target::Key(KeyCode::Char('n')));
-        assert!(a.is_loading && a.status_message.contains("page 2"));
+        // Nine of twelve: the rest of the page comes first
+        assert!(a.is_loading && a.status_message.contains("page 1"));
         click(&mut a, Target::Tab(ActiveTab::Options));
         // The page stays on its way
         assert!(a.is_loading && a.active_tab == ActiveTab::Options);
@@ -1599,7 +1786,7 @@ mod tests {
     #[test]
     fn tabs_cycle_and_keep_browse_state() {
         let mut a = results(9, 100, 40);
-        a.show_page(FeedSource::Marvel, 3, Ok(comics(&["T"; 9])));
+        show(&mut a, FeedSource::Marvel, 3, comics(&["T"; 9]));
         keys(&mut a, &[KeyCode::Right, KeyCode::Char(' ')]);
         for expected in [ActiveTab::Downloads, ActiveTab::Options, ActiveTab::Browse] {
             keys(&mut a, &[KeyCode::Tab]);
@@ -1638,7 +1825,7 @@ mod tests {
         }
         // Nothing left
         a.cancel_search();
-        a.show_page(FeedSource::Latest, 1, Ok(comics(&["T"; 3])));
+        show(&mut a, FeedSource::Latest, 1, comics(&["T"; 3]));
         keys(&mut a, &[KeyCode::Esc]);
         assert!(!a.is_loading && !a.should_quit && a.active_tab == ActiveTab::Browse);
         keys(&mut a, &[KeyCode::Char('q')]);
@@ -1706,15 +1893,20 @@ mod tests {
 
     #[test]
     fn page_changes_only_on_success() {
-        let mut a = app(&["--min", "2"]);
-        a.show_page(q(), 3, Ok(comics(&["A #1", "A #2"])));
+        let mut a = app(&[]);
+        show(&mut a, q(), 3, comics(&["A #2"]));
         assert_eq!((a.comics.len(), a.current_page), (1, 3));
 
-        a.show_page(q(), 4, Ok(Vec::new()));
+        let load = |page, fresh| Load { feed: q(), page, fresh, keep: false };
+        a.show_page(load(4, false), Ok(Batch { next: 4, end: true, ..Batch::default() }));
         assert_eq!((a.comics.len(), a.current_page), (1, 3));
         assert_eq!(a.status_message, "No more results.");
 
-        a.show_page(q(), 4, Err(anyhow::anyhow!("offline")));
+        // A search for nothing leaves them too
+        a.show_page(load(1, true), Ok(Batch { end: true, ..Batch::default() }));
+        assert_eq!((a.comics.len(), a.status_message.as_str()), (1, "No results found."));
+
+        a.show_page(load(4, false), Err(anyhow::anyhow!("offline")));
         assert_eq!((a.comics.len(), a.current_page), (1, 3));
         assert!(a.error_message.unwrap().contains("offline"));
     }
@@ -1722,10 +1914,11 @@ mod tests {
     #[tokio::test]
     async fn stale_search_result_is_ignored() {
         let mut a = app(&[]);
-        a.load_page(q(), 1);
+        a.load_feed(q());
         let id = a.search_id;
         a.cancel_search();
-        a.handle_message(Message::Search { id, feed: q(), page: 1, result: Ok(comics(&["A"])) });
+        let load = Load { feed: q(), page: 1, fresh: true, keep: false };
+        a.handle_message(Message::Search { id, load, result: Ok(Batch { comics: comics(&["A"]), next: 2, end: true }) });
         assert!(a.comics.is_empty() && !a.is_loading);
     }
 

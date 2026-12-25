@@ -142,6 +142,51 @@ pub async fn fetch_feed(client: &Client, feed: &FeedSource, page: u32) -> Result
     Ok(results)
 }
 
+/// Results from one or more pages of a feed
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub comics: Vec<ComicResult>,
+    /// The first upstream page not taken
+    pub next: u32,
+    /// The feed has no more pages
+    pub end: bool,
+}
+
+/// shortcut: strict filters may leave a page short after this many requests; `n` goes on from there
+const MAX_PAGES_PER_BATCH: u32 = 12;
+
+/// Fetch pages from `from` until `need` results that `keep` accepts are there. A
+/// comic of `seen` is dropped: new posts push old ones onto the next page.
+pub async fn gather<F>(
+    from: u32,
+    need: usize,
+    mut seen: HashSet<String>,
+    keep: impl Fn(&ComicResult) -> bool,
+    mut fetch: impl FnMut(u32) -> F,
+) -> Result<Batch>
+where
+    F: std::future::Future<Output = Result<Vec<ComicResult>>>,
+{
+    let mut batch = Batch { next: from, ..Batch::default() };
+    while batch.comics.len() < need && batch.next < from + MAX_PAGES_PER_BATCH {
+        let found = match fetch(batch.next).await {
+            Ok(found) => found,
+            // What is there already is worth showing; the page is asked again later
+            Err(_) if !batch.comics.is_empty() => break,
+            Err(e) => return Err(e),
+        };
+        if found.is_empty() {
+            batch.end = true;
+            break;
+        }
+        batch.next += 1;
+        batch
+            .comics
+            .extend(found.into_iter().filter(|c| keep(c) && (c.page_url.is_empty() || seen.insert(c.page_url.clone()))));
+    }
+    Ok(batch)
+}
+
 /// Get all download mirrors from a comic's detail page, best first
 pub async fn get_download_mirrors(client: &Client, url: &str) -> Result<Vec<DownloadMirror>> {
     let (status, body) = fetch_page(client, url).await?;
@@ -474,6 +519,28 @@ pub fn pixeldrain_api_url(url: &Url) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gathers_pages_until_enough() {
+        let comic = |id: u32| ComicResult { title: id.to_string(), page_url: id.to_string(), thumbnail_url: None };
+        // Three pages of five, each repeating the last of the one before
+        let fetch = |page: u32| async move {
+            Ok(if page > 3 { Vec::new() } else { (page * 4 - 4..=page * 4).map(comic).collect() })
+        };
+        let batch = gather(1, 7, HashSet::new(), |_| true, fetch).await.unwrap();
+        assert_eq!((batch.comics.len(), batch.next, batch.end), (9, 3, false));
+        let batch = gather(1, 99, HashSet::new(), |_| true, fetch).await.unwrap();
+        assert_eq!((batch.comics.len(), batch.next, batch.end), (13, 4, true));
+        let batch = gather(2, 1, HashSet::from(["4".to_string()]), |c| c.title != "5", fetch).await.unwrap();
+        assert_eq!(batch.comics.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["6", "7", "8"]);
+        // A filter nothing passes stops at the cap, and a failure keeps what came before
+        let endless = |_| async { Ok(vec![comic(0)]) };
+        let batch = gather(1, 1, HashSet::new(), |_| false, endless).await.unwrap();
+        assert_eq!((batch.next, batch.end), (13, false));
+        let failing = |page: u32| async move { (page == 1).then(|| vec![comic(1)]).ok_or_else(|| anyhow::anyhow!("off")) };
+        assert_eq!(gather(1, 5, HashSet::new(), |_| true, failing).await.unwrap().next, 2);
+        assert!(gather(2, 5, HashSet::new(), |_| true, failing).await.is_err());
+    }
 
     #[test]
     fn builds_feed_urls() {

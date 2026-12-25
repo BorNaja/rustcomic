@@ -124,6 +124,8 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | ComicVine metadata | off | Experimental, see above |
 | ComicVine API key | empty | Blank uses `COMICVINE_API_KEY` |
 | Embed ComicInfo.xml | off | Tag downloaded `.cbz` files; needs ComicVine on |
+| Grid results | 12 | Results per grid page, and per batch added by Scroll (6 to 96, `+`/`-`) |
+| List results | 24 | Results per list page (6 to 96, `+`/`-`) |
 | Results view | Auto | The view that results open in: Auto, List, Grid or Scroll. Auto is the grid from 80 columns, else the list |
 
 | Key or mouse | Action |
@@ -188,7 +190,9 @@ Only `.zip` files are unpacked, never `.cbz`. A single folder around everything 
 
 Results open in the view set by **Results view** in Options. The default, Auto, is a grid of covers when the terminal is at least 80 columns wide, and a list otherwise. Press `v`, or click `[v] List | Grid | Scroll`, to switch at any time; your choice then stays until you quit or change the setting. The list is the compact view and never loads covers.
 
-Scroll is the grid with all results in it: moving down near the end adds the next page below, until there are no more. It starts at page 1, so switching to it from a later page loads page 1 again and clears the selection. Next and previous page are not used there.
+Scroll is the grid with all results in it: moving down near the end adds the next batch below, until there are no more. It starts at the first result. Next and previous page are not used there.
+
+A page holds **Grid results** or **List results** comics, whatever size getcomics.org's own pages are: several are fetched when needed, and kept until the feed is loaded again. Changing view shows the page with the comic under the cursor; selected comics outside that page are dropped. One request stops after 12 pages of getcomics.org, so strict filters can leave a page short; `n` searches on. In the grid, the next row shows cut off where there is room; Sixel and iTerm2 draw no cover in a cut row.
 
 Covers are drawn with the best method the terminal supports, detected at startup:
 

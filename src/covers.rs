@@ -114,10 +114,11 @@ impl Covers {
         changed
     }
 
-    /// Draw a cover, or a placeholder while it is fetched or scaled
-    pub fn draw(&mut self, f: &mut Frame, area: Rect, url: Option<&str>) {
+    /// Draw a cover, or a placeholder while it is fetched or scaled. It is scaled
+    /// to `area`, of which only `clip` is drawn.
+    pub fn draw(&mut self, f: &mut Frame, area: Rect, clip: Rect, url: Option<&str>) {
         let Some(url) = url else {
-            return draw_placeholder(f, area, "[No Cover]");
+            return draw_placeholder(f, clip, "[No Cover]");
         };
         if !self.cache.contains_key(url) {
             self.cache.insert(url.to_string(), Cover::Loading);
@@ -127,25 +128,35 @@ impl Covers {
         }
         let Some(entry) = self.cache.get_mut(url) else { return };
         match entry {
-            Cover::Loading => draw_placeholder(f, area, "Loading..."),
-            Cover::Failed => draw_placeholder(f, area, "[No Cover]"),
+            Cover::Loading => draw_placeholder(f, clip, "Loading..."),
+            Cover::Failed => draw_placeholder(f, clip, "[No Cover]"),
             Cover::Ready(protocol) => {
                 if let Some(size) = protocol.needs_resize(&RESIZE, area) {
                     // Scaling and encoding are too slow to do while drawing
                     if let Cover::Ready(protocol) = std::mem::replace(entry, Cover::Loading) {
                         self.spawn(url, encode(protocol, size));
                     }
-                    return draw_placeholder(f, area, "Loading...");
+                    return draw_placeholder(f, clip, "Loading...");
                 }
                 let size = protocol.size_for(RESIZE, area);
                 // ratatui-image moves the cursor wrongly after a Kitty image one column wide
                 if size.width < 2 {
-                    return draw_placeholder(f, area, "[No Cover]");
+                    return draw_placeholder(f, clip, "[No Cover]");
                 }
                 let [centered] = Layout::horizontal([Constraint::Length(size.width)])
                     .flex(Flex::Center)
                     .areas(Rect { height: size.height, ..area });
-                f.render_stateful_widget(StatefulImage::new().resize(RESIZE), centered, protocol.as_mut());
+                let shown = centered.intersection(clip);
+                if shown == centered {
+                    f.render_stateful_widget(StatefulImage::new().resize(RESIZE), centered, protocol.as_mut());
+                } else if matches!(self.picker.protocol_type(), ProtocolType::Kitty | ProtocolType::Halfblocks) {
+                    // These draw by rows, and stop at the end of the area given
+                    protocol.render(shown, f.buffer_mut());
+                } else {
+                    // shortcut: Sixel and iTerm2 send an image whole, so a cut one is not
+                    // drawn; crop the pixels if that gap matters
+                    draw_placeholder(f, clip, "⋯");
+                }
             }
         }
     }
@@ -286,7 +297,7 @@ mod tests {
 
     fn draw(covers: &mut Covers, (width, height): (u16, u16), url: &str) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| covers.draw(f, f.area(), Some(url))).unwrap();
+        terminal.draw(|f| covers.draw(f, f.area(), f.area(), Some(url))).unwrap();
         terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
     }
 
@@ -395,6 +406,20 @@ mod tests {
         covers.cache.insert("new".into(), Cover::Failed);
         covers.trim(&["0"]);
         assert_eq!(covers.cache.keys().collect::<Vec<_>>(), ["0"]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_cover_stays_inside_its_clip_without_rescaling() {
+        let url = serve("200 OK", png(400, 617)).await;
+        let mut covers = covers();
+        settle(&mut covers, (24, 14), &url).await;
+        let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
+        let (full, clip) = (Rect::new(0, 0, 24, 14), Rect::new(0, 0, 24, 5));
+        terminal.draw(|f| covers.draw(f, full, clip, Some(&url))).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!((0..24).any(|x| buffer[(x, 4)] != ratatui::buffer::Cell::default()));
+        assert!((5..14).all(|y| (0..24).all(|x| buffer[(x, y)] == ratatui::buffer::Cell::default())));
+        assert!(matches!(&covers.cache[&url], Cover::Ready(p) if p.needs_resize(&RESIZE, full).is_none()));
     }
 
     /// A second scaling would happen while drawing

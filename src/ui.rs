@@ -19,9 +19,13 @@ use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Narrower terminals start with the list
-const MIN_GRID_WIDTH: u16 = 80;
+pub const MIN_GRID_WIDTH: u16 = 80;
 /// Borders, two title lines, and a cover of 14 lines
 const CARD_HEIGHT: u16 = 18;
+/// Widest the Info pane gets: the cover and a comfortable line of text
+const INFO_WIDTH: u16 = 90;
+/// The column of the cover in the Info pane
+const INFO_COVER: u16 = 28;
 /// Narrower terminals give the search bar a line of its own
 const WIDE: u16 = 100;
 /// Where the values of the options start: after the marker and the label
@@ -65,8 +69,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.areas.hide_covers(popup);
     }
 
-    for (area, url) in std::mem::take(&mut app.areas.covers) {
-        app.covers.draw(f, area, url.as_deref());
+    for (area, clip, url) in std::mem::take(&mut app.areas.covers) {
+        app.covers.draw(f, area, clip, url.as_deref());
     }
 }
 
@@ -273,6 +277,8 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::UseLocalStaging => "Local staging",
         OptionItem::StagingDir => "Staging directory",
         OptionItem::DefaultView => "Results view",
+        OptionItem::GridResults => "Grid results",
+        OptionItem::ListResults => "List results",
         OptionItem::ComicVine => "ComicVine metadata",
         OptionItem::ComicVineKey => "ComicVine API key",
         OptionItem::EmbedComicInfo => "Embed ComicInfo.xml",
@@ -308,6 +314,8 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
             Some(ViewMode::Grid) => "Grid",
             Some(ViewMode::Scroll) => "Scroll",
         }),
+        OptionItem::GridResults => Span::raw(app.config.page_size(ViewMode::Grid).to_string()),
+        OptionItem::ListResults => Span::raw(app.config.page_size(ViewMode::List).to_string()),
         OptionItem::ComicVineKey => match app.config.comicvine_api_key.as_str() {
             "" if app.config.comicvine_key().is_empty() => Span::styled("(none)", dim),
             "" => Span::styled("(from COMICVINE_API_KEY)", dim),
@@ -347,6 +355,8 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::GroupBySeries => "Save to <output>/<series>/ instead of <output>/<file name>/.".into(),
         OptionItem::UseLocalStaging => format!("Work in {staging}, then move to the output directory."),
         OptionItem::DefaultView => "Results open in this view; v switches. Auto: grid from 80 columns. Enter changes.".into(),
+        OptionItem::GridResults => "Results per grid page, and per batch of the scroll view. +/- changes.".into(),
+        OptionItem::ListResults => "Results per list page. +/- changes.".into(),
         OptionItem::ComicVine => "Look comics up on ComicVine in the Info pane (i). Needs an API key.".into(),
         OptionItem::ComicVineKey => "Enter edits. Blank uses COMICVINE_API_KEY. Saved in the config file.".into(),
         OptionItem::EmbedComicInfo => {
@@ -372,7 +382,8 @@ fn status_line(app: &App) -> Line<'static> {
 
 /// The search filters that are set, to explain a short page
 fn filters(app: &App) -> String {
-    let set = [("from ", app.config.date), ("min #", app.config.min), ("max #", app.config.max)];
+    let (date, min, max) = app.filters;
+    let set = [("from ", date), ("min #", min), ("max #", max)];
     let set: Vec<String> = set.iter().filter_map(|(name, value)| value.map(|v| format!("{name}{v}"))).collect();
     if set.is_empty() {
         String::new()
@@ -506,6 +517,9 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
     let card_width = area.width / columns as u16;
     let first = app.grid_scroll_row * columns;
     let visible = first..app.comics.len().min(first + visible_rows * columns);
+    // The next row peeks into the room left under the whole ones
+    let peek = if area.height > visible_rows as u16 * card_height { columns } else { 0 };
+    let visible = visible.start..app.comics.len().min(visible.end + peek);
     let on_screen: Vec<&str> = app.comics[visible.clone()].iter().filter_map(|c| c.thumbnail_url.as_deref()).collect();
     app.covers.trim(&on_screen);
     for (position, index) in visible.enumerate() {
@@ -515,11 +529,13 @@ fn draw_results_grid(f: &mut Frame, app: &mut App, area: Rect) {
             width: card_width,
             height: card_height,
         };
-        draw_card(f, app, card, index, index == cursor);
+        draw_card(f, app, card, area, index, index == cursor);
     }
 }
 
-fn draw_card(f: &mut Frame, app: &mut App, area: Rect, index: usize, cursor: bool) {
+/// A card, cut off at the bottom of `bounds` if it reaches past it
+fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usize, cursor: bool) {
+    let area = card.intersection(bounds);
     let comic = &app.comics[index];
     let selected = app.selected_indices.contains(&index);
     let (border, text) = if cursor {
@@ -528,7 +544,9 @@ fn draw_card(f: &mut Frame, app: &mut App, area: Rect, index: usize, cursor: boo
         (Style::default().fg(Color::DarkGray), Style::default().fg(Color::White))
     };
     let mark = if selected { " ● " } else { " ○ " };
-    let block = Block::bordered()
+    let borders = if area.height < card.height { Borders::ALL - Borders::BOTTOM } else { Borders::ALL };
+    let block = Block::new()
+        .borders(borders)
         .title(Line::from(vec![
             Span::styled(mark, Style::default().fg(Color::Yellow)),
             Span::styled(format!("{} ", index + 1), border),
@@ -540,12 +558,14 @@ fn draw_card(f: &mut Frame, app: &mut App, area: Rect, index: usize, cursor: boo
     let mark_area = Rect::new(area.x + 1, area.y, mark.width() as u16, 1);
     app.areas.add(mark_area.intersection(area), Target::ResultMark(index));
 
-    let [cover, title] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner(area));
+    // Laid out as a whole card, then cut
+    let [cover, title] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner(card));
     let lines = two_lines(&comic.title, title.width.into()).map(Line::from);
-    f.render_widget(Paragraph::new(lines.to_vec()).centered().style(text), title);
+    f.render_widget(Paragraph::new(lines.to_vec()).centered().style(text), title.intersection(bounds));
 
-    if !cover.is_empty() {
-        app.areas.covers.push((cover, app.comics[index].thumbnail_url.clone()));
+    let clip = cover.intersection(bounds);
+    if !clip.is_empty() {
+        app.areas.covers.push((cover, clip, app.comics[index].thumbnail_url.clone()));
     }
 }
 
@@ -688,35 +708,42 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// Cover and details of one comic, over everything else
 fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
-    // Small terminals give all of it to the pane
-    let popup = if area.width < 100 || area.height < 24 { area } else { centered_rect(90, 90, area) };
+    let details = app.details.get(&info.comic.page_url);
+    let url = info.comic.thumbnail_url.clone().or_else(|| details.and_then(|d| d.cover_url.clone()));
+    let width = INFO_WIDTH.min(area.width);
+    // Inside the borders, and beside the cover when there is room for one
+    let inner_width = width.saturating_sub(2);
+    let has_cover = inner_width >= 60 && url.is_some();
+    let text_width = inner_width - if has_cover { INFO_COVER + 1 } else { 0 };
+    let vine_on = app.vine_client().is_some();
+    let vine = app.vine_states.get(&info.comic.page_url).filter(|_| vine_on);
+    let mut lines = info_lines(info, details, vine, text_width.into());
+    if app.config.comicvine_enabled && !vine_on {
+        let why = "ComicVine is on but has no API key (Options, or COMICVINE_API_KEY)";
+        lines.extend(wrap(why, text_width.into()).into_iter().map(Line::from));
+    }
+    // As tall as the cover or the text, between the borders and over the buttons
+    let content = (lines.len().min(u16::MAX.into()) as u16).max(if has_cover { CARD_HEIGHT } else { 0 });
+    let height = content.saturating_add(3).min(area.height);
+    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     app.areas.targets.clear();
     app.areas.popup = popup;
     app.areas.hide_covers(popup);
 
+    let overflows = lines.len() > usize::from(height.saturating_sub(3));
     let block = Block::bordered()
-        .title(" Info (↑↓ scroll) ")
+        .title(if overflows { " Info (↑↓ scroll) " } else { " Info " })
         .border_style(Style::default().fg(Color::Cyan))
         .style(Style::default().bg(Color::Black));
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
     let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inside);
-
-    let details = app.details.get(&info.comic.page_url);
-    let url = info.comic.thumbnail_url.clone().or_else(|| details.and_then(|d| d.cover_url.clone()));
-    let cover = (body.width >= 60 && url.is_some()).then(|| {
-        let cover = take_left(&mut body, 28);
+    let cover = has_cover.then(|| {
+        let cover = take_left(&mut body, INFO_COVER);
         take_left(&mut body, 1);
         Rect { height: cover.height.min(CARD_HEIGHT), ..cover }
     });
-    let vine_on = app.vine_client().is_some();
-    let vine = app.vine_states.get(&info.comic.page_url).filter(|_| vine_on);
-    let mut lines = info_lines(info, details, vine, body.width.into());
-    if app.config.comicvine_enabled && !vine_on {
-        let why = "ComicVine is on but has no API key (Options, or COMICVINE_API_KEY)";
-        lines.extend(wrap(why, body.width.into()).into_iter().map(Line::from));
-    }
 
     let scroll = info.scroll.min((lines.len() as u16).saturating_sub(body.height));
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
@@ -733,7 +760,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     draw_buttons(f, &mut app.areas, footer, &buttons);
     info.scroll = scroll;
     if let Some(cover) = cover {
-        app.areas.covers.push((cover, url));
+        app.areas.covers.push((cover, cover, url));
     }
 }
 
@@ -1023,7 +1050,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             ];
             match OptionItem::ALL[app.options_cursor] {
                 OptionItem::Date => buttons.push(("[d] Next year", KeyCode::Char('d'))),
-                OptionItem::Min | OptionItem::Max => {
+                OptionItem::Min | OptionItem::Max | OptionItem::GridResults | OptionItem::ListResults => {
                     buttons.extend([("[-] Less", KeyCode::Char('-')), ("[+] More", KeyCode::Char('+'))]);
                 }
                 _ => {}
@@ -1071,7 +1098,7 @@ const HELP: [HelpGroup; 6] = [
     ("Options", &[
         ("↑/k ↓/j", "Move up / down"),
         ("Space/Enter", "Toggle or edit the option"),
-        ("d  +/-", "Change a search filter"),
+        ("d  +/-", "Change a filter or result count"),
         ("s", "Save as defaults"),
         ("r", "Reset to built-in defaults"),
         ("Enter/Esc", "Apply or cancel an edit"),
@@ -1352,6 +1379,8 @@ mod tests {
     fn everything_fits_80x24() {
         let mut app = App::new(crate::Args::parse_from(["x", "-q", "saga"]), None).unwrap();
         app.comics = vec![ComicResult { title: "Saga".into(), page_url: String::new(), thumbnail_url: None }];
+        // The overflow row and its covers stay above the footer
+        app.comics = vec![app.comics[0].clone(); 30];
         let rows = |app: &mut App| {
             let shown: Vec<char> = screen_of(app, 80, 24).chars().collect();
             shown.chunks(80).map(|row| row.iter().collect::<String>()).collect::<Vec<_>>()
@@ -1371,6 +1400,29 @@ mod tests {
             for (area, _) in &app.areas.targets {
                 assert!(area.right() <= 80 && area.bottom() <= 24, "{area:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_next_row_fills_the_room_left_over() {
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.view_choice = Some(ViewMode::Scroll);
+        app.comics = (0..30)
+            .map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None })
+            .collect();
+        for (height, shown) in [(24, 3), (25, 6), (32, 6), (43, 9)] {
+            screen_of(&mut app, 80, height);
+            let results: Vec<Rect> = app
+                .areas
+                .targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::Result(_)))
+                .map(|(area, _)| *area)
+                .collect();
+            assert_eq!(results.len(), shown, "height {height}");
+            // Down to the border of the results, and not over it or the footer
+            let bottom = app.areas.viewport.bottom() - 1;
+            assert_eq!(results.iter().map(|a| a.bottom()).max(), Some(bottom));
         }
     }
 

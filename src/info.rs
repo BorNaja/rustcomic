@@ -215,11 +215,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Target;
-    use crate::scraper::FeedSource;
+    use crate::app::{Load, Target};
+    use crate::scraper::{Batch, FeedSource};
     use clap::Parser;
     use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{backend::TestBackend, Terminal};
+
+    fn fresh() -> Load {
+        Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false }
+    }
 
     fn screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -236,7 +240,7 @@ mod tests {
         app.config.comicvine_api_key = "secretkey1234".into();
         let comic = ComicResult { title: "Saga #3 (2012)".into(), page_url: "http://127.0.0.1:1/".into(), thumbnail_url: None };
         // Browsing asks ComicVine nothing
-        app.show_page(FeedSource::Latest, 1, Ok(vec![comic]));
+        app.show_page(fresh(), Ok(Batch { comics: vec![comic], next: 2, end: true }));
         screen(&mut app, 100, 30);
         assert!(requests.lock().unwrap().is_empty());
 
@@ -269,7 +273,7 @@ mod tests {
     async fn pane_loads_scrolls_and_closes() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         let comic = ComicResult { title: "Venom".into(), page_url: "http://127.0.0.1:1/".into(), thumbnail_url: None };
-        app.show_page(FeedSource::Latest, 1, Ok(vec![comic]));
+        app.show_page(fresh(), Ok(Batch { comics: vec![comic], next: 2, end: true }));
         app.handle_key(KeyEvent::from(KeyCode::Char('i')));
         assert!(screen(&mut app, 100, 30).contains("Loading details..."));
 
@@ -293,7 +297,15 @@ mod tests {
             screen(&mut app, size.0, size.1);
         }
 
+        // As tall as the cover or the text needs, not the terminal
+        let short = ComicDetails { title: "Venom".into(), ..ComicDetails::default() };
+        app.details.insert("http://127.0.0.1:1/".into(), short);
+        screen(&mut app, 200, 60);
+        assert!(app.areas.popup.width == 90 && app.areas.popup.height < 15, "{:?}", app.areas.popup);
+
         // Nothing under the pane reacts, and a click outside closes it
+        let long = ComicDetails { title: "Venom".into(), file_size: Some("422 MB".into()), ..ComicDetails::default() };
+        app.details.insert("http://127.0.0.1:1/".into(), long);
         screen(&mut app, 100, 30);
         assert!(app.areas.targets.iter().all(|(_, t)| matches!(t, Target::Key(_))));
         let click = MouseEvent {
