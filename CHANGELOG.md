@@ -4,6 +4,15 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
+### Fixed
+
+- Site announcements, blog posts, sponsored articles and static pages no longer show among the comics, in feeds and in searches. They are told by their category, address and `Year`/`Size` line, never by their title
+- A results page that holds nothing but such posts no longer counts as the end of the feed
+
+[Full diff](https://github.com/BorNaja/RustComic/compare/v0.5.0...v0.5.1)
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
