@@ -294,9 +294,9 @@ Every `.cbz` a download produces, also each one of a pack, is checked before `Co
 1. **Strip junk files** removes `__MACOSX/`, `Thumbs.db`, `.DS_Store`, `desktop.ini`, `._*` files and empty files that are not images. Pages and `ComicInfo.xml` are never removed.
 2. **Verify archives** requires that the file opens as a zip, holds at least one image, and that every JPEG, PNG, WebP, GIF and BMP page passes its checksum and decodes to the end. AVIF, JPEG XL and TIFF pages count as images and are checksummed, but not decoded, nor is an AVIF under another extension. A page that would take more than 512 MiB decoded fails.
 
-A download that fails is removed and the next mirror is tried. If none works, it shows as `Failed` with the file and page at fault (with browser links to try, as `Saved Links`), and nothing of it is synced. One bad book fails its whole pack. A RAR under a `.cbz` name fails too: turn **Verify archives** off to keep such a file.
+A download that fails is removed and the next mirror is tried. If none works, it shows as `Failed` with the file and page at fault (with browser links to try, as `Saved Links`), and nothing of it is synced. One bad book fails its whole pack. A RAR or 7z under a `.cbz` name does not fail if it is whole: it is saved as `.cbr` or `.cb7`.
 
-`.cbr`, `.pdf` and `.zip` files that are kept as they are get no check.
+With **Verify archives** on, `.cbr` and `.cb7` files are checked for being whole, but their pages are not decoded. `.pdf` files, and `.zip` files that are kept as they are, get no check.
 
 ### Image optimization
 

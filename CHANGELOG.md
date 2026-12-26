@@ -4,6 +4,20 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-26
+
+### Changed
+
+- With **Verify archives** on, `.cbr` and `.cb7` files are checked for being whole, and the next mirror is tried if one is cut off or is no comic archive. With it off, files are still renamed to match their contents, but not checked
+
+### Fixed
+
+- A RAR or 7z uploaded as `.cbz` is saved as `.cbr` or `.cb7` instead of failing on every mirror, also inside a `.zip` pack
+- A zip uploaded as `.cbr` becomes a `.cbz`, and is verified and stripped like one
+- Page Peek says that it reads only `.cbz` files when a download has none
+
+[Full diff](https://github.com/BorNaja/rustcomic/compare/v0.5.1...v0.5.2)
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed
