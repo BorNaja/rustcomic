@@ -1,4 +1,5 @@
 use crate::archive::Extractor;
+use crate::books::BookPicker;
 use crate::comicvine::ComicVine;
 use crate::config::{self, AppConfig, NotifyMode, PageFormat};
 use crate::covers::{Covers, Placement};
@@ -134,6 +135,7 @@ pub enum Modal {
     Mirrors { scroll: u16 },
     Folder(FolderPrompt),
     Matches(MatchPicker),
+    Books(BookPicker),
     Peek(Box<Peek>),
 }
 
@@ -368,6 +370,8 @@ pub enum Target {
     Download(usize),
     /// A candidate of the match picker
     Match(usize),
+    /// A row of the checklist of books
+    Book(usize),
 }
 
 /// Where things were last drawn, to find out what the mouse points at
@@ -465,6 +469,8 @@ pub struct App {
     pub downloads: Vec<DownloadTask>,
     pub downloads_state: ListState,
     history: History,
+    /// The last download queued on its own, whose checklist may open by itself
+    alone: Option<u64>,
     /// Detail pages fetched in this session, by URL
     pub details: HashMap<String, ComicDetails>,
     pub(crate) fetching_details: HashSet<String>,
@@ -570,6 +576,7 @@ impl App {
             extractor: Extractor::find(),
             downloads: Vec::new(),
             history: History::default(),
+            alone: None,
             downloads_state: ListState::default().with_selected(Some(0)),
             details: HashMap::new(),
             fetching_details: HashSet::new(),
@@ -652,7 +659,7 @@ impl App {
     }
 
     /// Called on every change of state, not of progress
-    fn record_history(&mut self, cleared: &[u64]) {
+    pub(crate) fn record_history(&mut self, cleared: &[u64]) {
         if let Err(e) = self.history.record(&self.downloads, cleared) {
             self.error_message = Some(format!("Cannot save the download history: {e}"));
         }
@@ -813,6 +820,7 @@ impl App {
             Some(Modal::Info(_)) => self.handle_info(code),
             Some(Modal::Folder(_)) => self.handle_folder(key),
             Some(Modal::Matches(_)) => self.handle_matches(code),
+            Some(Modal::Books(_)) => self.handle_books(code),
             Some(Modal::Peek(_)) => self.handle_peek(code),
             Some(Modal::Help { scroll } | Modal::Mirrors { scroll }) => match code {
                 // The draw keeps this within the text
@@ -1015,6 +1023,12 @@ impl App {
             Target::Match(index) => {
                 if let Some(Modal::Matches(picker)) = &mut self.active_modal {
                     picker.cursor = index;
+                }
+            }
+            Target::Book(index) => {
+                if let Some(Modal::Books(picker)) = &mut self.active_modal {
+                    picker.cursor = index;
+                    picker.ticked[index] ^= true;
                 }
             }
         }
@@ -1286,9 +1300,11 @@ impl App {
 
     /// Like `download`; a given `folder` is used instead of looking one up
     pub(crate) fn download_to(&mut self, comics: Vec<ComicResult>, output_dir: String, folder: Option<String>) {
+        let alone = comics.len() == 1;
         for comic in comics {
             self.queue(comic.title, comic.page_url, output_dir.clone(), folder.clone());
         }
+        self.alone = alone.then_some(self.last_id);
         self.update_downloads();
         self.record_history(&[]);
         self.switch_tab(ActiveTab::Downloads);
@@ -1338,6 +1354,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 move_down(&mut self.downloads_state, self.downloads.len());
             }
+            KeyCode::Enter => self.open_books(selected(&self.downloads_state)),
             KeyCode::Char('c') => {
                 // Cancel selected download
                 if let Some(task) = self.downloads.get_mut(selected(&self.downloads_state)) {
@@ -1620,15 +1637,17 @@ impl App {
             self.active_downloads.retain(|a| a.id != id);
         }
         // A cancelled task may have been cleared from the list already
-        let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else {
+        let Some(index) = self.downloads.iter().position(|t| t.id == id) else {
             return;
         };
+        let task = &mut self.downloads[index];
         let progress = matches!(event, DownloadEvent::Progress { .. });
         // Whether this event ends the download, and well
         let ended = task.apply(event);
         if progress {
             return;
         }
+        let asks = task.status == DownloadStatus::Choosing && self.alone == Some(id);
         if ended == Some(true) && self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty() {
             task.sync = SyncState::Queued;
         }
@@ -1640,6 +1659,11 @@ impl App {
             }
         }
         self.record_history(&[]);
+        // Not over another popup or screen, whose keys it would take
+        if asks && self.active_tab == ActiveTab::Downloads && !self.has_popup() {
+            self.downloads_state.select(Some(index));
+            self.open_books(index);
+        }
     }
 
     fn notify_download(&mut self, id: u64, ok: bool, synced: Option<bool>) {

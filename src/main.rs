@@ -1,5 +1,6 @@
 mod app;
 mod archive;
+mod books;
 mod cbz;
 mod cli;
 mod comicinfo;

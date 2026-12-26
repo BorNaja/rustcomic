@@ -6,6 +6,8 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Added
 
+- A page with several books, such as the volumes of a series, opens a checklist to choose from; nothing is ticked at first. When several comics are downloaded at once, such pages wait in Downloads as `Choose Books`
+- `rustcomic get --all` and `--pick 1,3-5` for such pages. Without either, the books are listed on stderr and none is downloaded
 - `rustcomic search`, `rustcomic get` and `rustcomic sync` for pipes, scripts and timers, such as `rustcomic search saga | fzf -m | rustcomic get`. They never touch the terminal; `rustcomic` alone still opens the UI
 - **Theme** in Options (`theme` in `config.toml`): ten color presets, changed with `←` and `→` and shown at once. The default uses the terminal's own colors
 
@@ -16,6 +18,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Fixed
 
+- A page with several books no longer downloads just one of them, nor another one when a link is dead: mirrors are tried within a book only
 - The ComicVine cache no longer grows without end: at startup, the oldest answers past 20 MiB are deleted
 - Changing a filter while a page loads no longer mislabels its results, or fetches the next pages by another filter
 - A sync to an rsync daemon that wants a password fails at once, instead of asking for it over the screen

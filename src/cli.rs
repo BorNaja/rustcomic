@@ -9,7 +9,7 @@ use crate::history::{self, History, State};
 use crate::komga;
 use crate::overrides::{self, Overrides};
 use crate::rsync::{self, SyncState};
-use crate::scraper::{self, ComicResult, FeedSource};
+use crate::scraper::{self, ComicResult, DownloadGroup, FeedSource};
 use anyhow::{Context, Result};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Subcommand};
@@ -18,8 +18,10 @@ use reqwest::{Client, Url};
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, IsTerminal, Read, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::oneshot;
@@ -82,9 +84,53 @@ pub struct GetArgs {
     #[arg(long)]
     pub sync: bool,
 
+    /// Download every book of a page that has several
+    #[arg(long, conflicts_with = "pick")]
+    pub all: bool,
+
+    /// Download these books of a page that has several, by their numbers, such as 1,3-5. For one URL only
+    #[arg(long, value_name = "SPEC")]
+    pub pick: Option<Pick>,
+
     /// Print only errors to stderr
     #[arg(short, long)]
     pub quiet: bool,
+}
+
+/// Numbers and ranges from 1 on, as typed for `--pick`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick(Vec<RangeInclusive<usize>>);
+
+impl FromStr for Pick {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, String> {
+        let number = |text: &str| match text.trim().parse() {
+            Ok(0) => Err("the books are numbered from 1".to_string()),
+            Ok(n) => Ok(n),
+            Err(_) => Err(format!("\"{}\" is no number; use numbers and ranges such as 1,3-5", text.trim())),
+        };
+        let range = |part: &str| {
+            let (first, last) = part.split_once('-').unwrap_or((part, part));
+            let (first, last) = (number(first)?, number(last)?);
+            if first > last {
+                return Err(format!("the range {first}-{last} is backwards"));
+            }
+            Ok(first..=last)
+        };
+        spec.split(',').map(range).collect::<Result<_, _>>().map(Self)
+    }
+}
+
+impl Pick {
+    /// The places from 0 on that are picked among `count`, each once and in order
+    fn of(&self, count: usize) -> Result<Vec<usize>> {
+        if let Some(range) = self.0.iter().find(|r| *r.end() > count) {
+            let books = if count == 1 { "book" } else { "books" };
+            anyhow::bail!("--pick {} is out of range: the page has {count} {books}", range.end());
+        }
+        Ok((0..count).filter(|i| self.0.iter().any(|r| r.contains(&(i + 1)))).collect())
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -218,6 +264,7 @@ async fn get(args: GetArgs) -> Result<()> {
         say("Nothing to download.");
         return Ok(());
     }
+    check_pick(args.pick.as_ref(), targets.len())?;
 
     let mut config = settings()?;
     if let Some(output) = &args.output {
@@ -235,8 +282,31 @@ async fn get(args: GetArgs) -> Result<()> {
     }
     let vine = vine.enabled(&config);
     let history = open_history()?;
-    let mut getter = Getter { client, vine, extractor: Extractor::find(), config, history, quiet: args.quiet };
+    let mut getter =
+        Getter { client, vine, extractor: Extractor::find(), config, history, all: args.all, pick: args.pick, quiet: args.quiet };
     getter.run(&targets, sync_to, &mut Stop::on_signals()?, &mut io::stdout()).await
+}
+
+/// The numbers are those of one page
+fn check_pick(pick: Option<&Pick>, urls: usize) -> Result<()> {
+    if pick.is_some() && urls > 1 {
+        anyhow::bail!("--pick is for the books of one page, but {urls} URLs were given");
+    }
+    Ok(())
+}
+
+/// What a page with several books has, by the numbers for `--pick`
+fn listing(groups: &[DownloadGroup]) -> String {
+    let mut text = format!("{} books on this page, so none was downloaded:", groups.len());
+    let mut heading = "";
+    for (index, group) in groups.iter().enumerate() {
+        if group.heading != heading {
+            heading = &group.heading;
+            text += &format!("\n  {}", column(heading));
+        }
+        text += &format!("\n  {}. {}", index + 1, column(&group.name()));
+    }
+    text + "\nRun it again with --all, or with --pick and their numbers, such as --pick 1,3-5"
 }
 
 /// The URLs asked for, each once, or the text that is none. Without arguments, all
@@ -296,6 +366,9 @@ struct Getter {
     extractor: Option<Extractor>,
     config: AppConfig,
     history: History,
+    /// Which books of a page with several
+    all: bool,
+    pick: Option<Pick>,
     quiet: bool,
 }
 
@@ -308,19 +381,41 @@ impl Getter {
         out: &mut impl Write,
     ) -> Result<()> {
         let (mut done, mut failed) = (Vec::new(), 0);
-        for target in targets {
-            let result = match target {
-                Ok(url) => self.one(url, stop, out).await.with_context(|| url.clone()),
-                Err(text) => Err(anyhow::anyhow!("Not a URL: {text}")),
+        let mut fail = |e: anyhow::Error| {
+            failed += 1;
+            say(&format!("Error: {e:#}"));
+        };
+        'all: for target in targets {
+            let url = match target {
+                Ok(url) => url,
+                Err(text) => {
+                    fail(anyhow::anyhow!("Not a URL: {text}"));
+                    continue;
+                }
             };
+            let books = self.books(url, stop).await;
             if stop.told {
                 break;
             }
-            match result {
-                Ok(id) => done.push(id),
+            let books = match books {
+                Ok(books) => books,
                 Err(e) => {
-                    failed += 1;
-                    say(&format!("Error: {e:#}"));
+                    fail(e.context(url.clone()));
+                    continue;
+                }
+            };
+            for (title, book) in books {
+                let named = |e: anyhow::Error| match &book {
+                    Some(book) => e.context(format!("{url}: {}", column(book))),
+                    None => e.context(url.clone()),
+                };
+                let result = self.one(url, title, book.clone(), stop, out).await.map_err(named);
+                if stop.told {
+                    break 'all;
+                }
+                match result {
+                    Ok(id) => done.push(id),
+                    Err(e) => fail(e),
                 }
             }
         }
@@ -344,21 +439,45 @@ impl Getter {
             if let Err(e) = synced {
                 say(&format!("Error: {e:#}"));
             }
-            anyhow::bail!("{failed} of {} downloads failed", targets.len());
+            anyhow::bail!("{failed} of {} downloads failed", failed + done.len());
         }
         synced
     }
 
-    /// Download one comic, print its files and return its id in the history
-    async fn one(&mut self, url: &str, stop: &mut Stop, out: &mut impl Write) -> Result<u64> {
+    /// What to download from a page: titles, and which book each is if there are
+    /// several. An error lists them if none was asked for.
+    async fn books(&self, url: &str, stop: &mut Stop) -> Result<Vec<(String, Option<String>)>> {
         let details = tokio::select! {
             details = scraper::get_details(&self.client, url) => details?,
             _ = stop.wait() => anyhow::bail!("Interrupted"),
         };
+        let groups = details.groups;
+        let picked = match &self.pick {
+            // Without any, the download says so
+            Some(pick) if !groups.is_empty() => pick.of(groups.len())?,
+            _ if groups.len() > 1 && !self.all => anyhow::bail!("{}", listing(&groups)),
+            _ => (0..groups.len()).collect(),
+        };
+        if groups.len() < 2 {
+            return Ok(vec![(details.title, None)]);
+        }
+        Ok(picked.into_iter().map(|i| (groups[i].title.clone(), Some(groups[i].title.clone()))).collect())
+    }
+
+    /// Download one comic, print its files and return its id in the history
+    async fn one(
+        &mut self,
+        url: &str,
+        title: String,
+        book: Option<String>,
+        stop: &mut Stop,
+        out: &mut impl Write,
+    ) -> Result<u64> {
         let id = self.history.last_id() + 1;
         let output_dir = self.config.output_dir.clone();
         let options = DownloadOptions::new(&self.config, self.vine.clone(), self.extractor, url, output_dir, None);
-        let mut task = DownloadTask::queued(id, details.title, url.into(), options.clone(), self.vine.as_ref());
+        let options = DownloadOptions { book, ..options };
+        let mut task = DownloadTask::queued(id, title, url.into(), options.clone(), self.vine.as_ref());
         task.status = DownloadStatus::Downloading;
         let title = task.title.clone();
         let quiet = self.quiet;
@@ -633,7 +752,7 @@ mod tests {
         let config = into_dir(&dir.join("out")).config;
         let (history, _) = History::load(dir.join("history.json"));
         let client = download::http_client().unwrap();
-        Getter { client, vine: None, extractor: None, config, history, quiet: true }
+        Getter { client, vine: None, extractor: None, config, history, all: false, pick: None, quiet: true }
     }
 
     const PAGE: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
@@ -665,6 +784,62 @@ mod tests {
         getter.run(&targets[2..], None, &mut stop, &mut writer).await.unwrap();
         assert_eq!(getter.history.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn several_books_are_listed_until_some_are_asked_for() {
+        let dir = temp_dir();
+        let url = download::tests::two_books(false).await;
+        let mut getter = getter(&dir);
+        let mut stop = Stop::new(pending());
+        let targets = [Ok(url.clone())];
+
+        let mut out = Vec::new();
+        let error = getter.run(&targets, None, &mut stop, &mut out).await.unwrap_err();
+        assert_eq!((error.to_string().as_str(), out.len()), ("1 of 1 downloads failed", 0));
+        assert!(getter.history.entries.is_empty() && !dir.join("out").exists());
+        // What `run` says on stderr
+        let listed = getter.books(&url, &mut stop).await.unwrap_err().to_string();
+        assert!(listed.contains("\n  1. Saga Book 1 (2014) (841 MB)\n  2. Saga Book 3 (2019) (761 MB)\n"), "{listed}");
+        assert!(listed.contains("--all") && listed.contains("--pick"), "{listed}");
+
+        let contents = |out: &[u8]| -> Vec<Vec<u8>> {
+            std::str::from_utf8(out).unwrap().lines().map(|path| std::fs::read(path).unwrap()).collect()
+        };
+        getter.pick = Some("2".parse().unwrap());
+        getter.run(&targets, None, &mut stop, &mut out).await.unwrap();
+        assert_eq!(contents(&out), [b"three"]);
+        getter.pick = Some("2-3".parse().unwrap());
+        assert!(getter.books(&url, &mut stop).await.unwrap_err().to_string().contains("the page has 2 books"));
+
+        (getter.pick, getter.all) = (None, true);
+        out.clear();
+        getter.run(&targets, None, &mut stop, &mut out).await.unwrap();
+        assert_eq!(contents(&out), [b"one".to_vec(), b"three".to_vec()]);
+        let entries: Vec<_> = getter.history.entries.iter().map(|e| (e.id, e.book.as_deref().unwrap())).collect();
+        assert_eq!(entries, [(1, "Saga Book 3 (2019)"), (2, "Saga Book 1 (2014)"), (3, "Saga Book 3 (2019)")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn picks_are_numbers_and_ranges() {
+        let pick = |spec: &str| spec.parse::<Pick>();
+        assert_eq!(pick("1,3-5").unwrap().of(6).unwrap(), [0, 2, 3, 4]);
+        // Each once, in the order of the page
+        assert_eq!(pick(" 4 , 2-3,3 ").unwrap().of(4).unwrap(), [1, 2, 3]);
+        assert_eq!(pick("1").unwrap().of(1).unwrap(), [0]);
+        for spec in ["", ",", "1,", "0", "0-2", "3-1", "a", "1-", "-1", "1-2-3", "1.5"] {
+            assert!(pick(spec).is_err(), "{spec}");
+        }
+        for spec in ["3", "1-3", "1-18446744073709551615"] {
+            assert!(pick(spec).unwrap().of(2).is_err(), "{spec}");
+        }
+        let one = pick("1").unwrap();
+        assert!(check_pick(Some(&one), 1).is_ok() && check_pick(None, 2).is_ok());
+        assert!(check_pick(Some(&one), 2).unwrap_err().to_string().contains("2 URLs"));
+        let parse = |args: &[&str]| crate::Args::try_parse_from([&["x", "get", "u"], args].concat());
+        assert!(parse(&["--all"]).is_ok() && parse(&["--pick", "1,3-5"]).is_ok());
+        assert!(parse(&["--all", "--pick", "1"]).is_err() && parse(&["--pick", "x"]).is_err());
     }
 
     #[tokio::test]

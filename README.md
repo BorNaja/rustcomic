@@ -11,6 +11,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 - **Scriptable:** `search`, `get` and `sync` work without the UI, as in `rustcomic search saga | fzf -m | rustcomic get` ([commands](#commands-for-scripts))
 - **Parallel downloads:** 1 to 5 at once (2 by default). Each has its own progress, cancel (`c`) and staging and unpack folder
 - **Resume after restart:** unfinished downloads start again on launch and resume with HTTP `Range` where the server allows it ([history and resume](#history-and-resume))
+- **Pages with several books:** tick the volumes or parts you want ([several books on one page](#several-books-on-one-page))
 - **Mirror fallback:** the next mirror is tried when one fails; links that need a browser are saved to a text file
 
 ### Organize
@@ -190,6 +191,10 @@ rustcomic search "saga" --limit 50 | fzf -m | rustcomic get
 # Download one comic elsewhere, then sync it
 rustcomic get --output ~/Inbox --sync https://getcomics.org/image/saga-60-2022/
 
+# A page with several books: list them, then download some
+rustcomic get https://getcomics.org/other-comics/saga-vol-1-7-book-1-2-tpb-2012-2017/
+rustcomic get --pick 1,3-5 https://getcomics.org/other-comics/saga-vol-1-7-book-1-2-tpb-2012-2017/
+
 # Download a list of URLs, and print only errors
 rustcomic get --quiet < urls.txt
 
@@ -209,9 +214,13 @@ rustcomic sync
 
 **`rustcomic get [urls...]`** downloads comics as the terminal UI does, with the saved settings, but one after the other, and prints the path of each saved file. With `-`, or without URLs in a pipe, it reads stdin: a URL or a line of `rustcomic search` per line. A failed download does not stop the others. One that only saved browser links counts as failed. `Ctrl+C` stops it and removes the partial file.
 
+Of a page with [several books](#several-books-on-one-page), nothing is downloaded without `--all` or `--pick`: they are listed by number on stderr, and the page counts as failed.
+
 | Option | Description |
 |--------|-------------|
 | `--output <DIR>`, `-o` | Download directory for this run |
+| `--all` | Download every book of a page that has several |
+| `--pick <SPEC>` | Download these, by numbers and ranges such as `1,3-5`. Only with a single URL, and not with `--all` |
 | `--sync` | Then sync what was downloaded, as `rustcomic sync` does. **Sync after download** has no effect here |
 | `--quiet`, `-q` | Print only errors to stderr |
 
@@ -375,9 +384,19 @@ Off by default, as it is lossy. With **Optimize images** on, JPEG, PNG and WebP 
 
 Large books take a while, WebP more than JPEG; the download shows as `Processing...`.
 
+### Several books on one page
+
+Some pages hold more than one book: the parts of a long run, a set of volumes, the same story as issues and as trade paperbacks, or a missing issue beside the full pack. The Info pane lists them under **Downloads**.
+
+Downloading such a page opens a checklist with the title and size of each, under the page's own headings. Nothing is ticked at first. `Space` or a click ticks a book, `a` all or none. `Enter` downloads those ticked, or the highlighted one if none is. Each becomes a download of its own, with its own title.
+
+`Esc` closes the checklist and downloads nothing. The page stays in Downloads as `Choose Books`: `Enter` there opens the checklist again, `c` drops it. When several comics are downloaded at once, or you have gone to another screen, no checklist pops up; such pages wait in Downloads in the same way, also after a restart.
+
+`browser only` marks a book without a direct mirror, of which only links can be saved. A volume that the page merely links to, on another page, is not in the checklist.
+
 ### Mirrors and fallback
 
-A comic page usually offers several download buttons. The app collects all of them and tries the direct ones one at a time:
+A book usually has several download buttons. The app collects all of them and tries the direct ones one at a time, never those of another book on the page:
 
 1. `Main Server` / `Download Now`
 2. Other direct mirrors: `Mirror`, GetComics links and Pixeldrain
@@ -494,11 +513,15 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | Volume matches | `↑`/`k` `↓`/`j`, `Enter` | Move, save the choice |
 | | `x`/`Backspace`, `Esc` | Back to auto-matching, close |
 | Downloads | `↑`/`k` `↓`/`j` | Move |
+| | `Enter` | Choose books, on a page with [several](#several-books-on-one-page) |
 | | `c` | Cancel download or unpacking |
 | | `d` | Clear finished downloads |
 | | `v` | Mirrors and URLs (`v` or `Esc` closes) |
 | | `p` | [Page Peek](#page-peek) |
 | | `s` / `S` | Sync with rsync (or retry) / sync all not yet synced |
+| Choose books | `↑`/`k` `↓`/`j` | Move |
+| | `Space`, `a` | Tick a book, all or none |
+| | `Enter`, `Esc` | Download the ticked or the highlighted one, cancel |
 | Options | `↑`/`k` `↓`/`j` | Move |
 | | `Space` / `Enter` | Toggle or edit |
 | | `d`, `+`/`-` | Change a search filter |
@@ -529,7 +552,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, `notify.rs` sends notifications, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and reads and writes the files that are kept, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, `notify.rs` sends notifications, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and reads and writes the files that are kept, and `naming.rs` makes file and folder names. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `books.rs` the checklist of a page with several books, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 

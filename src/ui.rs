@@ -1,4 +1,5 @@
 use crate::app::{ActiveTab, App, InputFocus, LayoutAreas, Modal, OptionItem, Target, ViewMode};
+use crate::books::BookPicker;
 use crate::comicvine::{self, MergedMetadata};
 use crate::config::{self, NotifyMode, PageFormat};
 use crate::download::{self, DownloadStatus, DownloadTask, MirrorState};
@@ -69,6 +70,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_info(f, app, size, &mut picker.back);
             draw_matches(f, app, size, picker);
         }
+        Some(Modal::Books(picker)) => draw_books(f, app, size, picker),
         Some(Modal::Peek(peek)) => draw_peek(f, app, size, peek),
         None => {}
     }
@@ -762,7 +764,8 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
             let error_info = if let Some(ref err) = task.error {
                 // Only a failed download is an error; the rest is information
                 let color = if task.status == DownloadStatus::Failed { theme.error } else { theme.warning };
-                Span::styled(format!(" - {}", err), Style::default().fg(color))
+                let hint = if task.status == DownloadStatus::Choosing { ", Enter to choose" } else { "" };
+                Span::styled(format!(" - {err}{hint}"), Style::default().fg(color))
             } else {
                 Span::raw("")
             };
@@ -946,22 +949,81 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
     f.render_widget(block, popup);
     let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
 
-    // Far enough down to show the cursor
-    let end = starts.get(picker.cursor).map_or(0, |(start, len)| start + len);
-    let scroll = end.saturating_sub(body.height.into());
-    for (index, (start, len)) in starts.into_iter().enumerate() {
-        for line in (start..start + len).filter(|l| (scroll..scroll + usize::from(body.height)).contains(l)) {
-            let row = Rect::new(body.x, body.y + (line - scroll) as u16, body.width, 1);
-            app.areas.add(row, Target::Match(index));
-        }
-    }
-    f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), body);
+    let scroll = scroll_to_cursor(&mut app.areas, body, &starts, picker.cursor, Target::Match);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
 
     let mut buttons = vec![("[Enter] Use", KeyCode::Enter), ("[x] Auto-match", KeyCode::Char('x')), ("[Esc] Back", KeyCode::Esc)];
     if chosen.is_none() {
         buttons.remove(1);
     }
     draw_buttons(f, theme, &mut app.areas, footer, &buttons);
+}
+
+/// The checklist of the books on one page
+fn draw_books(f: &mut Frame, app: &mut App, area: Rect, picker: &BookPicker) {
+    let theme = app.theme();
+    let width = 90.min(area.width);
+    let inner_width = usize::from(width.saturating_sub(2));
+    let mut lines = vec![Line::styled(truncate_to_width(&picker.title, inner_width), theme.text().add_modifier(Modifier::BOLD))];
+    let mut starts = Vec::new();
+    let mut heading = "";
+    for (index, group) in picker.groups.iter().enumerate() {
+        if group.heading != heading {
+            heading = &group.heading;
+            let style = Style::default().fg(theme.heading).add_modifier(Modifier::BOLD);
+            lines.push(Line::styled(truncate_to_width(heading, inner_width), style));
+        }
+        let (marker, style) = if index == picker.cursor { ("▶", theme.highlight()) } else { (" ", theme.text()) };
+        let tick = if picker.ticked[index] { "[✓]" } else { "[ ]" };
+        let row = wrap(&group.name(), inner_width.saturating_sub(6));
+        starts.push((lines.len(), row.len()));
+        for (n, text) in row.into_iter().enumerate() {
+            let lead = if n == 0 { format!("{marker} {tick} ") } else { " ".repeat(6) };
+            lines.push(Line::styled(lead + &text, style));
+        }
+    }
+
+    // Two borders, a gap, and the buttons
+    let height = (lines.len() as u16).saturating_add(4).min(area.height);
+    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+    app.areas.targets.clear();
+    app.areas.popup = popup;
+    app.areas.popups.push(popup);
+    let ticked = picker.ticked.iter().filter(|t| **t).count();
+    let title = format!(" Choose books ({ticked} of {} ticked) ", picker.groups.len());
+    let block = Block::bordered().title(title).border_style(Style::default().fg(theme.accent)).style(theme.text());
+    let inside = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
+    let scroll = scroll_to_cursor(&mut app.areas, body, &starts, picker.cursor, Target::Book);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    let buttons = [
+        ("[Enter] Download", KeyCode::Enter),
+        ("[Space] Tick", KeyCode::Char(' ')),
+        ("[a] All", KeyCode::Char('a')),
+        ("[Esc] Cancel", KeyCode::Esc),
+    ];
+    draw_buttons(f, theme, &mut app.areas, footer, &buttons);
+}
+
+/// How far to scroll `body` to show the item at `cursor`, each item given by its first
+/// line and how many it has. Makes those on screen clickable.
+fn scroll_to_cursor(
+    areas: &mut LayoutAreas,
+    body: Rect,
+    items: &[(usize, usize)],
+    cursor: usize,
+    target: fn(usize) -> Target,
+) -> u16 {
+    let end = items.get(cursor).map_or(0, |(start, len)| start + len);
+    let scroll = end.saturating_sub(body.height.into());
+    for (index, &(start, len)) in items.iter().enumerate() {
+        for line in (start..start + len).filter(|l| (scroll..scroll + usize::from(body.height)).contains(l)) {
+            areas.add(Rect::new(body.x, body.y + (line - scroll) as u16, body.width, 1), target(index));
+        }
+    }
+    scroll as u16
 }
 
 /// The folder for the next download
@@ -1325,16 +1387,23 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             }
             buttons
         }
-        (InputFocus::Normal, ActiveTab::Downloads) => vec![
-            ("[c] Cancel", KeyCode::Char('c')),
-            ("[d] Clear", KeyCode::Char('d')),
-            ("[p] Peek", KeyCode::Char('p')),
-            ("[v] Mirrors", KeyCode::Char('v')),
-            ("[s] Sync", KeyCode::Char('s')),
-            ("[Esc] Browse", esc),
-            ("[S] All", KeyCode::Char('S')),
-            ("[q] Quit", KeyCode::Char('q')),
-        ],
+        (InputFocus::Normal, ActiveTab::Downloads) => {
+            let mut buttons = vec![
+                ("[c] Cancel", KeyCode::Char('c')),
+                ("[d] Clear", KeyCode::Char('d')),
+                ("[p] Peek", KeyCode::Char('p')),
+                ("[v] Mirrors", KeyCode::Char('v')),
+                ("[s] Sync", KeyCode::Char('s')),
+                ("[Esc] Browse", esc),
+                ("[S] All", KeyCode::Char('S')),
+                ("[q] Quit", KeyCode::Char('q')),
+            ];
+            let task = app.downloads_state.selected().and_then(|i| app.downloads.get(i));
+            if task.is_some_and(|t| t.status == DownloadStatus::Choosing) {
+                buttons.insert(0, ("[Enter] Choose books", KeyCode::Enter));
+            }
+            buttons
+        }
         (InputFocus::Normal, ActiveTab::Options) => {
             let mut buttons =
                 vec![("[Space] Change", KeyCode::Char(' ')), ("[s] Save", KeyCode::Char('s')), ("[r] Reset", KeyCode::Char('r'))];
@@ -1360,7 +1429,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
 
 type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
 
-const HELP: [HelpGroup; 8] = [
+const HELP: [HelpGroup; 9] = [
     (
         "Everywhere",
         &[
@@ -1406,12 +1475,23 @@ const HELP: [HelpGroup; 8] = [
         "Downloads",
         &[
             ("↑/k ↓/j", "Move up / down"),
+            ("Enter", "Choose books, if the page has several"),
             ("c", "Cancel a download"),
             ("d", "Clear finished"),
             ("p", "Page Peek at a finished .cbz"),
             ("v", "Mirrors and URLs"),
             ("s", "Sync with rsync, or retry"),
             ("S", "Sync all not yet synced"),
+        ],
+    ),
+    (
+        "Choose Books",
+        &[
+            ("↑/k ↓/j", "Move up / down"),
+            ("Space", "Tick a book"),
+            ("a", "Tick all or none"),
+            ("Enter", "Download the ticked, or this one"),
+            ("Esc", "Cancel; Enter in Downloads asks again"),
         ],
     ),
     ("Mirror Popup", &[("↑/k ↓/j", "Scroll"), ("v / Esc", "Close")]),
@@ -1455,7 +1535,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16)
     let current = match app.active_tab {
         ActiveTab::Browse => 2,
         ActiveTab::Downloads => 3,
-        ActiveTab::Options => 6,
+        ActiveTab::Options => 7,
     };
     let mut order: Vec<usize> = (0..HELP.len()).collect();
     order.sort_by_key(|&i| i != current);
@@ -1888,6 +1968,45 @@ mod tests {
 
     /// Whatever is behind the terminal shows through the screen and the popups
     #[test]
+    fn the_checklist_scrolls_and_its_rows_are_clicked() {
+        use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        app.active_tab = ActiveTab::Downloads;
+        let mut task = DownloadTask::new(1, "Usagi Yojimbo".into(), "u".into());
+        task.status = DownloadStatus::Choosing;
+        task.groups = (1..=28)
+            .map(|n| crate::scraper::DownloadGroup {
+                heading: if n < 10 { "Saga Collections" } else { "Trade Paperbacks" }.into(),
+                title: format!("Vol. {n}"),
+                size: Some("898 MB".into()),
+                mirrors: Vec::new(),
+            })
+            .collect();
+        app.downloads = vec![task];
+        assert!(screen_of(&mut app, 80, 24).contains("[Enter] Choose books"));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let top = screen_of(&mut app, 80, 24);
+        for shown in ["Choose books (0 of 28 ticked)", "Saga Collections", "▶ [ ] Vol. 1 (898 MB", "[a] All", "[Esc] Cancel"] {
+            assert!(top.contains(shown), "{shown} is not in {top}");
+        }
+        let (row, _) = *app.areas.targets.iter().find(|(_, t)| *t == Target::Book(2)).unwrap();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        app.handle_mouse(
+            MouseEvent { kind: click, column: row.x, row: row.y, modifiers: KeyModifiers::NONE },
+            std::time::Instant::now(),
+        );
+        assert!(screen_of(&mut app, 80, 24).contains("▶ [✓] Vol. 3 "));
+        for _ in 0..40 {
+            app.handle_key(KeyEvent::from(KeyCode::Down));
+        }
+        let end = screen_of(&mut app, 80, 24);
+        assert!(end.contains("▶ [ ] Vol. 28 ") && end.contains("(1 of 28 ticked)"), "{end}");
+        for (width, height) in [(1, 1), (10, 4), (200, 60)] {
+            screen_of(&mut app, width, height);
+        }
+    }
+
+    #[test]
     fn no_theme_paints_the_background() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         let comic = ComicResult { title: "T".into(), page_url: "u".into(), thumbnail_url: None, ..ComicResult::default() };
@@ -1895,12 +2014,29 @@ mod tests {
         app.selected_indices = vec![1];
         let mut task = DownloadTask::new(1, "T".into(), "u".into());
         task.status = DownloadStatus::Failed;
-        app.downloads = vec![task];
+        let mut asking = DownloadTask::new(2, "Saga".into(), "u".into());
+        asking.status = DownloadStatus::Choosing;
+        let group = |heading: &str, title: &str| crate::scraper::DownloadGroup {
+            heading: heading.into(),
+            title: title.into(),
+            size: Some("9 MB".into()),
+            mirrors: Vec::new(),
+        };
+        asking.groups = vec![group("", "Saga #1 – 50"), group("TPBs", "Saga Vol. 1")];
+        app.downloads = vec![task, asking.clone()];
         let info = || InfoPane { comic: comic.clone(), scroll: 0, error: Some("e".into()) };
-        let popups: [&dyn Fn() -> Option<Modal>; 4] =
-            [&|| None, &|| Some(Modal::Help { scroll: 0 }), &|| Some(Modal::Mirrors { scroll: 0 }), &|| {
-                Some(Modal::Info(info()))
-            }];
+        let books = || {
+            let mut picker = BookPicker::new(&asking);
+            picker.ticked[1] = true;
+            picker
+        };
+        let popups: [&dyn Fn() -> Option<Modal>; 5] = [
+            &|| None,
+            &|| Some(Modal::Help { scroll: 0 }),
+            &|| Some(Modal::Mirrors { scroll: 0 }),
+            &|| Some(Modal::Info(info())),
+            &|| Some(Modal::Books(books())),
+        ];
         for name in config::THEMES {
             app.config.theme = name.into();
             let theme = app.theme();
