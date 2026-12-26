@@ -2,6 +2,7 @@
 //! comics by what they hold and repacking `.cbr` files as asked.
 
 use crate::cbz::is_junk;
+use crate::config;
 use crate::container;
 use crate::naming::{self, has_extension};
 use anyhow::{anyhow, Context};
@@ -222,7 +223,9 @@ fn convert_cbr(
     let _ = fs::remove_dir_all(&pages);
     match repacked {
         Ok(None) => {
-            fs::rename(&part, &cbz)?;
+            config::replace(&part, &cbz).inspect_err(|_| {
+                let _ = fs::remove_file(&part);
+            })?;
             fs::remove_file(file)?;
             Ok((cbz, None))
         }
@@ -317,7 +320,8 @@ fn pack(dir: &Path, to: &Path, cancelled: &impl Fn() -> bool) -> Result<Option<S
         zip.start_file(name, options).map_err(local)?;
         io::copy(&mut File::open(&real)?, &mut zip)?;
     }
-    zip.finish().map_err(local)?;
+    // The `.cbr` is removed next
+    config::sync(&zip.finish().map_err(local)?)?;
     Ok(None)
 }
 
@@ -369,6 +373,7 @@ fn unpack(
     if entries.iter().any(|(_, p)| has_extension(p, &PAGE_EXTENSIONS))
         && entries.iter().all(|(_, p)| has_extension(p, &PAGE_EXTENSIONS) || has_extension(p, &METADATA_EXTENSIONS))
     {
+        drop(archive);
         return move_into(file, folder, format!("{stem}.cbz").as_ref());
     }
     if declared > limit {
@@ -385,6 +390,7 @@ fn unpack(
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
         .and_then(|()| prepare_all(&staging, rules, limit, cancelled))
         .and_then(|note| Ok((note, merge(&staging, folder)?)));
+    drop(archive);
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
     let (note, files) = unpacked?;
@@ -465,6 +471,8 @@ fn extract(
             left = left.checked_sub(n as u64).ok_or_else(|| too_big(limit))?;
             out.write_all(&buffer[..n])?;
         }
+        // The zip is removed once all is unpacked
+        config::sync(&out)?;
     }
     Ok(())
 }
@@ -558,7 +566,7 @@ fn same_content(file: &Path, other: &Path) -> io::Result<bool> {
 
 /// Rename, or copy where a rename cannot go
 fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+    match config::replace(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_over(from, to),
         other => other,
     }
@@ -572,7 +580,9 @@ fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
     name.push(to.file_name().unwrap_or_default());
     name.push(format!(".{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let part = to.with_file_name(name);
-    if let Err(e) = fs::copy(from, &part).and_then(|_| fs::rename(&part, to)) {
+    // `from` is removed next, and closing a copy hides that it could not be written
+    let copied = fs::copy(from, &part).and_then(|_| config::sync(&File::open(&part)?));
+    if let Err(e) = copied.and_then(|()| config::replace(&part, to)) {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
@@ -668,6 +678,18 @@ pub mod tests {
         assert_eq!(placed.files, [PathBuf::from("One.cbz"), PathBuf::from("extra/Two.cbr")]);
         assert_eq!((placed.folder, placed.extracted), (dir.join("Pack"), Some(2)));
         assert_eq!(names(&dir), ["Pack/One.cbz", "Pack/extra/Two.cbr", "Pack/old.cbz"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_no_part_and_keeps_the_file() {
+        let (root, dir) = folders();
+        let from = download(&root, "a.cbz", b"1");
+        // Nothing can be renamed over a directory
+        fs::create_dir(dir.join("taken")).unwrap();
+        assert!(copy_over(&from, &dir.join("taken")).is_err());
+        assert_eq!(fs::read(&from).unwrap(), b"1");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

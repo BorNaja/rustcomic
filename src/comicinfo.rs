@@ -1,6 +1,7 @@
 //! `ComicInfo.xml`, the metadata file that comic readers look for in a `.cbz`.
 
 use crate::comicvine::MergedMetadata;
+use crate::config;
 use anyhow::{Context, Result};
 use std::fs::{self, File};
 use std::io::Write;
@@ -77,11 +78,11 @@ pub fn inject(path: &Path, xml: &str) -> Result<bool> {
         }
         zip.start_file(NAME, SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
         zip.write_all(xml.as_bytes())?;
-        zip.finish()?.sync_all()?;
-        fs::rename(&temp, path)?;
-        Ok(())
+        Ok(config::sync(&zip.finish()?)?)
     };
     let written = write();
+    drop(archive);
+    let written = written.and_then(|()| Ok(config::replace(&temp, path)?));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -131,6 +132,19 @@ mod tests {
         fs::write(&path, "not a zip").unwrap();
         assert!(inject(&path, "x").is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_leaves_the_archive_whole() {
+        let dir = temp_dir();
+        let path = dir.join("a.cbz");
+        let zip = zip_of(&[("1.jpg", b"page")]);
+        fs::write(&path, &zip).unwrap();
+        // In the way of the temporary file, which is made beside the archive
+        fs::create_dir(dir.join("a.tagging")).unwrap();
+        assert!(inject(&path, "x").is_err());
+        assert_eq!(fs::read(&path).unwrap(), zip);
         fs::remove_dir_all(dir).unwrap();
     }
 }

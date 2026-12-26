@@ -307,12 +307,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         // On disk before the rename, so that a crash leaves the old or the new
-        file.sync_all()?;
-        fs::rename(&temp, &target)
+        file.sync_all()
     };
-    write().inspect_err(|_| {
+    // The file is closed by now
+    write().and_then(|()| replace(&temp, &target)).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
+}
+
+/// Rename the finished file `from` to `to`, over what is there. Both must be closed:
+/// SMB, FUSE and the like may refuse to replace or move a file that is open.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::assert_closed(&[from, to]);
+    fs::rename(from, to)
+}
+
+/// Wait until `file` is on disk. A network mount may only now say that it is full.
+pub fn sync(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        // The file system cannot tell, which is no failed write
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
+        other => other,
+    }
 }
 
 /// Bumped when an older version could not read `history.json` or
@@ -359,7 +376,7 @@ pub fn lock_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::download::tests::temp_dir;
     use clap::Parser;
@@ -425,6 +442,33 @@ mod tests {
             fs::write(&path, broken).unwrap();
             assert!(load(&path).is_err(), "{broken}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Fails if this process has one of `paths` open. Checks nothing without /proc, as on macOS.
+    pub fn assert_closed(paths: &[&Path]) {
+        let Ok(open) = fs::read_dir("/proc/self/fd") else { return };
+        let open: Vec<PathBuf> = open.flatten().filter_map(|fd| fs::read_link(fd.path()).ok()).collect();
+        for path in paths.iter().filter_map(|p| fs::canonicalize(p).ok()) {
+            assert!(!open.contains(&path), "{} is still open", path.display());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn finds_open_files() {
+        let dir = temp_dir();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        for path in [&from, &to] {
+            let held = File::open(path).unwrap();
+            assert!(std::panic::catch_unwind(|| assert_closed(&[&from, &to])).is_err());
+            drop(held);
+        }
+        replace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

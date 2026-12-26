@@ -3,7 +3,7 @@
 
 use crate::archive::Failure;
 use crate::cbz::{self, Cbz};
-use crate::config::{AppConfig, PageFormat};
+use crate::config::{self, AppConfig, PageFormat};
 use anyhow::{bail, Result};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageEncoder, ImageFormat};
 use std::borrow::Cow;
@@ -138,7 +138,7 @@ fn rewrite(path: &Path, strip: bool, optimize: Option<Optimize>, cancelled: &imp
     }
 
     let temp = path.with_extension("rewriting");
-    let mut write = || -> Result<()> {
+    let mut write = || -> Result<bool> {
         let mut zip = ZipWriter::new(File::create(&temp)?);
         let mut changed = false;
         for (index, (name, junk, page)) in entries.iter().enumerate() {
@@ -175,15 +175,16 @@ fn rewrite(path: &Path, strip: bool, optimize: Option<Optimize>, cancelled: &imp
             zip.raw_copy_file(archive.by_index_raw(index)?)?;
         }
         if changed {
-            zip.finish()?.sync_all()?;
-            fs::rename(&temp, path)?;
+            config::sync(&zip.finish()?)?;
         }
-        Ok(())
+        Ok(changed)
     };
     let written = write();
+    drop(archive);
+    let replaced = written.and_then(|changed| if changed { Ok(config::replace(&temp, path)?) } else { Ok(()) });
     // Gone already when it replaced the file
     let _ = fs::remove_file(&temp);
-    written
+    replaced
 }
 
 fn stem(name: &str) -> &str {
@@ -297,6 +298,13 @@ mod tests {
         // Unverified, the broken page is not re-encoded into a whole-looking one
         config.verify_archives = false;
         assert!(process(&path, &config, &|| false).unwrap().unwrap().contains("kept as downloaded"));
+        assert_eq!(fs::read(&path).unwrap(), zip);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Cancelled once the first page is written
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || asked.replace(asked.get() + 1) > 0;
+        assert!(matches!(process(&path, &config, &cancelled), Err(Failure::Cancelled)));
         assert_eq!(fs::read(&path).unwrap(), zip);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
