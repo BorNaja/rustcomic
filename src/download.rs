@@ -645,7 +645,9 @@ async fn try_mirror(
         }
     };
     let dir = staging.path.clone();
-    let mut name = comic_filename(response.url(), disposition, title);
+    let given = comic_filename(response.url(), disposition);
+    let nameless = given.is_none();
+    let mut name = given.unwrap_or_else(|| format!("{}.cbz", safe_filename(title)));
     if config.clean_filenames {
         name = naming::clean_name(&name);
     }
@@ -668,6 +670,14 @@ async fn try_mirror(
     }
     match written {
         Ok(Some(size)) => {
+            // Only a guess called it a comic
+            let dest = if nameless && archive::is_pack(&dest) {
+                let pack = dest.with_extension("zip");
+                tokio::fs::rename(&dest, &pack).await.context("Failed to finalize download")?;
+                pack
+            } else {
+                dest
+            };
             // As it will be named, which its contents decide
             let named = container::proper_name(&dest);
             let is_cbr = has_extension(&named, &["cbr"]);
@@ -975,10 +985,37 @@ fn looks_like_html(head: &[u8]) -> bool {
     head.starts_with(b"<!doctype") || head.starts_with(b"<html")
 }
 
-/// Filename from the URL or the server's header if it names a comic file, else
-/// one made from the title. Both are chosen by the server, so only a plain
-/// filename is taken from them.
-fn comic_filename(url: &Url, disposition: Option<&str>, title: &str) -> String {
+/// The parameters of a `Content-Disposition` header, by their name in lower case
+fn parameters(header: &str) -> Vec<(String, String)> {
+    let mut parts = vec![String::new()];
+    let (mut quoted, mut escaped) = (false, false);
+    for c in header.chars() {
+        match c {
+            '\\' if quoted && !escaped => {
+                escaped = true;
+                continue;
+            }
+            '"' if !escaped => quoted = !quoted,
+            ';' if !quoted => parts.push(String::new()),
+            c => parts.last_mut().unwrap().push(c),
+        }
+        escaped = false;
+    }
+    let pairs = parts.iter().filter_map(|part| part.split_once('='));
+    pairs.map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string())).collect()
+}
+
+/// The value of a parameter such as `filename*`: `UTF-8'en'Saga%201.cbz` (RFC 5987)
+fn extended(value: &str) -> Option<String> {
+    let (charset, rest) = value.split_once('\'')?;
+    let (_language, encoded) = rest.split_once('\'')?;
+    let decoded = urlencoding::decode(encoded).ok()?;
+    charset.eq_ignore_ascii_case("utf-8").then(|| decoded.into_owned())
+}
+
+/// Filename from the URL or the server's header, if it names a comic file. Both
+/// are chosen by the server, so only a plain filename is taken from them.
+fn comic_filename(url: &Url, disposition: Option<&str>) -> Option<String> {
     let comic_name = |raw: &str| {
         // `file_name` drops directories and rejects "." and ".."
         let name = safe_filename(Path::new(raw).file_name()?.to_str()?);
@@ -990,10 +1027,12 @@ fn comic_filename(url: &Url, disposition: Option<&str>, title: &str) -> String {
         comic_name(&urlencoding::decode(segment).ok()?)
     };
     let from_header = || {
-        let mut params = disposition?.split(';').map(str::trim);
-        comic_name(params.find_map(|p| p.strip_prefix("filename="))?.trim_matches('"'))
+        let params = parameters(disposition?);
+        let value = |name: &str| params.iter().find(|(n, _)| n == name).map(|(_, value)| value.as_str());
+        let full = value("filename*").and_then(extended).and_then(|name| comic_name(&name));
+        full.or_else(|| comic_name(value("filename")?))
     };
-    from_url().or_else(from_header).unwrap_or_else(|| format!("{}.cbz", safe_filename(title)))
+    from_url().or_else(from_header)
 }
 
 /// Format bytes into human-readable string
@@ -1025,11 +1064,11 @@ pub mod tests {
     use tokio::sync::watch;
 
     #[test]
-    fn filename_comes_from_url_or_title() {
-        let name = |path: &str| comic_filename(&Url::parse(&format!("https://h/{path}")).unwrap(), None, "A: B");
-        assert_eq!(name("dir/Batman%20%2316.cbr?token=a/b"), "Batman #16.cbr");
-        assert_eq!(name("dls/no-extension"), "A B.cbz");
-        assert_eq!(name(".cbz"), "A B.cbz");
+    fn filename_comes_from_url() {
+        let name = |path: &str| comic_filename(&Url::parse(&format!("https://h/{path}")).unwrap(), None);
+        assert_eq!(name("dir/Batman%20%2316.cbr?token=a/b").as_deref(), Some("Batman #16.cbr"));
+        assert_eq!(name("dls/no-extension"), None);
+        assert_eq!(name(".cbz"), None);
     }
 
     #[test]
@@ -1044,20 +1083,60 @@ pub mod tests {
             "%2F",
             "",
         ] {
-            let name = comic_filename(&Url::parse(&format!("https://h/{path}")).unwrap(), None, "T");
+            let Some(name) = comic_filename(&Url::parse(&format!("https://h/{path}")).unwrap(), None) else { continue };
             assert_eq!(Path::new(&name).components().count(), 1, "{path} gave {name}");
             assert!(!name.contains(['/', '\\']) && name.ends_with(".cbz"), "{path} gave {name}");
         }
-        assert_eq!(comic_filename(&Url::parse("https://h/..%2F..%2F.config%2Fevil.cbz").unwrap(), None, "T"), "evil.cbz");
+        let url = Url::parse("https://h/..%2F..%2F.config%2Fevil.cbz").unwrap();
+        assert_eq!(comic_filename(&url, None).as_deref(), Some("evil.cbz"));
     }
 
     #[test]
     fn filename_comes_from_header_without_one_in_url() {
         let url = Url::parse("https://h/api/file/abc?download").unwrap();
-        let name = |header| comic_filename(&url, Some(header), "T");
-        assert_eq!(name("attachment; filename=\"Saga 1.cbr\""), "Saga 1.cbr");
-        assert_eq!(name("attachment; filename=\"../../evil.cbz\""), "evil.cbz");
-        assert_eq!(name("attachment; filename=\"run.sh\""), "T.cbz");
+        for (header, expected) in [
+            (r#"attachment; filename="Saga 1.cbr""#, Some("Saga 1.cbr")),
+            (r#"attachment; filename="../../evil.cbz""#, Some("evil.cbz")),
+            (r#"attachment; filename="run.sh""#, None),
+            ("attachment", None),
+            ("attachment;FileName=Saga.cbz ; size=3", Some("Saga.cbz")),
+            (r#"attachment; filename="Saga; Book One.zip"; size=3"#, Some("Saga; Book One.zip")),
+            (r#"attachment; filename="The \"Saga\"; 1.cbz""#, Some("The Saga; 1.cbz")),
+            // The full name wins, wherever it is, if it can be read
+            (r#"attachment; filename="Saga_.pdf"; filename*=UTF-8''Saga%20%E2%80%93%201.pdf"#, Some("Saga – 1.pdf")),
+            ("attachment; filename*=utf-8'en'a%3B%20b.cbz; filename=c.cbz", Some("a; b.cbz")),
+            ("attachment; filename*=UTF-8''..%2F..%2Fevil.cbz", Some("evil.cbz")),
+            (r#"attachment; filename*=UTF-8''%FF.cbz; filename="Saga.cbz""#, Some("Saga.cbz")),
+            ("attachment; filename*=Saga.cbz", None),
+        ] {
+            assert_eq!(comic_filename(&url, Some(header)).as_deref(), expected, "{header}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_without_a_name_is_told_by_its_contents() {
+        let page = detail_page(&[("Download now", "{base}/getcomics.org/dls/x")]);
+        let pack = zip_of(&[("cover.jpg", b"0"), ("One.pdf", b"%PDF-1"), ("Two.pdf", b"%PDF-2")]);
+        let one = zip_of(&[("1.jpg", b"1"), ("site.url", b"2")]);
+        for (body, unzip, expected) in [
+            (b"%PDF-1.4".to_vec(), true, vec!["T/T.pdf"]),
+            (pack.clone(), true, vec!["T/One.pdf", "T/Two.pdf", "T/cover.jpg"]),
+            (pack, false, vec!["T/T.zip"]),
+            (one, true, vec!["T/T.cbz"]),
+        ] {
+            let mut file = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            file.extend(body);
+            let routes = [("/", page.as_bytes()), ("/getcomics.org/dls/x", file.as_slice())];
+            let (base, _) = serve_routes(&routes, None).await;
+            let dir = temp_dir();
+            let mut options = into_dir(&dir);
+            options.config.auto_unzip = unzip;
+            let (_cancel, cancelled) = oneshot::channel();
+            download_comic(&http_client().unwrap(), &base, "T", &options, cancelled, &|_| {}).await.unwrap();
+            let names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, expected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

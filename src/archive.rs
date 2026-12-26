@@ -112,6 +112,17 @@ pub fn is_zip(file: &Path) -> bool {
     has_extension(file, &["zip"])
 }
 
+/// Whether `file` is a zip with whole comics in it, not the pages of one
+pub fn is_pack(file: &Path) -> bool {
+    let archive = File::open(file).ok().and_then(|f| ZipArchive::new(BufReader::new(f)).ok());
+    archive.is_some_and(|mut archive| {
+        (0..archive.len()).any(|index| {
+            let entry = archive.by_index_raw(index).ok();
+            entry.is_some_and(|e| e.name().is_ok_and(|name| has_extension(&*name, &BOOK_EXTENSIONS)))
+        })
+    })
+}
+
 /// Move `file` into `folder`, unpacking and converting it as `rules` say.
 /// `stem` names a zip of pages. `cancelled` is asked while working. Blocks.
 pub fn place(file: &Path, folder: &Path, stem: &str, rules: Rules, cancelled: impl Fn() -> bool) -> Result<Placed, Failure> {

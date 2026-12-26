@@ -16,6 +16,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Fixed
 
+- PDFs and `.zip` packs no longer fail as a corrupt archive when the server gives their name as `filename*=`, with a `;` in it, or not at all
 - A blank staging directory shows as `(default)` in Options, not as `(system temp)`, which it no longer is
 
 ## [0.5.2] - 2026-12-26

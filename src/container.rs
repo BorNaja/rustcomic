@@ -12,6 +12,7 @@ pub const COMIC_ARCHIVES: [&str; 3] = ["cbz", "cbr", "cb7"];
 const ZIP: [&[u8]; 3] = [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
 const RAR4: &[u8] = b"Rar!\x1a\x07\x00";
 const RAR5: &[u8] = b"Rar!\x1a\x07\x01\x00";
+const PDF: &[u8] = b"%PDF-";
 const SEVEN_ZIP: &[u8] = b"7z\xbc\xaf\x27\x1c";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +21,8 @@ pub enum Container {
     Rar4,
     Rar5,
     SevenZip,
+    /// No archive, but some servers call one `.cbz`
+    Pdf,
 }
 
 impl Container {
@@ -29,6 +32,7 @@ impl Container {
             Container::Zip => "cbz",
             Container::Rar4 | Container::Rar5 => "cbr",
             Container::SevenZip => "cb7",
+            Container::Pdf => "pdf",
         }
     }
 
@@ -37,6 +41,7 @@ impl Container {
             Container::Zip => "zip",
             Container::Rar4 | Container::Rar5 => "RAR",
             Container::SevenZip => "7z",
+            Container::Pdf => "PDF",
         }
     }
 }
@@ -52,6 +57,8 @@ pub fn sniff(path: &Path) -> io::Result<Option<Container>> {
         Some(Container::Rar5)
     } else if head.starts_with(SEVEN_ZIP) {
         Some(Container::SevenZip)
+    } else if head.starts_with(PDF) {
+        Some(Container::Pdf)
     } else {
         None
     })
@@ -68,13 +75,13 @@ pub fn proper_name(path: &Path) -> PathBuf {
 }
 
 /// Fails with `InvalidData` unless the headers of a RAR or 7z lead to its end
-/// within the file. Nothing is unpacked, so damaged contents pass. A zip is
-/// not looked at.
+/// within the file. Nothing is unpacked, so damaged contents pass. A zip or PDF
+/// is not looked at.
 pub fn check_complete(path: &Path, container: Container) -> io::Result<()> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     match container {
-        Container::Zip => Ok(()),
+        Container::Zip | Container::Pdf => Ok(()),
         Container::Rar4 => rar4(&mut file, len),
         Container::Rar5 => rar5(&mut file, len),
         Container::SevenZip => seven_zip(&mut file, len),
