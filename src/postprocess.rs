@@ -14,8 +14,14 @@ use std::path::Path;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 /// Treat the `.cbz` at `path` as `config` says. Returns why it was left as it
-/// was, or fails if it does not pass verification.
-pub fn process(path: &Path, config: &AppConfig, cancelled: &impl Fn() -> bool) -> Result<Option<String>, Failure> {
+/// was, or fails if it does not pass verification. Before it is replaced, the
+/// original is moved to `spare`, if given.
+pub fn process(
+    path: &Path,
+    config: &AppConfig,
+    spare: Option<&Path>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<String>, Failure> {
     let optimize = config.optimize_images.then(|| Optimize {
         format: config.optimize_format,
         max_dimension: config.max_dimension(),
@@ -24,7 +30,7 @@ pub fn process(path: &Path, config: &AppConfig, cancelled: &impl Fn() -> bool) -
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut note = None;
     if config.strip_junk_files || optimize.is_some() {
-        if let Err(e) = rewrite(path, config.strip_junk_files, optimize, cancelled) {
+        if let Err(e) = rewrite(path, config.strip_junk_files, optimize, spare, cancelled) {
             note = Some(format!("{name} kept as downloaded: {e:#}"));
         }
     }
@@ -116,7 +122,13 @@ fn webp(image: &DynamicImage, icc: Option<Vec<u8>>, quality: u8) -> Result<Vec<u
 }
 
 /// Strip junk and shrink pages, replacing the file as a whole or leaving it alone
-fn rewrite(path: &Path, strip: bool, optimize: Option<Optimize>, cancelled: &impl Fn() -> bool) -> Result<()> {
+fn rewrite(
+    path: &Path,
+    strip: bool,
+    optimize: Option<Optimize>,
+    spare: Option<&Path>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
     let mut entries = Vec::new();
     // Pages that share a name but for the extension
@@ -181,7 +193,14 @@ fn rewrite(path: &Path, strip: bool, optimize: Option<Optimize>, cancelled: &imp
     };
     let written = write();
     drop(archive);
-    let replaced = written.and_then(|changed| if changed { Ok(config::replace(&temp, path)?) } else { Ok(()) });
+    let replace = || {
+        let Some(spare) = spare else { return config::replace(&temp, path) };
+        config::replace(path, spare)?;
+        config::replace(&temp, path).inspect_err(|_| {
+            let _ = config::replace(spare, path);
+        })
+    };
+    let replaced = written.and_then(|changed| if changed { Ok(replace()?) } else { Ok(()) });
     // Gone already when it replaced the file
     let _ = fs::remove_file(&temp);
     replaced
@@ -232,10 +251,10 @@ mod tests {
         ]);
         fs::write(&path, &zip).unwrap();
         let off = AppConfig { strip_junk_files: false, ..AppConfig::default() };
-        assert_eq!(process(&path, &off, &|| false).unwrap(), None);
+        assert_eq!(process(&path, &off, None, &|| false).unwrap(), None);
         assert_eq!(fs::read(&path).unwrap(), zip);
 
-        assert_eq!(process(&path, &AppConfig::default(), &|| false).unwrap(), None);
+        assert_eq!(process(&path, &AppConfig::default(), None, &|| false).unwrap(), None);
         assert_eq!(names(&path), ["p/1.jpg", "p/ComicInfo.xml", "p/notes.txt"]);
         assert_eq!(entries(&path)[0].1, jpg);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -254,7 +273,7 @@ mod tests {
             fs::write(&path, zip).unwrap();
             let config =
                 AppConfig { optimize_images: true, optimize_format: format, optimize_max_dimension: 600, ..AppConfig::default() };
-            assert_eq!(process(&path, &config, &|| false).unwrap(), None);
+            assert_eq!(process(&path, &config, None, &|| false).unwrap(), None);
 
             let (first, second) = (format!("2.{extension}"), format!("10.{extension}"));
             assert_eq!(names(&path), [first.as_str(), &second, "ComicInfo.xml"]);
@@ -278,7 +297,7 @@ mod tests {
         let zip = zip_of(&[("1.png", flat.get_ref())]);
         fs::write(&path, &zip).unwrap();
         let config = AppConfig { optimize_images: true, ..AppConfig::default() };
-        assert_eq!(process(&path, &config, &|| false).unwrap(), None);
+        assert_eq!(process(&path, &config, None, &|| false).unwrap(), None);
         assert_eq!(fs::read(&path).unwrap(), zip);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -292,19 +311,19 @@ mod tests {
         let zip = zip_of(&[("1.png", &good), ("2.jpg", &cut[..cut.len() / 2])]);
         fs::write(&path, &zip).unwrap();
         let mut config = AppConfig { optimize_images: true, ..AppConfig::default() };
-        let failure = process(&path, &config, &|| false).unwrap_err();
+        let failure = process(&path, &config, None, &|| false).unwrap_err();
         assert!(matches!(&failure, Failure::Invalid(why) if why.contains("2.jpg: truncated")), "{failure:?}");
 
         // Unverified, the broken page is not re-encoded into a whole-looking one
         config.verify_archives = false;
-        assert!(process(&path, &config, &|| false).unwrap().unwrap().contains("kept as downloaded"));
+        assert!(process(&path, &config, None, &|| false).unwrap().unwrap().contains("kept as downloaded"));
         assert_eq!(fs::read(&path).unwrap(), zip);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
         // Cancelled once the first page is written
         let asked = std::cell::Cell::new(0);
         let cancelled = || asked.replace(asked.get() + 1) > 0;
-        assert!(matches!(process(&path, &config, &cancelled), Err(Failure::Cancelled)));
+        assert!(matches!(process(&path, &config, None, &cancelled), Err(Failure::Cancelled)));
         assert_eq!(fs::read(&path).unwrap(), zip);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();

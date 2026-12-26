@@ -40,7 +40,11 @@ fn kind(destination: &str) -> Kind {
     if destination.starts_with("rsync://") {
         return Kind::Daemon;
     }
-    match destination.split('/').next().unwrap_or_default().split_once(':') {
+    let host = destination.split('/').next().unwrap_or_default();
+    let host = host.split_once('@').filter(|(user, _)| !user.contains(':')).map_or(host, |(_, host)| host);
+    // The colons within "[fe80::1]" are part of the address
+    let host = host.strip_prefix('[').and_then(|h| h.split_once(']')).map_or(host, |(_, rest)| rest);
+    match host.split_once(':') {
         None => Kind::Local,
         Some((_, rest)) if rest.starts_with(':') => Kind::Daemon,
         Some(_) => Kind::Ssh,
@@ -282,6 +286,13 @@ mod tests {
             ("./a:b", Kind::Local),
             ("host::module", Kind::Daemon),
             ("rsync://host/module", Kind::Daemon),
+            ("user@[fe80::1]:/comics", Kind::Ssh),
+            ("[2001:db8::1]:/comics", Kind::Ssh),
+            ("[2001:db8::1]::module", Kind::Daemon),
+            ("rsync://[2001:db8::1]/module", Kind::Daemon),
+            // Brackets in a path are no address
+            ("host:comics[1]", Kind::Ssh),
+            ("host:a@[b]", Kind::Ssh),
         ] {
             assert_eq!(kind(destination), expected, "{destination}");
         }

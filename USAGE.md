@@ -126,7 +126,7 @@ A book usually has several download buttons. The app collects all of them and tr
 1. `Main Server` / `Download Now`
 2. Other direct mirrors: `Mirror`, GetComics links and Pixeldrain
 
-The next mirror is tried after an HTTP error, a web page instead of a comic (such as a Cloudflare check), an empty or cut-off file, or a network timeout (15 seconds to connect, 60 seconds without data). The partial file of a failed attempt is removed. Cancelling stops at once, and no further mirror is tried.
+The next mirror is tried after an HTTP error, a web page instead of a comic (such as a Cloudflare check), an empty or cut-off file, or a network timeout (15 seconds to connect, 60 seconds without data). If the connection breaks in the middle of a file, the next mirror goes on from the partial file, if it supports HTTP `Range` and its file has the same size; otherwise it starts over. A partial file is removed once a web page or an empty answer has replaced it, after a failed check, when no mirror is left, and when you cancel. Cancelling stops at once, and no further mirror is tried.
 
 Pixeldrain file links (`pixeldrain.com/u/<id>`) are downloaded through Pixeldrain's API, also when a GetComics link redirects there.
 
@@ -151,7 +151,7 @@ Only `.cbz` files still where the download put them can be opened: not a `.cbr` 
 
 ## History and resume
 
-The Downloads list is kept between sessions in `history.json`, replaced as a whole on each save so that it is never left half written. It is in `~/.local/share/rustcomic/` on Linux (`$XDG_DATA_HOME` if set) and the platform's data directory elsewhere. A download that was running or waiting when the app quit starts again, and goes on from its partial file if the server supports HTTP `Range` and the file is still the same size. Otherwise it starts over. `c` removes the partial file.
+The Downloads list is kept between sessions in `history.json`, replaced as a whole on each save so that it is never left half written. It is in `~/.local/share/rustcomic/` on Linux (`$XDG_DATA_HOME` if set) and the platform's data directory elsewhere. A download that was running or waiting when the app quit starts again, and goes on from its partial file if the server supports HTTP `Range` and the file is still the same size. Otherwise it starts over. Quitting while a download shows as `Processing...` keeps the downloaded file too, and only the processing is done again. `c` removes the partial file.
 
 `d` hides finished, failed and cancelled downloads from the list. Their records stay in the file. A broken `history.json` is renamed to `history.corrupt-<time>.json`, and the app starts with an empty list. A second `rustcomic` running at the same time records nothing.
 

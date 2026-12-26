@@ -483,7 +483,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     app.areas.viewport = area;
 
     if app.comics.is_empty() && (app.is_loading || app.status_message.is_empty()) {
-        let text = if app.is_loading { "Loading..." } else { "Nothing loaded. Press 1-6 for a feed, or / to search." };
+        let text = if app.is_loading { "Loading..." } else { "Nothing loaded. Press 1-5 for a feed, or / to search." };
         let block = Block::bordered().title_bottom(status_line(app)).border_style(Style::default().fg(theme.border));
         f.render_widget(Paragraph::new(text).block(block), area);
         return;
@@ -822,6 +822,15 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(summary, chunks[1]);
 }
 
+/// A popup of this size in the middle of `area`, which takes the clicks from what is under it
+fn open_popup(app: &mut App, area: Rect, width: u16, height: u16) -> Rect {
+    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+    app.areas.targets.clear();
+    app.areas.popup = popup;
+    app.areas.popups.push(popup);
+    popup
+}
+
 /// Cover and details of one comic, over everything else
 fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let theme = app.theme();
@@ -852,10 +861,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let content = (lines.len().min(u16::MAX.into()) as u16).max(if has_cover { INFO_COVER_HEIGHT } else { 0 });
     // Two borders, a gap, and the buttons
     let height = content.saturating_add(4).min(area.height);
-    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-    app.areas.targets.clear();
-    app.areas.popup = popup;
-    app.areas.popups.push(popup);
+    let popup = open_popup(app, area, width, height);
 
     let overflows = lines.len() > usize::from(height.saturating_sub(4));
     let block = Block::bordered()
@@ -939,10 +945,7 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
 
     // Two borders, a gap, and the buttons
     let height = (lines.len() as u16).saturating_add(4).min(area.height);
-    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-    app.areas.targets.clear();
-    app.areas.popup = popup;
-    app.areas.popups.push(popup);
+    let popup = open_popup(app, area, width, height);
     let block = Block::bordered().title(" Match volume ").border_style(Style::default().fg(theme.accent)).style(theme.text());
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
@@ -985,10 +988,7 @@ fn draw_books(f: &mut Frame, app: &mut App, area: Rect, picker: &BookPicker) {
 
     // Two borders, a gap, and the buttons
     let height = (lines.len() as u16).saturating_add(4).min(area.height);
-    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-    app.areas.targets.clear();
-    app.areas.popup = popup;
-    app.areas.popups.push(popup);
+    let popup = open_popup(app, area, width, height);
     let ticked = picker.ticked.iter().filter(|t| **t).count();
     let title = format!(" Choose books ({ticked} of {} ticked) ", picker.groups.len());
     let block = Block::bordered().title(title).border_style(Style::default().fg(theme.accent)).style(theme.text());
@@ -1031,10 +1031,7 @@ fn draw_folder(f: &mut Frame, app: &mut App, area: Rect, prompt: &FolderPrompt) 
     let theme = app.theme();
     let width = 70.min(area.width);
     let height = 5.min(area.height);
-    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-    app.areas.targets.clear();
-    app.areas.popup = popup;
-    app.areas.popups.push(popup);
+    let popup = open_popup(app, area, width, height);
 
     let title = match prompt.comics.len() {
         1 => " Download to folder ".to_string(),
@@ -1556,10 +1553,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16)
     let width = 64.min(area.width);
     // Borders and the close button
     let height = (lines.len() as u16 + 3).min(area.height);
-    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-    app.areas.targets.clear();
-    app.areas.popup = popup;
-    app.areas.popups.push(popup);
+    let popup = open_popup(app, area, width, height);
 
     let block =
         Block::bordered().title(" Help (↑↓ scroll) ").border_style(Style::default().fg(theme.border_focused)).style(theme.text());

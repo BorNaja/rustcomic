@@ -2,6 +2,7 @@
 name = "rustcomic"
 version = "0.6.0"
 edition = "2021"
+rust-version = "1.91"
 description = "A TUI-based CLI tool to search for and download comics from getcomics.org"
 authors = ["Rewritten in Rust"]
 

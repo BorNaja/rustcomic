@@ -68,7 +68,7 @@ impl Extractor {
 
 /// How a download is to be treated
 #[derive(Debug, Clone, Copy)]
-pub struct Rules {
+pub struct Rules<'a> {
     pub unzip: bool,
     pub convert_cbr: bool,
     pub extractor: Option<Extractor>,
@@ -76,6 +76,9 @@ pub struct Rules {
     pub clean: bool,
     /// Refuse a comic that is no archive, or not all of one
     pub verify: bool,
+    /// Where the download goes when it was cancelled, unpacked or converted,
+    /// instead of being removed
+    pub spare: Option<&'a Path>,
 }
 
 #[derive(Debug)]
@@ -142,10 +145,20 @@ fn place_within(
         convert_and_move(file, folder, rules, limit, &cancelled)
     };
     placed.inspect_err(|failure| {
-        if !matches!(failure, Failure::Local(_)) {
-            let _ = fs::remove_file(file);
-        }
+        let _ = match failure {
+            Failure::Local(_) => Ok(()),
+            Failure::Cancelled => retire(file, rules.spare),
+            Failure::Invalid(_) => fs::remove_file(file),
+        };
     })
+}
+
+/// Move a download that is no longer needed to `spare`, or remove it without one
+fn retire(file: &Path, spare: Option<&Path>) -> io::Result<()> {
+    match spare {
+        Some(spare) => config::replace(file, spare),
+        None => fs::remove_file(file),
+    }
 }
 
 fn convert_and_move(
@@ -167,11 +180,9 @@ fn prepare(file: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool)
     if !(rules.convert_cbr && has_extension(&found, &["cbr"])) {
         return Ok((found, renamed));
     }
-    convert_cbr(&found, rules.extractor, limit, cancelled).inspect_err(|failure| {
-        // A download that is kept is looked for under the name it came with
-        if matches!(failure, Failure::Local(_)) {
-            let _ = fs::rename(&found, file);
-        }
+    convert_cbr(&found, rules, limit, cancelled).inspect_err(|_| {
+        // It is looked for under the name it came with
+        let _ = fs::rename(&found, file);
     })
 }
 
@@ -206,7 +217,7 @@ fn identify(file: &Path, verify: bool) -> Result<(PathBuf, Option<String>), Fail
 /// that is still the `.cbr`.
 fn convert_cbr(
     file: &Path,
-    extractor: Option<Extractor>,
+    rules: Rules,
     limit: u64,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(PathBuf, Option<String>), Failure> {
@@ -215,7 +226,7 @@ fn convert_cbr(
     if cbz.exists() {
         return kept("a .cbz of that name exists".into());
     }
-    let Some(extractor) = extractor else {
+    let Some(extractor) = rules.extractor else {
         return kept("no unrar/7z/bsdtar found".into());
     };
 
@@ -236,7 +247,7 @@ fn convert_cbr(
             config::replace(&part, &cbz).inspect_err(|_| {
                 let _ = fs::remove_file(&part);
             })?;
-            fs::remove_file(file)?;
+            retire(file, rules.spare)?;
             Ok((cbz, None))
         }
         other => {
@@ -405,12 +416,14 @@ fn unpack(
     let _ = fs::remove_dir_all(&staging);
     let (note, files) = unpacked?;
     // The comics are in place, so a zip that cannot be removed is no failure
-    let _ = fs::remove_file(file);
+    let _ = retire(file, rules.spare);
     Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None, files })
 }
 
 /// `prepare` every comic of a pack. Returns the first thing to say.
 fn prepare_all(dir: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool) -> Result<Option<String>, Failure> {
+    // The pack itself is what is kept
+    let rules = Rules { spare: None, ..rules };
     let mut note = None;
     for file in files_under(dir)? {
         if cancelled() {
@@ -655,7 +668,7 @@ pub mod tests {
         (root, dir)
     }
 
-    const RULES: Rules = Rules { unzip: true, convert_cbr: false, extractor: None, clean: true, verify: false };
+    const RULES: Rules = Rules { unzip: true, convert_cbr: false, extractor: None, clean: true, verify: false, spare: None };
 
     /// Place a download into the folder `stem` beside it
     fn put(file: &Path, stem: &str, rules: Rules, cancelled: impl Fn() -> bool) -> Result<Placed, Failure> {
@@ -832,6 +845,13 @@ pub mod tests {
             assert_eq!(cbz.len(), 1);
             assert_eq!(cbz.by_index(0).unwrap().name().unwrap(), "01.jpg");
             assert!(!dir.join("Tar.cbr").exists() && !dir.join(".Tar.converting").exists());
+
+            // The original can be kept aside
+            let (kept, spare) = (dir.join("Kept.cbr"), root.join("Kept.part"));
+            assert!(Command::new("bsdtar").arg("-cf").arg(&kept).arg("-C").arg(&pages).arg("01.jpg").status().unwrap().success());
+            let original = fs::read(&kept).unwrap();
+            put(&kept, "Kept", Rules { spare: Some(&spare), ..rules }, || false).unwrap();
+            assert!(dir.join("Kept/Kept.cbz").exists() && fs::read(&spare).unwrap() == original);
 
             let broken = download(&dir, "Broken.cbr", b"Rar!not really");
             assert!(put(&broken, "Broken", rules, || false).unwrap().note.unwrap().contains("could not extract"));

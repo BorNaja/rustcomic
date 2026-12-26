@@ -162,6 +162,16 @@ fn names(value: &Value) -> Vec<String> {
     value.as_array().into_iter().flatten().filter_map(|v| text(&v["name"])).collect()
 }
 
+/// Whether an answer holds anything. An empty one may be out of date tomorrow, as
+/// new comics are added, so it is kept for the session only.
+fn has_results(answer: &Value) -> bool {
+    match &answer["results"] {
+        Value::Null => false,
+        Value::Array(results) => !results.is_empty(),
+        _ => true,
+    }
+}
+
 #[derive(Clone)]
 pub struct ComicVine {
     client: Client,
@@ -263,7 +273,7 @@ impl ComicVine {
     /// From the cache if it is fresh there, else from the API
     async fn request(&self, mut url: Url, name: String) -> Result<Value> {
         let cached = self.cache.as_ref().and_then(|c| c.read(&name, Some(TTL)));
-        if let Some(value) = cached.and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
+        if let Some(value) = cached.and_then(|bytes| serde_json::from_slice(&bytes).ok()).filter(has_results) {
             return Ok(value);
         }
 
@@ -296,7 +306,7 @@ impl ComicVine {
             let why = value["error"].as_str().unwrap_or("unknown error");
             anyhow::bail!("ComicVine: {}", self.redact(why));
         }
-        if let Some(cache) = &self.cache {
+        if let Some(cache) = self.cache.as_ref().filter(|_| has_results(&value)) {
             cache.write(&name, &bytes);
         }
         Ok(value)
@@ -496,6 +506,28 @@ pub mod tests {
         for file in std::fs::read_dir(&dir).unwrap() {
             assert!(!std::fs::read_to_string(file.unwrap().path()).unwrap().contains(KEY));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_not_kept_on_disk() {
+        let (mut vine, requests) = mock_search("200 OK", "[]".into()).await;
+        let dir = temp_dir();
+        let cache = DiskCache { dir: dir.clone(), extension: "json" };
+        vine.cache = Some(cache.clone());
+        let parsed = parse_title("Brand New #1 (2026)");
+        for asked in [1, 1] {
+            assert_eq!(vine.search(&parsed, None).await.unwrap(), []);
+            assert_eq!(requests.lock().unwrap().len(), asked, "asked again within a session");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Another session asks again, also if an earlier version did keep it
+        let name = vine.answers.lock().unwrap().keys().next().unwrap().clone();
+        cache.write(&name, br#"{"status_code":1,"results":[]}"#);
+        vine.answers = Arc::default();
+        vine.search(&parsed, None).await.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
