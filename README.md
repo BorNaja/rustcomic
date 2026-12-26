@@ -1,8 +1,8 @@
 # rustcomic
 
-A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and download comics. Written in Rust, after the original [Python version](https://github.com/UlucKaymak/getcomics-downloader); the Linux release binaries are statically linked.
+A terminal UI and command-line tool for [getcomics.org](https://getcomics.org/): search, browse and download comics. Written in Rust, after the original [Python version](https://github.com/UlucKaymak/getcomics-downloader); the Linux release binaries are statically linked.
 
-**New in v0.5.0:** archive verification, Page Peek, download notifications, `[Komga]`/`[Local]` owned badges, a ComicVine volume picker and optional image optimization. See the [changelog](CHANGELOG.md).
+**New in v0.6.0:** a checklist for pages with several books (`Choose Books`), `search`, `get` and `sync` commands for scripts, 10 color themes with transparent popups, and weekly packs left out of feeds and searches. See the [changelog](CHANGELOG.md).
 
 ## Features
 
@@ -38,6 +38,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 - **Multi-select:** `[✓]` and `✓ SELECTED` badges and an `N selected` counter
 - **Info pane** (`i`) with synopsis, size, contents and mirrors
 - **Keyboard and mouse** control, with filters and settings saved as defaults
+- **Themes:** 10 color presets, including `terminal`, which uses your terminal's own colors ([themes](#themes))
 
 ## Terminal support
 
@@ -77,6 +78,14 @@ cd RustComic
 ```
 
 `install.sh` builds the release binary, copies it to `~/.local/bin/rustcomic` and adds a menu entry. `uninstall.sh` removes both and keeps your comics, settings and cache. `update.sh` clones the newest code from GitHub and copies it over the folder; it lists what differs, asks first and saves the old folder as `RustComic-backup-<time>.tar.gz` beside it.
+
+Or let Cargo fetch and build it, without a menu entry:
+
+```bash
+cargo install --git https://github.com/BorNaja/RustComic
+```
+
+This puts `rustcomic` in `~/.cargo/bin`. Run it again to update, and `cargo uninstall rustcomic` to remove it.
 
 ## Usage
 
@@ -310,7 +319,7 @@ A broken file is reported and ignored. Saving over it keeps a copy as `config.to
 | `halftone` | Grays and one red |
 | `newsprint` | Dark ink, for light terminals |
 
-None paints a background, so a see-through terminal stays so. All but `terminal` need a terminal with 24-bit color. An unknown name counts as `terminal`.
+None paints a background, so transparent terminals stay transparent. All but `terminal` need a terminal with 24-bit color. An unknown name counts as `terminal`.
 
 ### Series folders
 
@@ -502,7 +511,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | | `[` / `]` | Previous / next feed |
 | | `n` / `p` | Next / previous page (list, grid) |
 | | `v` | List, grid or scroll view |
-| | `Space` / `a` | Select one / all or none. Selected comics show a green `[✓]` (list) or a double border and `✓ SELECTED` (grid), and the results title counts them |
+| | `Space` / `a` | Select one / all or none. Selected comics show a `[✓]` (list) or a double border and `✓ SELECTED` (grid), and the results title counts them |
 | | `Enter` / `D` | Download / download to a folder |
 | | `i` | Info pane |
 | | `R` | Reload the Komga library |
@@ -552,7 +561,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 └────────────┘ └──────────────┘
 ```
 
-`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, `notify.rs` sends notifications, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and reads and writes the files that are kept, and `naming.rs` makes file and folder names. `theme.rs` holds the colors of the themes. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `covers.rs` fetches, decodes and scales covers, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `books.rs` the checklist of a page with several books, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
+`archive.rs` moves finished downloads into their folders, unpacks zips and repacks `.cbr` files, on a blocking thread. `container.rs` tells what an archive is by its first bytes, and whether a RAR or 7z is whole. `cbz.rs` reads and verifies a `.cbz`, `peek.rs` is Page Peek, `notify.rs` sends notifications, and `postprocess.rs` strips junk and optimizes pages. `config.rs` holds the settings and reads and writes the files that are kept, and `naming.rs` makes file and folder names. `theme.rs` holds the colors of the themes. `filter.rs` holds the year and issue filters, and `grid.rs` the cursor movement of the cover grid. `history.rs` keeps downloads and syncs between sessions. `input.rs` holds the editing keys of text inputs. `covers.rs` fetches, decodes and scales covers, `kitty.rs` lets a popup cut into one with Kitty graphics, and `diskcache.rs` keeps files in the cache directory. `rsync.rs` pushes finished downloads with `rsync`. `info.rs` is the Info pane, `books.rs` the checklist of a page with several books, `comicvine.rs` the API client and matching, `overrides.rs` keeps the volumes you chose, `komga.rs` lists a Komga library, `ownership.rs` matches posts against it and the history, and `comicinfo.rs` writes `ComicInfo.xml`. Searches, downloads and covers run in background tasks and report over channels that the main loop reads.
 
 While drawing, `ui.rs` records the screen area of everything clickable. `app.rs` looks up mouse events there.
 

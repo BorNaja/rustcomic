@@ -30,7 +30,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 - PDFs and `.zip` packs no longer fail as a corrupt archive when the server gives their name as `filename*=`, with a `;` in it, or not at all
 - A blank staging directory shows as `(default)` in Options, not as `(system temp)`, which it no longer is
 
-[Full diff](https://github.com/BorNaja/rustcomic/compare/v0.5.2...v0.6.0)
+[Full diff](https://github.com/BorNaja/RustComic/compare/v0.5.2...v0.6.0)
 
 ## [0.5.2] - 2026-12-26
 
@@ -44,7 +44,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 - A zip uploaded as `.cbr` becomes a `.cbz`, and is verified and stripped like one
 - Page Peek says that it reads only `.cbz` files when a download has none
 
-[Full diff](https://github.com/BorNaja/rustcomic/compare/v0.5.1...v0.5.2)
+[Full diff](https://github.com/BorNaja/RustComic/compare/v0.5.1...v0.5.2)
 
 ## [0.5.1] - 2026-12-26
 
