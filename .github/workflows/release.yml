@@ -48,8 +48,8 @@ jobs:
           # A branch name may hold slashes
           name="rustcomic-${GITHUB_REF_NAME//\//-}-$TARGET"
           mkdir staging
-          cp "target/$TARGET/release/rustcomic" README.md LICENSE staging/
-          tar -C staging -czf "$name.tar.gz" rustcomic README.md LICENSE
+          cp "target/$TARGET/release/rustcomic" README.md INSTALL.md USAGE.md CONFIGURATION.md ARCHITECTURE.md CHANGELOG.md LICENSE staging/
+          tar -C staging -czf "$name.tar.gz" rustcomic README.md INSTALL.md USAGE.md CONFIGURATION.md ARCHITECTURE.md CHANGELOG.md LICENSE
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
