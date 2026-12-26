@@ -4,6 +4,7 @@ mod cbz;
 mod comicinfo;
 mod comicvine;
 mod config;
+mod container;
 mod covers;
 mod diskcache;
 mod download;

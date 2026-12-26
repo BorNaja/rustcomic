@@ -419,7 +419,7 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::ParallelDownloads => {
             "How many comics download at once, 1 to 5. rsync stays one at a time. +/- changes.".into()
         }
-        OptionItem::VerifyArchives => "Decode every page of each .cbz. A bad one fails the download, which is not synced.".into(),
+        OptionItem::VerifyArchives => "Decode every .cbz page; check .cbr and .cb7 are whole. A bad one fails, unsynced.".into(),
         OptionItem::StripJunk => "Remove __MACOSX, Thumbs.db, .DS_Store, desktop.ini and empty files from .cbz.".into(),
         OptionItem::OptimizeImages => "Resize and re-encode the pages of downloaded .cbz files. Lossy; off by default.".into(),
         OptionItem::OptimizeFormat => "JPEG suits older readers; WebP is smaller, and slower to make. Enter changes.".into(),

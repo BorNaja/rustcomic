@@ -2,6 +2,7 @@ use crate::archive::{self, Extractor, Rules};
 use crate::comicinfo;
 use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle};
 use crate::config::AppConfig;
+use crate::container;
 use crate::history::Metadata;
 use crate::naming::{self, has_extension, safe_filename};
 use crate::postprocess;
@@ -26,7 +27,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest wait for the next piece of data
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const SITE_REFERER: &str = "https://getcomics.org/";
-const COMIC_EXTENSIONS: [&str; 5] = ["cbr", "cbz", "pdf", "zip", "rar"];
+const COMIC_EXTENSIONS: [&str; 6] = ["cb7", "cbr", "cbz", "pdf", "zip", "rar"];
 /// How many leading bytes are kept to detect HTML
 const SNIFF_LEN: usize = 512;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -284,7 +285,7 @@ pub struct Saved {
     pub folder: PathBuf,
     /// How many files a zip pack was unpacked into
     pub files: Option<usize>,
-    /// Why a `.cbr` was not converted
+    /// Why a comic has another name, or a `.cbr` was not converted
     pub note: Option<String>,
     /// The files of this download, for syncing
     pub paths: Vec<PathBuf>,
@@ -530,9 +531,12 @@ async fn try_mirror(
     }
     match written {
         Ok(Some(size)) => {
-            let is_cbr = has_extension(&dest, &["cbr"]);
-            let will_be_cbz =
-                has_extension(&dest, &["cbz"]) || (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr);
+            // As it will be named, which its contents decide
+            let named = container::proper_name(&dest);
+            let is_cbr = has_extension(&named, &["cbr"]);
+            let will_be_cbz = has_extension(&named, &["cbz"])
+                || (config.auto_unzip && archive::is_zip(&dest))
+                || (config.convert_cbr && is_cbr);
             // A failed lookup costs the tags, never the download
             let mut xml = None;
             let mut warning = None;
@@ -598,6 +602,7 @@ async fn place(
         convert_cbr: config.convert_cbr,
         extractor: options.extractor,
         clean: config.clean_filenames,
+        verify: config.verify_archives,
     };
     let stem = folder_name(&file);
     let series = config.group_by_series.then(|| naming::series_name(title)).flatten();
@@ -1186,9 +1191,10 @@ pub mod tests {
         let zip = zip_of(&[("1.jpg", b"page")]);
         let mut file = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", zip.len()).into_bytes();
         file.extend(&zip);
-        for (status, tagged) in [("200 OK", true), ("429 Slow", false)] {
-            let page = detail_page(&[("Download now", "{base}/getcomics.org/dls/x.cbz")]);
-            let routes = [("/", page.as_bytes()), ("/getcomics.org/dls/x.cbz", &file)];
+        for (name, status, tagged) in [("x.cbz", "200 OK", true), ("x.cbz", "429 Slow", false), ("x.cbr", "200 OK", true)] {
+            let link = format!("/getcomics.org/dls/{name}");
+            let page = detail_page(&[("Download now", &format!("{{base}}{link}"))]);
+            let routes = [("/", page.as_bytes()), (link.as_str(), &file)];
             let url = serve_routes(&routes, None).await.0;
             let dir = temp_dir();
             let (vine, _) = comicvine::tests::mock(status).await;
@@ -1478,6 +1484,147 @@ pub mod tests {
             assert!(matches!(good, Outcome::Saved(_)), "{good:?}");
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    /// Download a comic called `name` with `first` on the first mirror and
+    /// `second` on the other. Also returns how many requests were made.
+    async fn from_two_mirrors(name: &str, first: &[u8], second: &[u8], options: &DownloadOptions) -> (Result<Outcome>, usize) {
+        let page = detail_page(&TWO_MIRRORS).into_bytes();
+        let routes = [("/", page), ("/one", attachment(name, first)), ("/two", attachment(name, second))];
+        let (url, requests) = serve_routes(&routes, None).await;
+        let (_cancel, cancelled) = oneshot::channel();
+        let result = download_comic(&http_client().unwrap(), &url, "T", options, cancelled, &|_| ()).await;
+        let count = requests.lock().unwrap().len();
+        (result, count)
+    }
+
+    fn verifying(dir: &Path) -> DownloadOptions {
+        let mut options = into_dir(dir);
+        options.config.verify_archives = true;
+        options
+    }
+
+    fn saved(result: Result<Outcome>) -> Saved {
+        match result.unwrap() {
+            Outcome::Saved(saved) => saved,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misnamed_rar_or_7z_gets_its_extension_on_the_first_mirror() {
+        use crate::container::tests::{rar4_of, rar5_of, seven_zip_of};
+        for (body, extension, convert) in [
+            (rar5_of(b"pages"), "cbr", false),
+            (rar4_of(b"pages"), "cbr", false),
+            (seven_zip_of(b"pages"), "cb7", false),
+            // Named first, so that conversion finds a .cbr
+            (rar5_of(b"pages"), "cbr", true),
+        ] {
+            let dir = temp_dir();
+            let mut options = verifying(&dir);
+            options.config.convert_cbr = convert;
+            let (result, requests) = from_two_mirrors("x.cbz", &body, b"unused", &options).await;
+            let saved = saved(result);
+            assert_eq!(requests, 2, "{extension}: the second mirror was asked");
+            assert_eq!(saved.paths, [dir.join(format!("x/x.{extension}"))]);
+            let note = saved.note.unwrap();
+            let expected = if convert { "kept .cbr: no unrar" } else { &format!("saved as .{extension}: it is a ") };
+            assert!(note.starts_with(expected), "{note}");
+            assert_eq!(files_in(&dir), [(format!("x/x.{extension}"), body)]);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zip_named_cbr_is_checked_and_stripped_as_a_cbz() {
+        use crate::cbz::tests::page;
+        let jpg = page(64, 64, image::ImageFormat::Jpeg);
+        let good = zip_of(&[("1.jpg", &jpg), ("Thumbs.db", b"x")]);
+        let cut = zip_of(&[("1.jpg", &jpg[..jpg.len() / 2])]);
+        let dir = temp_dir();
+        let mut options = verifying(&dir);
+        options.config.strip_junk_files = true;
+        let (result, requests) = from_two_mirrors("x.cbr", &cut, &good, &options).await;
+        let saved = saved(result);
+        assert_eq!((requests, saved.note), (3, None));
+        assert_eq!(saved.paths, [dir.join("x/x.cbz")]);
+        let [(name, content)] = &files_in(&dir)[..] else { panic!("{:?}", files_in(&dir)) };
+        assert_eq!(name, "x/x.cbz");
+        assert!(!content.windows(9).any(|w| w == b"Thumbs.db"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_or_unknown_comic_falls_back_to_the_next_mirror() {
+        use crate::container::tests::{rar4_of, rar5_of, seven_zip_of};
+        let good = rar5_of(b"pages");
+        let short = |whole: Vec<u8>| whole[..whole.len() - 10].to_vec();
+        for bad in [
+            short(rar5_of(b"other")),
+            short(rar4_of(b"other")),
+            short(seven_zip_of(b"other")),
+            b"<!DOCTYPE html><p>busy".to_vec(),
+            // An error page that does not start as one
+            b"Just a moment...".to_vec(),
+        ] {
+            // No later check would look at a .cbr
+            for name in ["x.cbz", "x.cbr"] {
+                let dir = temp_dir();
+                let (result, requests) = from_two_mirrors(name, &bad, &good, &verifying(&dir)).await;
+                saved(result);
+                assert_eq!(requests, 3, "{bad:?}");
+                assert_eq!(files_in(&dir), [("x/x.cbr".to_string(), good.clone())], "{bad:?}");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_verification_a_comic_is_still_named_by_its_contents() {
+        use crate::container::tests::rar5_of;
+        let whole = rar5_of(b"pages");
+        for (body, expected) in [(&whole[..whole.len() - 10], "x/x.cbr"), (&b"who knows"[..], "x/x.cbz")] {
+            let dir = temp_dir();
+            let (result, requests) = from_two_mirrors("x.cbz", body, b"unused", &into_dir(&dir)).await;
+            saved(result);
+            assert_eq!(requests, 2);
+            assert_eq!(files_in(&dir), [(expected.to_string(), body.to_vec())]);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renamed_comic_never_overwrites() {
+        use crate::container::tests::rar5_of;
+        let dir = temp_dir();
+        let options = verifying(&dir);
+        for (content, expected) in [(b"first", "x/x.cbr"), (b"first", "x/x.cbr"), (b"other", "x/x (2).cbr")] {
+            let (result, _) = from_two_mirrors("x.cbz", &rar5_of(content), b"unused", &options).await;
+            assert_eq!(saved(result).paths, [dir.join(expected)]);
+        }
+        assert_eq!(files_in(&dir), [("x/x (2).cbr".to_string(), rar5_of(b"other")), ("x/x.cbr".to_string(), rar5_of(b"first"))]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_comics_of_a_pack_are_named_by_their_contents() {
+        use crate::cbz::tests::page;
+        use crate::container::tests::rar5_of;
+        let zipped = zip_of(&[("1.jpg", &page(64, 64, image::ImageFormat::Jpeg))]);
+        let rar = rar5_of(b"pages");
+        // Each of the two "B" takes the other's extension
+        let good = zip_of(&[("A.cbz", &rar), ("B.cbr", &zipped), ("B.cbz", &rar)]);
+        let bad = zip_of(&[("A.cbz", &rar), ("C.cbz", &rar[..rar.len() - 10])]);
+        let dir = temp_dir();
+        let (result, requests) = from_two_mirrors("p.zip", &bad, &good, &verifying(&dir)).await;
+        let saved = saved(result);
+        assert_eq!(requests, 3);
+        assert_eq!(saved.paths, [dir.join("p/A.cbr"), dir.join("p/B (2).cbz"), dir.join("p/B.cbr")]);
+        assert_eq!(saved.note.as_deref(), Some("saved as .cbr: it is a RAR"));
+        let expected = [("p/A.cbr", &rar), ("p/B (2).cbz", &zipped), ("p/B.cbr", &rar)];
+        assert_eq!(files_in(&dir), expected.map(|(name, content)| (name.to_string(), content.clone())));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

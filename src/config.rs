@@ -25,7 +25,9 @@ pub struct AppConfig {
     pub use_local_staging: bool,
     /// How many comics download at once
     pub max_concurrent_downloads: usize,
-    /// Decode every page of a downloaded `.cbz`, and fail the download on a bad one
+    /// Decode every page of a downloaded `.cbz`, check that a `.cbr` or `.cb7` is
+    /// whole, and fail the download on a bad one. Off, a comic archive is still
+    /// renamed after its contents, but a damaged or unknown one is kept.
     pub verify_archives: bool,
     /// Remove `__MACOSX`, `Thumbs.db` and the like from downloaded `.cbz` files
     pub strip_junk_files: bool,

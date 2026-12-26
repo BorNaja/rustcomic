@@ -113,7 +113,7 @@ impl App {
         let is_cbz = |p: &&PathBuf| has_extension(p, &["cbz"]);
         let mut files: Vec<PathBuf> = saved.paths.iter().filter(is_cbz).cloned().collect();
         if files.is_empty() {
-            self.error_message = Some("No .cbz in this download to peek at".into());
+            self.error_message = Some("Page Peek only reads .cbz files, and this download has none".into());
             return;
         }
         files.retain(|f| f.is_file());
@@ -433,7 +433,9 @@ mod tests {
             why
         };
         let mut cbr = app(&dir, &[("a.cbr", b"Rar!".to_vec())]);
-        assert!(message(&mut cbr).contains("No .cbz"));
+        assert!(message(&mut cbr).contains("only reads .cbz"));
+        let mut cb7 = app(&dir, &[("a.cb7", b"7z".to_vec())]);
+        assert!(message(&mut cb7).contains("only reads .cbz"));
         let mut gone = app(&dir, &[("a.cbz", book(1))]);
         fs::remove_file(dir.join("a.cbz")).unwrap();
         assert!(message(&mut gone).contains("no longer here"));

@@ -1,7 +1,8 @@
-//! Puts a finished download in a folder of its own, unpacking zip packs and
-//! repacking `.cbr` files as asked.
+//! Puts a finished download in a folder of its own, unpacking zip packs, naming
+//! comics by what they hold and repacking `.cbr` files as asked.
 
 use crate::cbz::is_junk;
+use crate::container;
 use crate::naming::{self, has_extension};
 use anyhow::{anyhow, Context};
 use std::collections::HashSet;
@@ -20,7 +21,7 @@ const PAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 /// Files that comic books carry beside their pages
 const METADATA_EXTENSIONS: [&str; 4] = ["xml", "nfo", "txt", "sfv"];
 /// Files in a pack whose names get cleaned
-const BOOK_EXTENSIONS: [&str; 3] = ["cbz", "cbr", "pdf"];
+const BOOK_EXTENSIONS: [&str; 4] = ["cbz", "cbr", "cb7", "pdf"];
 
 /// Outside programs that can open a RAR
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +74,8 @@ pub struct Rules {
     pub extractor: Option<Extractor>,
     /// Clean the names of the comics in a pack
     pub clean: bool,
+    /// Refuse a comic that is no archive, or not all of one
+    pub verify: bool,
 }
 
 #[derive(Debug)]
@@ -80,7 +83,7 @@ pub struct Placed {
     pub folder: PathBuf,
     /// How many files a zip pack was unpacked into
     pub extracted: Option<usize>,
-    /// Why a `.cbr` was not converted
+    /// Why a comic has another name, or a `.cbr` was not converted
     pub note: Option<String>,
     /// The name of the comic in `folder`, when the download was a single file
     pub book: Option<std::ffi::OsString>,
@@ -90,7 +93,7 @@ pub struct Placed {
 
 #[derive(Debug)]
 pub enum Failure {
-    /// The zip is broken or unsafe and was removed; another mirror may serve a good one
+    /// The download is broken or unsafe and was removed; another mirror may serve a good one
     Invalid(String),
     /// The download was removed
     Cancelled,
@@ -141,13 +144,51 @@ fn convert_and_move(
     limit: u64,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Placed, Failure> {
-    let (file, note) = if rules.convert_cbr && has_extension(file, &["cbr"]) {
-        convert_cbr(file, rules.extractor, limit, cancelled)?
-    } else {
-        (file.to_path_buf(), None)
-    };
+    let (file, note) = prepare(file, rules, limit, cancelled)?;
     let placed = move_into(&file, folder, file.file_name().unwrap_or_default().as_ref())?;
     Ok(Placed { note, ..placed })
+}
+
+/// Name a comic by what it holds, and repack it if that is a `.cbr` and asked
+/// for. Returns where it is, and what to say about it.
+fn prepare(file: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool) -> Result<(PathBuf, Option<String>), Failure> {
+    let (found, renamed) = identify(file, rules.verify)?;
+    if !(rules.convert_cbr && has_extension(&found, &["cbr"])) {
+        return Ok((found, renamed));
+    }
+    convert_cbr(&found, rules.extractor, limit, cancelled).inspect_err(|failure| {
+        // A download that is kept is looked for under the name it came with
+        if matches!(failure, Failure::Local(_)) {
+            let _ = fs::rename(&found, file);
+        }
+    })
+}
+
+/// Give a comic archive the extension of what it holds, once that is known to
+/// be all there if `verify` is set. The note is for one that is no `.cbz`.
+fn identify(file: &Path, verify: bool) -> Result<(PathBuf, Option<String>), Failure> {
+    let kept = Ok((file.to_path_buf(), None));
+    if !has_extension(file, &container::COMIC_ARCHIVES) {
+        return kept;
+    }
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let corrupt = |why: String| Failure::Invalid(format!("corrupt archive {name}: {why}"));
+    let Some(found) = container::sniff(file)? else {
+        return if verify { Err(corrupt("not a zip, RAR or 7z".into())) } else { kept };
+    };
+    if verify {
+        container::check_complete(file, found).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData => corrupt(format!("{} {e}", found.name())),
+            _ => e.into(),
+        })?;
+    }
+    let extension = found.extension();
+    if has_extension(file, &[extension]) {
+        return kept;
+    }
+    let moved = move_unique(file, &file.with_extension(extension))?;
+    let note = (extension != "cbz").then(|| format!("saved as .{extension}: it is a {}", found.name()));
+    Ok((moved, note))
 }
 
 /// Repack a `.cbr` as a `.cbz` beside it. Returns the file to keep, and why if
@@ -162,12 +203,6 @@ fn convert_cbr(
     let cbz = file.with_extension("cbz");
     if cbz.exists() {
         return kept("a .cbz of that name exists".into());
-    }
-    let mut head = [0; 4];
-    // Some are zips under the wrong name, and need no tool
-    if File::open(file)?.read_exact(&mut head).is_ok() && head == *b"PK\x03\x04" {
-        fs::rename(file, &cbz)?;
-        return Ok((cbz, None));
     }
     let Some(extractor) = extractor else {
         return kept("no unrar/7z/bsdtar found".into());
@@ -348,7 +383,7 @@ fn unpack(
     }
     fs::create_dir(&staging)?;
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
-        .and_then(|()| convert_all(&staging, rules, limit, cancelled))
+        .and_then(|()| prepare_all(&staging, rules, limit, cancelled))
         .and_then(|note| Ok((note, merge(&staging, folder)?)));
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
@@ -358,14 +393,15 @@ fn unpack(
     Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None, files })
 }
 
-/// Convert every `.cbr` of a pack, if asked. Returns why the first one was kept.
-fn convert_all(dir: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool) -> Result<Option<String>, Failure> {
+/// `prepare` every comic of a pack. Returns the first thing to say.
+fn prepare_all(dir: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool) -> Result<Option<String>, Failure> {
     let mut note = None;
-    if rules.convert_cbr {
-        for file in files_under(dir)?.into_iter().filter(|f| has_extension(f, &["cbr"])) {
-            let why = convert_cbr(&file, rules.extractor, limit, cancelled)?.1;
-            note = note.or(why);
+    for file in files_under(dir)? {
+        if cancelled() {
+            return Err(Failure::Cancelled);
         }
+        let why = prepare(&file, rules, limit, cancelled)?.1;
+        note = note.or(why);
     }
     Ok(note)
 }
@@ -599,7 +635,7 @@ pub mod tests {
         (root, dir)
     }
 
-    const RULES: Rules = Rules { unzip: true, convert_cbr: false, extractor: None, clean: true };
+    const RULES: Rules = Rules { unzip: true, convert_cbr: false, extractor: None, clean: true, verify: false };
 
     /// Place a download into the folder `stem` beside it
     fn put(file: &Path, stem: &str, rules: Rules, cancelled: impl Fn() -> bool) -> Result<Placed, Failure> {
