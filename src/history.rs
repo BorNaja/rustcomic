@@ -184,7 +184,7 @@ pub struct History {
     /// The last write failed, so the file lacks what `entries` has
     unwritten: bool,
     /// Held while the app runs, so that two do not overwrite each other
-    _lock: Option<File>,
+    _lock: Option<Lock>,
 }
 
 /// `$XDG_DATA_HOME/rustcomic/history.json` on Linux
@@ -196,10 +196,21 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn lock(path: &Path) -> io::Result<File> {
+/// A locked file, unlocked when dropped. Closing it is not enough: a program being
+/// started, such as rsync, has a copy of it for a moment, which would keep the lock.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> io::Result<Lock> {
     let file = config::lock_file(path)?;
     file.try_lock().map_err(io::Error::from)?;
-    Ok(file)
+    Ok(Lock(file))
 }
 
 impl History {
@@ -291,6 +302,19 @@ mod tests {
         // Missing keys keep their defaults
         fs::write(&path, r#"{"items":[{"id":7}]}"#).unwrap();
         assert_eq!(History::load(path).0.entries, [Entry { id: 7, ..Entry::default() }]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_of_the_lock_does_not_keep_it() {
+        let dir = temp_dir();
+        let path = dir.join("history.json");
+        let (history, _) = History::load(path.clone());
+        // As a child process has it between fork and exec
+        let copy = history._lock.as_ref().unwrap().0.try_clone().unwrap();
+        drop(history);
+        assert_eq!(History::load(path).1, None);
+        drop(copy);
         fs::remove_dir_all(dir).unwrap();
     }
 
