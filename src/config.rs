@@ -49,6 +49,9 @@ pub struct AppConfig {
     pub list_results: usize,
     /// The most columns the grid gets, however wide the terminal is
     pub max_grid_columns: usize,
+    /// One of `THEMES`
+    #[serde(deserialize_with = "theme_name")]
+    pub theme: String,
     /// Size cap of the cover cache on disk, in MiB
     pub max_cover_cache_mb: u64,
     /// Experimental: look comics up on ComicVine
@@ -100,6 +103,7 @@ impl Default for AppConfig {
             grid_results: 12,
             list_results: 24,
             max_grid_columns: 8,
+            theme: THEMES[0].into(),
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
@@ -134,6 +138,17 @@ pub enum NotifyMode {
     PerDownload,
 }
 
+/// The names of the color presets, in the order they are cycled through. The first is the default.
+pub const THEMES: [&str; 10] =
+    ["terminal", "catppuccin", "gruvbox", "tokyo-night", "nord", "rose-pine", "dracula", "silver-age", "halftone", "newsprint"];
+
+/// Anything but a known name is the default: a typo here must not cost the other settings
+fn theme_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let value = toml::Value::deserialize(input)?;
+    let name = value.as_str().unwrap_or_default().trim();
+    Ok(THEMES.into_iter().find(|t| t.eq_ignore_ascii_case(name)).unwrap_or(THEMES[0]).into())
+}
+
 /// Bounds and step of the result counts
 pub const MIN_RESULTS: usize = 6;
 pub const MAX_RESULTS: usize = 96;
@@ -151,6 +166,13 @@ impl AppConfig {
     /// The column cap, within bounds whatever the file says
     pub fn grid_columns(&self) -> usize {
         self.max_grid_columns.clamp(MIN_COLUMNS, MAX_COLUMNS)
+    }
+
+    /// Go to the next theme, or the one before, around the ends
+    pub fn cycle_theme(&mut self, forward: bool) {
+        let at = THEMES.iter().position(|t| *t == self.theme).unwrap_or(0);
+        let step = if forward { 1 } else { THEMES.len() - 1 };
+        self.theme = THEMES[(at + step) % THEMES.len()].into();
     }
 
     /// The download limit, within bounds whatever the file says
@@ -405,6 +427,7 @@ pub mod tests {
             grid_results: 30,
             list_results: 48,
             max_grid_columns: 3,
+            theme: "nord".into(),
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
             komga_url: Some("http://nas:25600".into()),
@@ -470,6 +493,42 @@ pub mod tests {
         assert_eq!(fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn themes_round_trip_and_unknown_ones_fall_back() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        for theme in THEMES {
+            save(&path, &AppConfig { theme: theme.into(), ..AppConfig::default() }).unwrap();
+            assert!(fs::read_to_string(&path).unwrap().contains(&format!("theme = \"{theme}\"")));
+            assert_eq!(load(&path).unwrap().unwrap().theme, theme);
+        }
+        for (written, theme) in [
+            ("\"gruvbocks\"", "terminal"),
+            ("\"\"", "terminal"),
+            ("3", "terminal"),
+            ("[\"nord\"]", "terminal"),
+            ("\" Nord \"", "nord"),
+        ] {
+            fs::write(&path, format!("theme = {written}\nauto_unzip = false\n")).unwrap();
+            let config = load(&path).unwrap().unwrap();
+            assert_eq!((config.theme.as_str(), config.auto_unzip), (theme, false), "{written}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn themes_cycle_around_both_ends() {
+        let mut config = AppConfig::default();
+        for theme in THEMES[1..].iter().chain(&THEMES[..1]) {
+            config.cycle_theme(true);
+            assert_eq!(config.theme, *theme);
+        }
+        for theme in THEMES.iter().rev() {
+            config.cycle_theme(false);
+            assert_eq!(config.theme, *theme);
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::ownership::Source;
 use crate::peek::{self, Peek};
 use crate::rsync::SyncState;
 use crate::scraper::{ComicDetails, FeedSource, SourceType};
+use crate::theme::Theme;
 use crossterm::event::KeyCode;
 use ratatui::{
     layout::{Constraint, Direction, Flex, Layout, Position, Rect},
@@ -32,20 +33,14 @@ const INFO_COVER: u16 = 28;
 const WIDE: u16 = 100;
 /// Where the values of the options start: after the marker and the label
 const VALUE_COLUMN: u16 = 22;
-/// Marks selected results; the cursor is yellow
-const PICK: Color = Color::Green;
-/// Behind a selected row of the list, dark enough to read on
-const PICK_TINT: Color = Color::Indexed(22);
-
-/// Black on the selection color, for badges
-fn badge() -> Style {
-    Style::default().fg(Color::Black).bg(PICK).add_modifier(Modifier::BOLD)
-}
-
 /// Main draw function
 pub fn draw(f: &mut Frame, app: &mut App) {
     let size = f.area();
+    let theme = app.theme();
     app.areas = LayoutAreas::default();
+    app.covers.placeholder_color = theme.fg_muted;
+    // For text without a style of its own. The background stays the terminal's.
+    f.buffer_mut().set_style(size, theme.text());
 
     let [header, content, footer] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(size);
@@ -81,7 +76,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     // Draw error popup if present
     if let Some(ref err) = app.error_message {
-        let popup = draw_error_popup(f, size, err);
+        let popup = draw_error_popup(f, theme, size, err);
         app.areas.popups.push(popup);
     }
 
@@ -99,16 +94,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 /// Name, the three tabs, and the help button on the right
 fn draw_header(f: &mut Frame, app: &mut App, mut area: Rect) {
-    let dim = Style::default().fg(Color::DarkGray);
+    let theme = app.theme();
     let title = Line::from(vec![
-        Span::styled(" rustcomic", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::styled(" rustcomic", Style::default().fg(theme.accent_alt).add_modifier(Modifier::BOLD)),
         Span::raw(concat!(" v", env!("CARGO_PKG_VERSION"), "  ")),
     ]);
     let help = " [?] Help ";
     let help_width = (help.width() as u16).min(area.width);
     area.width -= help_width;
     let help_area = Rect { x: area.right(), width: help_width, ..area };
-    f.render_widget(Paragraph::new(help).style(Style::default().fg(Color::Cyan)), help_area);
+    f.render_widget(Paragraph::new(help).style(Style::default().fg(theme.accent)), help_area);
     app.areas.add(help_area, Target::Help);
 
     let title_area = take_left(&mut area, title.width() as u16);
@@ -125,15 +120,11 @@ fn draw_header(f: &mut Frame, app: &mut App, mut area: Rect) {
             ActiveTab::Downloads => " Downloads ".to_string(),
             ActiveTab::Options => " Options ".to_string(),
         };
-        let style = if tab == app.active_tab {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else {
-            Style::default().fg(Color::White)
-        };
+        let style = if tab == app.active_tab { theme.badge(theme.border_focused) } else { theme.text() };
         let at = take_left(&mut area, label.width() as u16);
         f.render_widget(Paragraph::new(label).style(style), at);
         app.areas.add(at, Target::Tab(tab));
-        f.render_widget(Paragraph::new("|").style(dim), take_left(&mut area, 1));
+        f.render_widget(Paragraph::new("|").style(Style::default().fg(theme.border)), take_left(&mut area, 1));
     }
 }
 
@@ -154,23 +145,21 @@ fn draw_search_bar(f: &mut Frame, app: &mut App, mut area: Rect) {
         FeedSource::Search(term) => Some(term.clone()),
         _ => None,
     };
-    let base = Style::default().bg(if focused { Color::DarkGray } else { Color::Reset });
+    let theme = app.theme();
+    // Not reversed, which could hide the terminal's cursor
+    let base = if focused { Style::default().fg(theme.highlight_fg).bg(theme.highlight_bg) } else { theme.text() };
     f.buffer_mut().set_style(area, base);
 
     if term.is_some() {
         let width = 5.min(area.width);
         area.width -= width;
         let clear = Rect { x: area.right(), width, ..area };
-        f.render_widget(Paragraph::new(" [×]").style(base.fg(Color::Red)), clear);
+        f.render_widget(Paragraph::new(" [×]").style(base.fg(theme.error)), clear);
         app.areas.add(clear, Target::ClearSearch);
     }
 
     let prefix = take_left(&mut area, 3);
-    let style = if focused {
-        Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Cyan)
-    };
+    let style = if focused { theme.badge(theme.accent) } else { Style::default().fg(theme.accent) };
     f.render_widget(Paragraph::new(" / ").style(style), prefix);
 
     if focused {
@@ -179,8 +168,8 @@ fn draw_search_bar(f: &mut Frame, app: &mut App, mut area: Rect) {
     } else {
         app.areas.add(prefix, Target::Key(KeyCode::Char('/')));
         match term {
-            Some(term) => f.render_widget(Paragraph::new(term).style(Style::default().fg(Color::Yellow)), area),
-            None => f.render_widget(Paragraph::new("Search...").style(Style::default().fg(Color::DarkGray)), area),
+            Some(term) => f.render_widget(Paragraph::new(term).style(Style::default().fg(theme.border_focused)), area),
+            None => f.render_widget(Paragraph::new("Search...").style(Style::default().fg(theme.fg_muted)), area),
         }
         app.areas.add(area, Target::SearchText);
     }
@@ -210,6 +199,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let [list_area, hint_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(hint_height)]).areas(area);
 
+    let theme = app.theme();
     let item = OptionItem::ALL[app.options_cursor];
     // The option of each row of the list; a heading has none
     let mut rows = Vec::new();
@@ -226,7 +216,7 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
             _ => None,
         };
         if let Some(heading) = heading {
-            let style = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+            let style = Style::default().fg(theme.heading).add_modifier(Modifier::BOLD);
             lines.push(ListItem::new(Line::styled(format!(" {heading}"), style)));
             rows.push(None);
         }
@@ -245,9 +235,9 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
     let mut block = Block::default()
         .borders(Borders::ALL)
         .title(format!(" Options {unsaved}"))
-        .border_style(Style::default().fg(Color::Green));
+        .border_style(Style::default().fg(theme.heading));
     if let Some(notice) = &app.notice {
-        block = block.title_bottom(Line::styled(format!(" ✓ {notice} "), Style::default().fg(Color::Green)));
+        block = block.title_bottom(Line::styled(format!(" ✓ {notice} "), Style::default().fg(theme.success)));
     }
     let inside = block.inner(list_area);
     f.render_stateful_widget(List::new(lines).block(block), list_area, &mut app.options_state);
@@ -265,19 +255,20 @@ fn draw_options(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let hint = match app.editing().and_then(|e| e.error.as_ref()) {
-        Some(error) => Line::styled(error.clone(), Style::default().fg(Color::Red)),
-        None => Line::styled(option_hint(app, item), Style::default().fg(Color::Gray)),
+        Some(error) => Line::styled(error.clone(), Style::default().fg(theme.error)),
+        None => Line::styled(option_hint(app, item), theme.text()),
     };
     let mut paragraph = Paragraph::new(hint).wrap(Wrap { trim: false });
     if hint_height > 1 {
-        paragraph = paragraph.block(Block::bordered().border_style(Style::default().fg(Color::DarkGray)));
+        paragraph = paragraph.block(Block::bordered().border_style(Style::default().fg(theme.border)));
     }
     f.render_widget(paragraph, hint_area);
 }
 
 fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
-    let style = Style::default().fg(if cursor { Color::Yellow } else { Color::White });
-    let marker = Span::styled(if cursor { " ▶ " } else { "   " }, Style::default().fg(Color::Yellow));
+    let theme = app.theme();
+    let style = Style::default().fg(if cursor { theme.border_focused } else { theme.fg });
+    let marker = Span::styled(if cursor { " ▶ " } else { "   " }, Style::default().fg(theme.border_focused));
     let label = match item {
         OptionItem::Date => "From year",
         OptionItem::Min => "Min issue",
@@ -301,6 +292,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::GridResults => "Grid results",
         OptionItem::ListResults => "List results",
         OptionItem::MaxColumns => "Max grid columns",
+        OptionItem::Theme => "Theme",
         OptionItem::ComicVine => "ComicVine metadata",
         OptionItem::ComicVineKey => "ComicVine API key",
         OptionItem::EmbedComicInfo => "Embed ComicInfo.xml",
@@ -314,7 +306,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::NotifyMode => "Notify",
         OptionItem::NotifyTerminal => "Notify via terminal",
     };
-    let dim = Style::default().fg(Color::DarkGray);
+    let dim = Style::default().fg(theme.fg_muted);
 
     if let Some(&mut on) = item.flag(&mut app.config) {
         let check = if on { "[x] " } else { "[ ] " };
@@ -328,7 +320,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         };
         return Line::from(vec![
             marker,
-            Span::styled(check, Style::default().fg(Color::Cyan)),
+            Span::styled(check, Style::default().fg(theme.accent)),
             Span::styled(label, style),
             Span::styled(tool, dim),
         ]);
@@ -351,6 +343,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         OptionItem::GridResults => Span::raw(app.config.page_size(ViewMode::Grid).to_string()),
         OptionItem::ListResults => Span::raw(app.config.page_size(ViewMode::List).to_string()),
         OptionItem::MaxColumns => Span::raw(app.config.grid_columns().to_string()),
+        OptionItem::Theme => Span::raw(app.config.theme.clone()),
         OptionItem::ParallelDownloads => Span::raw(app.config.concurrent_downloads().to_string()),
         OptionItem::NotifyMode => Span::raw(match app.config.notify_mode {
             NotifyMode::QueueComplete => "When the queue is done",
@@ -388,7 +381,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
         },
     };
     let width = usize::from(VALUE_COLUMN) - marker.width();
-    let value = if value.style == dim { value } else { value.style(Style::default().fg(Color::Cyan)) };
+    let value = if value.style == dim { value } else { value.style(Style::default().fg(theme.accent)) };
     Line::from(vec![marker, Span::styled(format!("{label:<width$}"), style), value])
 }
 
@@ -429,6 +422,7 @@ fn option_hint(app: &App, item: OptionItem) -> String {
         OptionItem::GridResults => "Results per grid page, and per batch of the scroll view. +/- changes.".into(),
         OptionItem::ListResults => "Results per list page. +/- changes.".into(),
         OptionItem::MaxColumns => "The grid gets no more columns than this. +/- changes.".into(),
+        OptionItem::Theme => "Colors, shown at once. ←/→ changes. newsprint suits light terminals.".into(),
         OptionItem::ComicVine => "Look comics up on ComicVine in the Info pane (i). Needs an API key.".into(),
         OptionItem::ComicVineKey => "Enter edits. Blank uses COMICVINE_API_KEY. Saved in the config file.".into(),
         OptionItem::EmbedComicInfo => {
@@ -457,11 +451,12 @@ fn option_hint(app: &App, item: OptionItem) -> String {
 
 /// What is loading or was last loaded, for the bottom border
 fn status_line(app: &App) -> Line<'static> {
+    let theme = app.theme();
     if app.status_message.is_empty() {
-        let note = app.komga_note.as_ref().map(|n| Line::styled(format!(" ⚠ {n} "), Style::default().fg(Color::Yellow)));
+        let note = app.komga_note.as_ref().map(|n| Line::styled(format!(" ⚠ {n} "), Style::default().fg(theme.warning)));
         return note.unwrap_or_default();
     }
-    let (mark, color) = if app.is_loading { ("⏳", Color::Yellow) } else { ("ℹ", Color::Cyan) };
+    let (mark, color) = if app.is_loading { ("⏳", theme.warning) } else { ("ℹ", theme.accent) };
     Line::styled(format!(" {mark} {} ", app.status_message), Style::default().fg(color))
 }
 
@@ -478,12 +473,13 @@ fn filters(app: &App) -> String {
 }
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.theme();
     app.view_mode = app.wanted_view().unwrap_or(if f.area().width >= MIN_GRID_WIDTH { ViewMode::Grid } else { ViewMode::List });
     app.areas.viewport = area;
 
     if app.comics.is_empty() && (app.is_loading || app.status_message.is_empty()) {
         let text = if app.is_loading { "Loading..." } else { "Nothing loaded. Press 1-6 for a feed, or / to search." };
-        let block = Block::bordered().title_bottom(status_line(app));
+        let block = Block::bordered().title_bottom(status_line(app)).border_style(Style::default().fg(theme.border));
         f.render_widget(Paragraph::new(text).block(block), area);
         return;
     }
@@ -495,7 +491,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
             format!("No results on this page match the filters{}. {next} for the next page.", filters(app))
         };
         let no_results = Paragraph::new(text)
-            .block(Block::default().borders(Borders::ALL).title(" No Results ").border_style(Style::default().fg(Color::Red)))
+            .block(Block::default().borders(Borders::ALL).title(" No Results ").border_style(Style::default().fg(theme.error)))
             .wrap(Wrap { trim: false });
         f.render_widget(no_results, area);
         return;
@@ -509,14 +505,14 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     let mut title = vec![Span::raw(format!(" Results: {} ({pages}){} ", app.active_feed.label(), filters(app)))];
     // First, so that a narrow terminal does not cut it off
     if !app.selected_indices.is_empty() {
-        title.insert(0, Span::styled(format!(" {} selected ", app.selected_indices.len()), badge()));
+        title.insert(0, Span::styled(format!(" {} selected ", app.selected_indices.len()), theme.badge(theme.success)));
     }
 
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Line::from(title))
         .title_bottom(status_line(app))
-        .border_style(Style::default().fg(Color::Magenta));
+        .border_style(Style::default().fg(theme.accent_alt));
     f.render_widget(block, area);
 
     match app.view_mode {
@@ -527,28 +523,30 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// The clickable strip of feeds; takes its width off `area`
 fn draw_feeds(f: &mut Frame, app: &mut App, area: &mut Rect) {
-    let active = Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let theme = app.theme();
+    let active = theme.badge(theme.border_focused);
     for (index, feed) in FeedSource::TABS.iter().enumerate() {
         let label = format!(" {} ", feed.label());
         let tab = take_left(area, label.width() as u16);
-        let style = if app.current_feed() == feed { active } else { Style::default().fg(Color::White) };
+        let style = if app.current_feed() == feed { active } else { theme.text() };
         f.render_widget(Paragraph::new(label).style(style), tab);
         app.areas.add(tab, Target::Feed(index));
         let bar = take_left(area, 1);
-        f.render_widget(Paragraph::new("|").style(Style::default().fg(Color::DarkGray)), bar);
+        f.render_widget(Paragraph::new("|").style(Style::default().fg(theme.border)), bar);
+    }
+}
+
+/// The badge of an owned comic; neither color is that of the selection
+fn owned_badge(theme: Theme, source: Source) -> Span<'static> {
+    match source {
+        Source::Komga => Span::styled("[Komga]", Style::default().fg(theme.accent)),
+        Source::Local => Span::styled("[Local]", Style::default().fg(theme.accent_alt)),
     }
 }
 
 /// The list has no covers: it is the compact view
-/// The badge of an owned comic; neither color is that of the selection
-fn owned_badge(source: Source) -> Span<'static> {
-    match source {
-        Source::Komga => Span::styled("[Komga]", Style::default().fg(Color::Rgb(95, 160, 200))),
-        Source::Local => Span::styled("[Local]", Style::default().fg(Color::Rgb(200, 150, 60))),
-    }
-}
-
 fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.theme();
     // Only the rows that will be seen are looked up
     let cursor = app.results_state.selected().unwrap_or(0);
     let height = usize::from(area.height.max(1));
@@ -567,13 +565,14 @@ fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
             let cursor = app.results_state.selected() == Some(i);
 
             let marker = if cursor { "▶" } else { " " };
-            let (check, check_style) = if selected { ("[✓]", badge()) } else { ("[ ]", Style::default().fg(Color::DarkGray)) };
+            let (check, check_style) =
+                if selected { ("[✓]", theme.badge(theme.success)) } else { ("[ ]", Style::default().fg(theme.fg_muted)) };
             let text_style = match (cursor, selected) {
-                (true, _) => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                (false, true) => Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
-                (false, false) => Style::default().fg(Color::White),
+                (_, true) => Style::default().fg(theme.highlight_fg).add_modifier(Modifier::BOLD),
+                (true, false) => theme.text().add_modifier(Modifier::BOLD),
+                (false, false) => theme.text(),
             };
-            let number = if selected { Color::White } else { Color::DarkGray };
+            let number = if selected { theme.highlight_fg } else { theme.fg_muted };
 
             // Truncate title to fit
             let badge_width = if badges[i].is_some() { 8 } else { 0 };
@@ -581,17 +580,17 @@ fn draw_results_list(f: &mut Frame, app: &mut App, area: Rect) {
             let title = truncate_to_width(&comic.title, max_title_len);
 
             let mut row = Line::from(vec![
-                Span::styled(marker, Style::default().fg(Color::Yellow)),
+                Span::styled(marker, Style::default().fg(theme.border_focused)),
                 Span::styled(check, check_style),
                 Span::styled(format!(" {:<3} ", i + 1), Style::default().fg(number)),
                 Span::styled(title, text_style),
             ]);
             if let Some(owned) = &badges[i] {
-                row.spans.extend([Span::raw(" "), owned_badge(owned.source)]);
+                row.spans.extend([Span::raw(" "), owned_badge(theme, owned.source)]);
             }
             let row = ListItem::new(row);
             if selected {
-                row.style(Style::default().bg(PICK_TINT))
+                row.style(theme.highlight())
             } else {
                 row
             }
@@ -648,25 +647,26 @@ fn card_height(width: u16, (font_width, font_height): (u16, u16)) -> u16 {
 
 /// A card, cut off at the bottom of `bounds` if it reaches past it
 fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usize, cursor: bool) {
+    let theme = app.theme();
     let area = card.intersection(bounds);
     let owned = app.owned(&app.comics[index].title.clone(), &app.comics[index].page_url.clone());
     let comic = &app.comics[index];
     let selected = app.selected_indices.contains(&index);
     // The color says where the cursor is, the double line what is selected
     let border = Style::default().fg(match (cursor, selected) {
-        (true, _) => Color::Yellow,
-        (false, true) => PICK,
-        (false, false) => Color::DarkGray,
+        (true, _) => theme.border_focused,
+        (false, true) => theme.success,
+        (false, false) => theme.border,
     });
     let text = match (cursor, selected) {
-        (true, _) => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-        (false, true) => Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
-        (false, false) => Style::default().fg(Color::White),
+        (true, _) => theme.text().add_modifier(Modifier::BOLD),
+        (false, true) => Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+        (false, false) => theme.text(),
     };
     let (mark, mark_style, lines) = if selected {
-        (" ✓ SELECTED ", badge(), BorderType::Double)
+        (" ✓ SELECTED ", theme.badge(theme.success), BorderType::Double)
     } else {
-        (" [ ] ", Style::default().fg(Color::DarkGray), BorderType::Plain)
+        (" [ ] ", Style::default().fg(theme.fg_muted), BorderType::Plain)
     };
     let borders = if area.height < card.height { Borders::ALL - Borders::BOTTOM } else { Borders::ALL };
     let block = Block::new()
@@ -675,7 +675,7 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
         .border_type(lines)
         .border_style(border);
     let block = match owned {
-        Some(owned) => block.title_bottom(Line::from(owned_badge(owned.source)).right_aligned()),
+        Some(owned) => block.title_bottom(Line::from(owned_badge(theme, owned.source)).right_aligned()),
         None => block,
     };
     f.render_widget(block, area);
@@ -696,9 +696,10 @@ fn draw_card(f: &mut Frame, app: &mut App, card: Rect, bounds: Rect, index: usiz
 }
 
 fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.theme();
     if app.downloads.is_empty() {
         let no_downloads = Paragraph::new("No active downloads.\n\nFind comics in Browse and press Enter to download them.")
-            .block(Block::default().borders(Borders::ALL).title(" Downloads ").border_style(Style::default().fg(Color::Cyan)))
+            .block(Block::default().borders(Borders::ALL).title(" Downloads ").border_style(Style::default().fg(theme.accent)))
             .wrap(Wrap { trim: false });
         f.render_widget(no_downloads, area);
         return;
@@ -716,12 +717,12 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
             let marker = if cursor { "▶" } else { " " };
 
             let status_style = match task.status {
-                DownloadStatus::Pending => Style::default().fg(Color::DarkGray),
-                DownloadStatus::Downloading | DownloadStatus::Extracting => Style::default().fg(Color::Cyan),
-                DownloadStatus::Completed => Style::default().fg(Color::Green),
-                DownloadStatus::LinksSaved => Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
-                DownloadStatus::Failed => Style::default().fg(Color::Red),
-                DownloadStatus::Cancelled => Style::default().fg(Color::Yellow),
+                DownloadStatus::Pending => Style::default().fg(theme.fg_muted),
+                DownloadStatus::Downloading | DownloadStatus::Extracting => Style::default().fg(theme.accent),
+                DownloadStatus::Completed => Style::default().fg(theme.success),
+                DownloadStatus::LinksSaved => Style::default().fg(theme.accent_alt).add_modifier(Modifier::BOLD),
+                DownloadStatus::Failed => Style::default().fg(theme.error),
+                DownloadStatus::Cancelled => Style::default().fg(theme.warning),
             };
 
             let status = match (task.active_mirror(), task.saved.as_ref().and_then(|s| s.files)) {
@@ -731,11 +732,11 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
                 _ => format!("[{}]", task.status),
             };
             let (sync, sync_color) = match &task.sync {
-                SyncState::None => (String::new(), Color::DarkGray),
-                SyncState::Queued => (" [Sync queued]".into(), Color::DarkGray),
-                SyncState::Syncing => (" [Syncing...]".into(), Color::Cyan),
-                SyncState::Synced => (" [Synced]".into(), Color::Green),
-                SyncState::Failed(why) => (format!(" [Sync failed: {why}]"), Color::Red),
+                SyncState::None => (String::new(), theme.fg_muted),
+                SyncState::Queued => (" [Sync queued]".into(), theme.fg_muted),
+                SyncState::Syncing => (" [Syncing...]".into(), theme.accent),
+                SyncState::Synced => (" [Synced]".into(), theme.success),
+                SyncState::Failed(why) => (format!(" [Sync failed: {why}]"), theme.error),
             };
             let folder = task.saved.as_ref().map_or(String::new(), |s| format!(" {}", s.folder.display()));
 
@@ -756,28 +757,28 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
 
             let error_info = if let Some(ref err) = task.error {
                 // Only a failed download is an error; the rest is information
-                let color = if task.status == DownloadStatus::Failed { Color::Red } else { Color::Yellow };
+                let color = if task.status == DownloadStatus::Failed { theme.error } else { theme.warning };
                 Span::styled(format!(" - {}", err), Style::default().fg(color))
             } else {
                 Span::raw("")
             };
 
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {} ", marker), Style::default().fg(Color::Yellow)),
-                Span::styled(title, Style::default().fg(Color::White)),
+                Span::styled(format!(" {} ", marker), Style::default().fg(theme.border_focused)),
+                Span::styled(title, theme.text()),
                 Span::raw("  "),
                 Span::styled(status, status_style),
                 Span::styled(sync, Style::default().fg(sync_color)),
-                Span::styled(progress, Style::default().fg(Color::Cyan)),
-                Span::styled(size_info, Style::default().fg(Color::DarkGray)),
-                Span::styled(folder, Style::default().fg(Color::Gray)),
+                Span::styled(progress, Style::default().fg(theme.accent)),
+                Span::styled(size_info, Style::default().fg(theme.fg_muted)),
+                Span::styled(folder, Style::default().fg(theme.fg_muted)),
                 error_info,
             ]))
         })
         .collect();
 
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" Downloads ").border_style(Style::default().fg(Color::Cyan)));
+        .block(Block::default().borders(Borders::ALL).title(" Downloads ").border_style(Style::default().fg(theme.accent)));
 
     f.render_stateful_widget(list, chunks[0], &mut app.downloads_state);
 
@@ -794,28 +795,29 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
         app.downloads.iter().filter(|t| matches!(t.status, DownloadStatus::Downloading | DownloadStatus::Extracting)).count();
 
     let summary = Paragraph::new(Line::from(vec![
-        Span::styled(" Total: ", Style::default().fg(Color::White)),
-        Span::styled(format!("{}", app.downloads.len()), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(" Total: ", theme.text()),
+        Span::styled(format!("{}", app.downloads.len()), theme.text().add_modifier(Modifier::BOLD)),
         Span::raw("  "),
-        Span::styled("Active: ", Style::default().fg(Color::White)),
-        Span::styled(format!("{}", active), Style::default().fg(Color::Cyan)),
+        Span::styled("Active: ", theme.text()),
+        Span::styled(format!("{}", active), Style::default().fg(theme.accent)),
         Span::raw("  "),
-        Span::styled("Done: ", Style::default().fg(Color::White)),
-        Span::styled(format!("{}", completed), Style::default().fg(Color::Green)),
+        Span::styled("Done: ", theme.text()),
+        Span::styled(format!("{}", completed), Style::default().fg(theme.success)),
         Span::raw("  "),
-        Span::styled("Links: ", Style::default().fg(Color::White)),
-        Span::styled(format!("{}", links), Style::default().fg(Color::Magenta)),
+        Span::styled("Links: ", theme.text()),
+        Span::styled(format!("{}", links), Style::default().fg(theme.accent_alt)),
         Span::raw("  "),
-        Span::styled("Failed: ", Style::default().fg(Color::White)),
-        Span::styled(format!("{}", failed), Style::default().fg(Color::Red)),
+        Span::styled("Failed: ", theme.text()),
+        Span::styled(format!("{}", failed), Style::default().fg(theme.error)),
     ]))
-    .block(Block::default().borders(Borders::ALL).title(" Summary "));
+    .block(Block::default().borders(Borders::ALL).title(" Summary ").border_style(Style::default().fg(theme.border)));
 
     f.render_widget(summary, chunks[1]);
 }
 
 /// Cover and details of one comic, over everything else
 fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
+    let theme = app.theme();
     let owned = app.owned(&info.comic.title, &info.comic.page_url);
     let details = app.details.get(&info.comic.page_url);
     let url = info.comic.thumbnail_url.clone().or_else(|| details.and_then(|d| d.cover_url.clone()));
@@ -827,9 +829,9 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let vine_on = app.vine_client().is_some();
     let vine = app.vine_states.get(&info.comic.page_url).filter(|_| vine_on);
     let chosen = app.vine.chosen(&comicvine::parse_title(&info.comic.title)).is_some();
-    let mut lines = info_lines(info, details, vine, chosen, text_width.into());
+    let mut lines = info_lines(theme, info, details, vine, chosen, text_width.into());
     if let Some(owned) = owned {
-        let badge = owned_badge(owned.source);
+        let badge = owned_badge(theme, owned.source);
         let why = wrap(&format!("Owned {}: {}", badge.content, owned.reason), text_width.into());
         // Under the title
         let at = wrap(details.map_or(&info.comic.title, |d| &d.title), text_width.into()).len();
@@ -851,8 +853,8 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     let overflows = lines.len() > usize::from(height.saturating_sub(4));
     let block = Block::bordered()
         .title(if overflows { " Info (↑↓ scroll) " } else { " Info " })
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Black));
+        .border_style(Style::default().fg(theme.accent))
+        .style(theme.text());
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
@@ -876,7 +878,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
     if !vine_on {
         buttons.remove(2);
     }
-    draw_buttons(f, &mut app.areas, footer, &buttons);
+    draw_buttons(f, theme, &mut app.areas, footer, &buttons);
     info.scroll = scroll;
     if let Some(cover) = cover {
         app.areas.cover(cover, cover, url);
@@ -885,6 +887,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPane) {
 
 /// The ComicVine volumes the comic may be of
 fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) {
+    let theme = app.theme();
     let comic = &picker.back.comic;
     let chosen = app.vine.chosen(&comicvine::parse_title(&comic.title));
     let state = app.vine_states.get(&comic.page_url);
@@ -919,16 +922,12 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
     let mut lines = Vec::new();
     let mut starts = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
-        let style = if index == picker.cursor {
-            Style::default().fg(Color::Black).bg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::White)
-        };
+        let style = if index == picker.cursor { theme.highlight() } else { theme.text() };
         starts.push((lines.len(), row.len()));
         lines.extend(row.into_iter().map(|line| Line::styled(line, style)));
     }
     if let Some(note) = note {
-        lines.extend(wrap(&note, inner_width).into_iter().map(|l| Line::styled(l, Style::default().fg(Color::Yellow))));
+        lines.extend(wrap(&note, inner_width).into_iter().map(|l| Line::styled(l, Style::default().fg(theme.warning))));
     }
 
     // Two borders, a gap, and the buttons
@@ -937,10 +936,7 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
     app.areas.targets.clear();
     app.areas.popup = popup;
     app.areas.popups.push(popup);
-    let block = Block::bordered()
-        .title(" Match volume ")
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Black));
+    let block = Block::bordered().title(" Match volume ").border_style(Style::default().fg(theme.accent)).style(theme.text());
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
@@ -961,11 +957,12 @@ fn draw_matches(f: &mut Frame, app: &mut App, area: Rect, picker: &MatchPicker) 
     if chosen.is_none() {
         buttons.remove(1);
     }
-    draw_buttons(f, &mut app.areas, footer, &buttons);
+    draw_buttons(f, theme, &mut app.areas, footer, &buttons);
 }
 
 /// The folder for the next download
 fn draw_folder(f: &mut Frame, app: &mut App, area: Rect, prompt: &FolderPrompt) {
+    let theme = app.theme();
     let width = 70.min(area.width);
     let height = 5.min(area.height);
     let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
@@ -977,8 +974,7 @@ fn draw_folder(f: &mut Frame, app: &mut App, area: Rect, prompt: &FolderPrompt) 
         1 => " Download to folder ".to_string(),
         count => format!(" Download {count} comics to folder "),
     };
-    let block =
-        Block::bordered().title(title).border_style(Style::default().fg(Color::Cyan)).style(Style::default().bg(Color::Black));
+    let block = Block::bordered().title(title).border_style(Style::default().fg(theme.accent)).style(theme.text());
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
@@ -988,13 +984,14 @@ fn draw_folder(f: &mut Frame, app: &mut App, area: Rect, prompt: &FolderPrompt) 
     let covered = app.error_message.is_some();
     draw_input(f, &mut app.areas, input, &prompt.text, prompt.cursor, covered, Target::FolderText);
     if let Some(why) = &prompt.error {
-        f.render_widget(Paragraph::new(why.as_str()).style(Style::default().fg(Color::Red)), error);
+        f.render_widget(Paragraph::new(why.as_str()).style(Style::default().fg(theme.error)), error);
     }
-    draw_buttons(f, &mut app.areas, buttons, &[("[Enter] Download", KeyCode::Enter), ("[Esc] Cancel", KeyCode::Esc)]);
+    draw_buttons(f, theme, &mut app.areas, buttons, &[("[Enter] Download", KeyCode::Enter), ("[Esc] Cancel", KeyCode::Esc)]);
 }
 
 /// Cut into lines here, so that the number of lines to scroll through is known
 fn info_lines(
+    theme: Theme,
     info: &InfoPane,
     details: Option<&ComicDetails>,
     vine: Option<&VineState>,
@@ -1005,21 +1002,21 @@ fn info_lines(
     let mut push = |text: &str, style: Style| {
         lines.extend(wrap(text, width).into_iter().map(|line| Line::styled(line, style)));
     };
-    let plain = Style::default().fg(Color::White);
-    let dim = Style::default().fg(Color::DarkGray);
-    let head = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let plain = theme.text();
+    let dim = Style::default().fg(theme.fg_muted);
+    let head = Style::default().fg(theme.heading).add_modifier(Modifier::BOLD);
 
     let title = details.map_or(&info.comic.title, |d| &d.title);
     push(title, plain.add_modifier(Modifier::BOLD));
     let Some(details) = details else {
         match &info.error {
-            Some(error) => push(&format!("Cannot load details: {error}"), Style::default().fg(Color::Red)),
-            None => push("⏳ Loading details...", Style::default().fg(Color::Yellow)),
+            Some(error) => push(&format!("Cannot load details: {error}"), Style::default().fg(theme.error)),
+            None => push("⏳ Loading details...", Style::default().fg(theme.warning)),
         }
         return lines;
     };
     if let Some(vine) = vine {
-        let note = Style::default().fg(Color::Yellow);
+        let note = Style::default().fg(theme.warning);
         if vine.loading {
             push("⏳ Asking ComicVine...", note);
         } else if let Some(why) = &vine.note {
@@ -1130,8 +1127,9 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Every mirror of the selected download, with its URL and what became of it
 fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
     let Some(task) = app.downloads.get(app.downloads_state.selected().unwrap_or(0)) else { return };
+    let theme = app.theme();
     let popup = centered_rect(100, 80, area);
-    let lines = mirror_lines(task, popup.width.max(1).into());
+    let lines = mirror_lines(theme, task, popup.width.max(1).into());
 
     let visible = popup.height.saturating_sub(2);
     *scroll = (*scroll).min((lines.len() as u16).saturating_sub(visible));
@@ -1140,8 +1138,8 @@ fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .title(format!("{MIRRORS_TITLE}[Esc] Close "))
-        .border_style(Style::default().fg(Color::Yellow))
-        .style(Style::default().bg(Color::Black));
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(theme.text());
     app.areas.targets.clear();
     app.areas.popup = popup;
     app.areas.popups.push(popup);
@@ -1156,13 +1154,14 @@ fn draw_mirrors(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
 /// The page of Page Peek, over everything else: what it is, then the image or
 /// why there is none
 fn draw_peek(f: &mut Frame, app: &mut App, area: Rect, peek: &mut Peek) {
+    let theme = app.theme();
     app.areas.targets.clear();
     app.areas.popup = area;
     app.areas.popups.push(area);
     let block = Block::bordered()
         .title(format!(" Page Peek: {} ", truncate_to_width(&peek.title, usize::from(area.width).saturating_sub(16))))
-        .border_style(Style::default().fg(Color::Yellow))
-        .style(Style::default().bg(Color::Black));
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(theme.text());
     let inside = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -1184,17 +1183,17 @@ fn draw_peek(f: &mut Frame, app: &mut App, area: Rect, peek: &mut Peek) {
         }
         facts += &format!(" · {} · {}", download::format_bytes(page.size), page.name);
     }
-    let lines = vec![Line::styled(format!("{file}{of}"), Style::default().fg(Color::White)), Line::from(facts)];
-    f.render_widget(Paragraph::new(lines).style(Style::default().fg(Color::Gray)), header);
+    let lines = vec![Line::styled(format!("{file}{of}"), theme.text()), Line::from(facts)];
+    f.render_widget(Paragraph::new(lines).style(Style::default().fg(theme.fg_muted)), header);
 
     let packed = peek.pages.get(peek.page).map_or(0, |p| p.compressed);
     let (message, color) = match shown {
-        _ if peek.error.is_some() => (peek.error.clone().unwrap_or_default(), Color::Red),
-        None => ("Loading...".to_string(), Color::DarkGray),
+        _ if peek.error.is_some() => (peek.error.clone().unwrap_or_default(), theme.error),
+        None => ("Loading...".to_string(), theme.fg_muted),
         Some(shown) => match (&shown.error, &mut shown.image) {
-            (Some(why), _) => (format!("This page cannot be shown: {why}"), Color::Red),
+            (Some(why), _) => (format!("This page cannot be shown: {why}"), theme.error),
             // An error popup would leave holes in the image
-            (None, Some(_)) if app.error_message.is_some() => (String::new(), Color::Gray),
+            (None, Some(_)) if app.error_message.is_some() => (String::new(), theme.fg),
             (None, Some(image)) => {
                 let size = image.size_for(peek::RESIZE, body);
                 // ratatui-image moves the cursor wrongly after a Kitty image one column wide
@@ -1202,14 +1201,14 @@ fn draw_peek(f: &mut Frame, app: &mut App, area: Rect, peek: &mut Peek) {
                     let [middle] = Layout::horizontal([Constraint::Length(size.width)]).flex(Flex::Center).areas(body);
                     image.render(Rect { height: size.height, ..middle }, f.buffer_mut());
                 }
-                (String::new(), Color::Gray)
+                (String::new(), theme.fg)
             }
             (None, None) => (
                 format!(
                     "The page decodes, but this terminal has no image protocol (Kitty, Sixel or iTerm2) to show it. {} in the archive.",
                     download::format_bytes(packed)
                 ),
-                Color::Yellow,
+                theme.warning,
             ),
         },
     };
@@ -1226,13 +1225,13 @@ fn draw_peek(f: &mut Frame, app: &mut App, area: Rect, peek: &mut Peek) {
     if many {
         buttons.extend([("[[] File ◀", KeyCode::Char('[')), ("[]] File ▶", KeyCode::Char(']'))]);
     }
-    draw_buttons(f, &mut app.areas, footer, &buttons);
+    draw_buttons(f, theme, &mut app.areas, footer, &buttons);
 }
 
 const MIRRORS_TITLE: &str = " Mirrors (↑↓ scroll) ";
 
 /// Cut into lines here, so that the number of lines to scroll through is known
-fn mirror_lines(task: &DownloadTask, width: usize) -> Vec<Line<'static>> {
+fn mirror_lines(theme: Theme, task: &DownloadTask, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut push = |text: &str, color: Color| {
         let chars: Vec<char> = text.chars().collect();
@@ -1240,32 +1239,32 @@ fn mirror_lines(task: &DownloadTask, width: usize) -> Vec<Line<'static>> {
             lines.push(Line::styled(part.iter().collect::<String>(), Style::default().fg(color)));
         }
     };
-    push(&task.title, Color::White);
-    push("Page:", Color::DarkGray);
-    push(&task.url, Color::White);
+    push(&task.title, theme.fg);
+    push("Page:", theme.fg_muted);
+    push(&task.url, theme.fg);
     if let Some(path) = &task.links_file {
-        push("Links saved to:", Color::Magenta);
-        push(&path.display().to_string(), Color::White);
+        push("Links saved to:", theme.accent_alt);
+        push(&path.display().to_string(), theme.fg);
     }
     if let Some(saved) = &task.saved {
-        push("Saved to:", Color::Green);
-        push(&saved.folder.display().to_string(), Color::White);
+        push("Saved to:", theme.success);
+        push(&saved.folder.display().to_string(), theme.fg);
     }
     if let (DownloadStatus::Failed, Some(error)) = (&task.status, &task.error) {
-        push(error, Color::Red);
+        push(error, theme.error);
     }
     for (mirror, state) in &task.mirrors {
         let (outcome, color) = match state {
-            MirrorState::Untried => ("not tried".to_string(), Color::DarkGray),
-            MirrorState::Trying if task.status == DownloadStatus::Downloading => ("downloading".to_string(), Color::Cyan),
-            MirrorState::Trying if task.status == DownloadStatus::Extracting => ("processing".to_string(), Color::Cyan),
-            MirrorState::Trying => ("stopped".to_string(), Color::Yellow),
-            MirrorState::Succeeded => ("succeeded".to_string(), Color::Green),
-            MirrorState::Failed(reason) => (format!("failed: {reason}"), Color::Red),
-            MirrorState::External => ("external, open in a browser".to_string(), Color::Magenta),
+            MirrorState::Untried => ("not tried".to_string(), theme.fg_muted),
+            MirrorState::Trying if task.status == DownloadStatus::Downloading => ("downloading".to_string(), theme.accent),
+            MirrorState::Trying if task.status == DownloadStatus::Extracting => ("processing".to_string(), theme.accent),
+            MirrorState::Trying => ("stopped".to_string(), theme.warning),
+            MirrorState::Succeeded => ("succeeded".to_string(), theme.success),
+            MirrorState::Failed(reason) => (format!("failed: {reason}"), theme.error),
+            MirrorState::External => ("external, open in a browser".to_string(), theme.accent_alt),
         };
         push(&format!("{} - {outcome}", mirror.label), color);
-        push(&mirror.url, Color::White);
+        push(&mirror.url, theme.fg);
     }
     lines
 }
@@ -1273,6 +1272,7 @@ fn mirror_lines(task: &DownloadTask, width: usize) -> Vec<Line<'static>> {
 /// The shortcuts of what is on screen, as buttons. Most important first:
 /// those that do not fit are left out.
 fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.theme();
     let esc = KeyCode::Esc;
     let buttons: Vec<(&str, KeyCode)> = match (&app.input_focus, app.active_tab) {
         (InputFocus::BrowseSearch, _) => vec![("[Enter] Search", KeyCode::Enter), ("[Esc] Cancel", esc)],
@@ -1327,13 +1327,14 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 | OptionItem::ParallelDownloads => {
                     buttons.extend([("[-] Less", KeyCode::Char('-')), ("[+] More", KeyCode::Char('+'))]);
                 }
+                OptionItem::Theme => buttons.extend([("[←] Previous", KeyCode::Left), ("[→] Next", KeyCode::Right)]),
                 _ => {}
             }
             buttons.extend([("[Esc] Browse", esc), ("[q] Quit", KeyCode::Char('q'))]);
             buttons
         }
     };
-    draw_buttons(f, &mut app.areas, area, &buttons);
+    draw_buttons(f, theme, &mut app.areas, area, &buttons);
 }
 
 type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
@@ -1408,6 +1409,7 @@ const HELP: [HelpGroup; 8] = [
             ("↑/k ↓/j", "Move up / down"),
             ("Space/Enter", "Toggle or edit the option"),
             ("d  +/-", "Change a filter or number"),
+            ("←/→", "Change the theme"),
             ("s", "Save as defaults"),
             ("r", "Reset to built-in defaults"),
             ("Enter/Esc", "Apply or cancel an edit"),
@@ -1428,6 +1430,7 @@ const HELP: [HelpGroup; 8] = [
 
 /// The shortcuts, those of the current tab first
 fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16) {
+    let theme = app.theme();
     let current = match app.active_tab {
         ActiveTab::Browse => 2,
         ActiveTab::Downloads => 3,
@@ -1438,11 +1441,11 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16)
     let mut lines = Vec::new();
     for index in order {
         let (name, keys) = HELP[index];
-        let (color, mark) = if index == current { (Color::Yellow, "▶ ") } else { (Color::Green, "  ") };
+        let (color, mark) = if index == current { (theme.border_focused, "▶ ") } else { (theme.heading, "  ") };
         lines.push(Line::styled(format!("{mark}{name}"), Style::default().fg(color).add_modifier(Modifier::BOLD)));
         for (key, what) in keys {
             lines.push(Line::from(vec![
-                Span::styled(format!("    {key:<14}"), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("    {key:<14}"), Style::default().fg(theme.accent)),
                 Span::raw(*what),
             ]));
         }
@@ -1457,37 +1460,35 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App, area: Rect, scroll: &mut u16)
     app.areas.popup = popup;
     app.areas.popups.push(popup);
 
-    let block = Block::bordered()
-        .title(" Help (↑↓ scroll) ")
-        .border_style(Style::default().fg(Color::Yellow))
-        .style(Style::default().bg(Color::Black));
+    let block =
+        Block::bordered().title(" Help (↑↓ scroll) ").border_style(Style::default().fg(theme.border_focused)).style(theme.text());
     let inside = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
     let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inside);
     *scroll = (*scroll).min((lines.len() as u16).saturating_sub(body.height));
     f.render_widget(Paragraph::new(lines).scroll((*scroll, 0)), body);
-    draw_buttons(f, &mut app.areas, footer, &[("[Esc / ?] Close", KeyCode::Esc)]);
+    draw_buttons(f, theme, &mut app.areas, footer, &[("[Esc / ?] Close", KeyCode::Esc)]);
 }
 
-fn draw_error_popup(f: &mut Frame, area: Rect, error: &str) -> Rect {
+fn draw_error_popup(f: &mut Frame, theme: Theme, area: Rect, error: &str) -> Rect {
     let popup_area = centered_rect(60, 40, area);
     f.render_widget(Clear, popup_area);
 
     let error_text = Paragraph::new(vec![
         Line::from(""),
-        Line::from(vec![Span::styled("  ⚠ Error", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))]),
+        Line::from(vec![Span::styled("  ⚠ Error", Style::default().fg(theme.error).add_modifier(Modifier::BOLD))]),
         Line::from(""),
         Line::from(format!("  {}", error)),
         Line::from(""),
-        Line::from(vec![Span::styled("  Press any key or click to dismiss", Style::default().fg(Color::DarkGray))]),
+        Line::from(vec![Span::styled("  Press any key or click to dismiss", Style::default().fg(theme.fg_muted))]),
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Error ")
-            .border_style(Style::default().fg(Color::Red))
-            .style(Style::default().bg(Color::Black)),
+            .border_style(Style::default().fg(theme.error))
+            .style(theme.text()),
     )
     .wrap(Wrap { trim: false });
 
@@ -1496,7 +1497,7 @@ fn draw_error_popup(f: &mut Frame, area: Rect, error: &str) -> Rect {
 }
 
 /// Draw a row of buttons that act like keys. One that does not fit is left out.
-fn draw_buttons(f: &mut Frame, areas: &mut LayoutAreas, mut area: Rect, buttons: &[(&str, KeyCode)]) {
+fn draw_buttons(f: &mut Frame, theme: Theme, areas: &mut LayoutAreas, mut area: Rect, buttons: &[(&str, KeyCode)]) {
     for &(label, key) in buttons {
         let width = label.width() as u16 + 2;
         if width > area.width {
@@ -1504,8 +1505,7 @@ fn draw_buttons(f: &mut Frame, areas: &mut LayoutAreas, mut area: Rect, buttons:
         }
         let button = take_left(&mut area, width);
         take_left(&mut area, 1);
-        let style = Style::default().fg(Color::White).bg(Color::DarkGray);
-        f.render_widget(Paragraph::new(format!(" {label} ")).style(style), button);
+        f.render_widget(Paragraph::new(format!(" {label} ")).style(theme.highlight()), button);
         areas.add(button, Target::Key(key));
     }
 }
@@ -1797,6 +1797,8 @@ mod tests {
             (0..3).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
         // Cursor and selected, selected only, neither
         app.selected_indices = vec![0, 1];
+        app.config.theme = "nord".into();
+        let theme = app.theme();
         let draw_at = |app: &mut App| {
             let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
             terminal.draw(|f| draw(f, app)).unwrap();
@@ -1809,11 +1811,11 @@ mod tests {
         let row = |y: u16| (area.x..area.right()).map(|x| shown[(x, area.y + y)].symbol()).collect::<String>();
         assert!(row(0).starts_with("▶[✓]") && row(1).starts_with(" [✓]") && row(2).starts_with(" [ ]"));
         let cell = |x: u16, y: u16| &shown[(area.x + x, area.y + y)];
-        assert_eq!((cell(2, 0).bg, cell(2, 1).bg), (PICK, PICK));
+        assert_eq!((cell(2, 0).fg, cell(2, 1).fg), (theme.success, theme.success));
         // The whole row is tinted
-        assert_eq!((cell(60, 0).bg, cell(60, 1).bg, cell(60, 2).bg), (PICK_TINT, PICK_TINT, Color::Reset));
+        assert_eq!((cell(60, 0).bg, cell(60, 1).bg, cell(60, 2).bg), (theme.highlight_bg, theme.highlight_bg, Color::Reset));
         let title = |y| cell(9, y).fg;
-        assert_eq!((title(0), title(1)), (Color::White, Color::LightGreen));
+        assert_eq!((title(0), title(1), title(2)), (theme.highlight_fg, theme.highlight_fg, theme.fg));
 
         for view in [ViewMode::Grid, ViewMode::Scroll] {
             app.view_choice = Some(view);
@@ -1824,9 +1826,9 @@ mod tests {
                 let cell = &shown[(card.x, card.y)];
                 (cell.symbol().to_string(), cell.fg)
             };
-            assert_eq!(corner(&app, 0), ("╔".into(), Color::Yellow));
-            assert_eq!(corner(&app, 1), ("╔".into(), PICK));
-            assert_eq!(corner(&app, 2), ("┌".into(), Color::DarkGray));
+            assert_eq!(corner(&app, 0), ("╔".into(), theme.border_focused));
+            assert_eq!(corner(&app, 1), ("╔".into(), theme.success));
+            assert_eq!(corner(&app, 2), ("┌".into(), theme.border));
             let text: String = shown.content().iter().map(|c| c.symbol()).collect();
             assert_eq!(text.matches("✓ SELECTED").count(), 2);
 
@@ -1834,7 +1836,7 @@ mod tests {
             app.results_state.select(Some(2));
             let shown = draw_at(&mut app);
             let (card, _) = app.areas.targets.iter().find(|(_, t)| *t == Target::Result(2)).unwrap();
-            assert_eq!((shown[(card.x, card.y)].symbol(), shown[(card.x, card.y)].fg), ("┌", Color::Yellow));
+            assert_eq!((shown[(card.x, card.y)].symbol(), shown[(card.x, card.y)].fg), ("┌", theme.border_focused));
         }
 
         for width in [40, 120] {
@@ -1842,6 +1844,51 @@ mod tests {
         }
         app.selected_indices.clear();
         assert!(!screen(&mut app, 120).contains("selected"));
+    }
+
+    /// Whatever is behind the terminal shows through the screen and the popups
+    #[test]
+    fn no_theme_paints_the_background() {
+        let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
+        let comic = ComicResult { title: "T".into(), page_url: "u".into(), thumbnail_url: None };
+        app.comics = vec![comic.clone(); 3];
+        app.selected_indices = vec![1];
+        let mut task = DownloadTask::new(1, "T".into(), "u".into());
+        task.status = DownloadStatus::Failed;
+        app.downloads = vec![task];
+        let info = || InfoPane { comic: comic.clone(), scroll: 0, error: Some("e".into()) };
+        let popups: [&dyn Fn() -> Option<Modal>; 4] =
+            [&|| None, &|| Some(Modal::Help { scroll: 0 }), &|| Some(Modal::Mirrors { scroll: 0 }), &|| {
+                Some(Modal::Info(info()))
+            }];
+        for name in config::THEMES {
+            app.config.theme = name.into();
+            let theme = app.theme();
+            for (tab, view) in [
+                (ActiveTab::Browse, ViewMode::List),
+                (ActiveTab::Browse, ViewMode::Grid),
+                (ActiveTab::Downloads, ViewMode::List),
+                (ActiveTab::Options, ViewMode::List),
+            ] {
+                app.active_tab = tab;
+                app.view_choice = Some(view);
+                for (popup, error) in popups.iter().map(|p| (p, None)).chain([(&popups[0], Some("e".to_string()))]) {
+                    app.active_modal = popup();
+                    app.error_message = error;
+                    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+                    terminal.draw(|f| draw(f, &mut app)).unwrap();
+                    let shown = terminal.backend().buffer();
+                    let raised = |bg: Color| bg != Color::Reset;
+                    assert!(shown.content().iter().all(|c| !raised(c.bg) || c.bg == theme.highlight_bg), "{name}");
+                    // Highlights are single rows and labels, never an area
+                    let share = shown.content().iter().filter(|c| raised(c.bg)).count();
+                    assert!(share < shown.content().len() / 8, "{name}: {share}");
+                    for popup in &app.areas.popups {
+                        assert_eq!(shown[(popup.right() - 2, popup.y + 1)].bg, Color::Reset, "{name}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

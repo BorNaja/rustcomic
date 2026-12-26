@@ -63,6 +63,7 @@ type Key = (String, bool);
 pub struct Covers {
     /// Knows the terminal's graphics protocol and font size
     pub picker: Picker,
+    pub placeholder_color: Color,
     client: Client,
     /// The cache on disk and its size cap in bytes; None keeps covers in memory only
     pub disk: Option<(DiskCache, u64)>,
@@ -79,6 +80,7 @@ impl Covers {
         let (sender, finished) = mpsc::unbounded_channel();
         Self {
             picker: Picker::halfblocks(),
+            placeholder_color: Color::Reset,
             client,
             disk: None,
             cache: HashMap::new(),
@@ -140,8 +142,9 @@ impl Covers {
         }
         // Drawn whole apart from the screen, then copied cell by cell
         let mut whole = Buffer::empty(place.area);
+        let color = self.placeholder_color;
         let placeholder = |text: &str, screen: &mut Buffer, mut whole: Buffer| {
-            draw_placeholder(&mut whole, place.clip, text);
+            draw_placeholder(&mut whole, place.clip, text, color);
             copy(&whole, screen, &shown);
         };
         let Some(url) = &place.url else {
@@ -332,9 +335,9 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(image)
 }
 
-fn draw_placeholder(buffer: &mut Buffer, area: Rect, text: &str) {
+fn draw_placeholder(buffer: &mut Buffer, area: Rect, text: &str, color: Color) {
     let [middle] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(area);
-    let text = Paragraph::new(text).centered().style(Style::default().fg(Color::DarkGray));
+    let text = Paragraph::new(text).centered().style(Style::default().fg(color));
     text.render(middle, buffer);
 }
 

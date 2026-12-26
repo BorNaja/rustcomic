@@ -23,6 +23,7 @@ mod peek;
 mod postprocess;
 mod rsync;
 mod scraper;
+mod theme;
 mod ui;
 
 use anyhow::Result;

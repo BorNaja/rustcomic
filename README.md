@@ -205,6 +205,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Grid results | 12 | Results per grid page, and per batch added by Scroll (6 to 96, `+`/`-`) |
 | List results | 24 | Results per list page (6 to 96, `+`/`-`) |
 | Max grid columns | 8 | The most columns the grid gets (1 to 16, `+`/`-`) |
+| Theme | terminal | Colors, see [Themes](#themes); `theme` in `config.toml` |
 | Rsync: Destination | empty | `host:path` or a directory that downloads are pushed to; empty is off. See [Rsync](#rsync) |
 | Sync after download | off | Sync each download as it completes |
 | Delete local after sync | off | Pass `--remove-source-files`, and remove emptied folders |
@@ -221,6 +222,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | `←`, `→`, `Home`, `End`, `Backspace`, click | Move and delete while editing |
 | Readline shortcuts | See [Keyboard navigation](#keyboard-navigation) |
 | `Enter` / `Esc` | Apply or cancel the edit. A click elsewhere applies it, if it is valid |
+| `←`, `→` on Theme | Previous / next theme, shown at once |
 | `s` | Save the current settings as defaults |
 | `r` | Restore the built-in defaults; the file changes only on the next save |
 | `Esc` | Back to Browse |
@@ -238,6 +240,20 @@ Settings are saved to `$XDG_CONFIG_HOME/rustcomic/config.toml`, or `~/.config/ru
 3. Built-in defaults
 
 A broken file is reported and ignored. Saving over it keeps a copy as `config.toml.bak`.
+
+### Themes
+
+`theme = "nord"` in `config.toml`, or **Theme** in Options:
+
+| Theme | Colors |
+|-------|--------|
+| `terminal` | The 16 colors of your terminal (default) |
+| `catppuccin`, `gruvbox`, `tokyo-night`, `nord`, `rose-pine`, `dracula` | The dark variants of those palettes |
+| `silver-age` | Crimson, gold and cream |
+| `halftone` | Grays and one red |
+| `newsprint` | Dark ink, for light terminals |
+
+None paints a background, so a see-through terminal stays so. All but `terminal` need a terminal with 24-bit color. An unknown name counts as `terminal`.
 
 ### Series folders
 
@@ -437,6 +453,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 | Options | `↑`/`k` `↓`/`j` | Move |
 | | `Space` / `Enter` | Toggle or edit |
 | | `d`, `+`/`-` | Change a search filter |
+| | `←` `→` | Change the theme |
 | | `s` / `r` | Save / reset the settings |
 
 ## Architecture

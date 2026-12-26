@@ -16,6 +16,7 @@ use crate::ownership::{Ledger, Library, Owned};
 use crate::peek::{self, Peek};
 use crate::rsync::{self, SyncState};
 use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
+use crate::theme::Theme;
 use crate::ui;
 use crate::Args;
 use anyhow::Result;
@@ -217,6 +218,7 @@ pub enum OptionItem {
     GridResults,
     ListResults,
     MaxColumns,
+    Theme,
     ComicVine,
     ComicVineKey,
     EmbedComicInfo,
@@ -233,7 +235,7 @@ pub enum OptionItem {
 
 impl OptionItem {
     /// In the order shown: the search filters, downloads and organization, then display, experiments, Komga, rsync and notifications
-    pub const ALL: [OptionItem; 34] = [
+    pub const ALL: [OptionItem; 35] = [
         Self::Date,
         Self::Min,
         Self::Max,
@@ -256,6 +258,7 @@ impl OptionItem {
         Self::GridResults,
         Self::ListResults,
         Self::MaxColumns,
+        Self::Theme,
         Self::ComicVine,
         Self::ComicVineKey,
         Self::EmbedComicInfo,
@@ -1056,6 +1059,7 @@ impl App {
                 self.options_cursor = (self.options_cursor + 1).min(OptionItem::ALL.len() - 1);
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.activate_option(),
+            KeyCode::Left | KeyCode::Right if item == OptionItem::Theme => self.config.cycle_theme(code == KeyCode::Right),
             KeyCode::Char('s') => self.save_defaults(),
             KeyCode::Char('r') => {
                 self.config = AppConfig::default();
@@ -1106,6 +1110,8 @@ impl App {
         if let Some((count, steps)) = item.count(&mut self.config) {
             // Up a step, and round to the lowest after the highest
             count.set(if count.get() >= steps.max { steps.min } else { steps.next(count.get(), true) });
+        } else if item == OptionItem::Theme {
+            self.config.cycle_theme(true);
         } else if item == OptionItem::NotifyMode {
             self.config.notify_mode = match self.config.notify_mode {
                 NotifyMode::QueueComplete => NotifyMode::PerDownload,
@@ -1185,6 +1191,11 @@ impl App {
             self.refresh_komga();
         }
         true
+    }
+
+    /// The colors of the chosen preset, saved or not
+    pub fn theme(&self) -> Theme {
+        Theme::named(&self.config.theme)
     }
 
     /// Whether the settings differ from the saved ones
@@ -2986,6 +2997,54 @@ mod tests {
             assert_eq!((flag(&mut a, item), a.options_cursor), (!start, index_of(item)), "{item:?}");
             assert!(a.unsaved() && a.editing().is_none());
         }
+    }
+
+    #[test]
+    fn a_theme_shows_at_once_and_is_kept_by_saving() {
+        let dir = crate::download::tests::temp_dir();
+        let path = dir.join("config.toml");
+        let open = || {
+            let mut a = App::new(Args::parse_from(["x"]), Some(path.clone())).unwrap();
+            a.active_tab = ActiveTab::Options;
+            a.options_cursor = index_of(OptionItem::Theme);
+            a
+        };
+        let border = |a: &mut App| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 60)).unwrap();
+            terminal.draw(|f| ui::draw(f, a)).unwrap();
+            let at = a.areas.viewport;
+            terminal.backend().buffer()[(at.x, at.y)].fg
+        };
+        let mut a = open();
+        assert_eq!(border(&mut a), Theme::named("terminal").heading);
+        for (key, theme) in [
+            (KeyCode::Left, "newsprint"),
+            (KeyCode::Right, "terminal"),
+            (KeyCode::Right, "catppuccin"),
+            (KeyCode::Char(' '), "gruvbox"),
+            (KeyCode::Enter, "tokyo-night"),
+        ] {
+            keys(&mut a, &[key]);
+            assert_eq!(border(&mut a), Theme::named(theme).heading);
+            assert_eq!(a.config.theme, theme);
+        }
+        click(&mut a, Target::Option(index_of(OptionItem::Theme)));
+        assert_eq!(a.config.theme, "nord");
+
+        // Like any option it lasts for the session, and in the file only once saved
+        keys(&mut a, &[KeyCode::Esc]);
+        assert!(a.unsaved() && a.config.theme == "nord" && !path.exists());
+        assert_eq!(open().config.theme, "terminal");
+        a.active_tab = ActiveTab::Options;
+        keys(&mut a, &[KeyCode::Char('s'), KeyCode::Char('r')]);
+        assert_eq!(a.config.theme, "terminal");
+        assert_eq!(open().config.theme, "nord");
+
+        // The arrows are for the theme only
+        a.options_cursor = 0;
+        keys(&mut a, &[KeyCode::Right]);
+        assert_eq!(a.config, AppConfig::default());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
