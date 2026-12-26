@@ -1,6 +1,7 @@
 mod app;
 mod archive;
 mod cbz;
+mod cli;
 mod comicinfo;
 mod comicvine;
 mod config;
@@ -38,8 +39,12 @@ use std::io::stdout;
 
 /// A TUI-based CLI tool to search for and download comics from getcomics.org
 #[derive(Parser, Debug, Clone)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 pub struct Args {
+    /// Without one, the terminal UI opens
+    #[command(subcommand)]
+    pub command: Option<cli::Command>,
+
     /// Search query for comics
     #[arg(short, long)]
     pub query: Option<String>,
@@ -63,7 +68,10 @@ pub struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(command) = args.command.take() {
+        return cli::run(command).await;
+    }
 
     let mut app = App::new(args, config::path())?;
     if let Some(path) = history::path() {

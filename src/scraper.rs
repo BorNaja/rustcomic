@@ -3,6 +3,7 @@ use regex::Regex;
 use reqwest::{Client, StatusCode, Url};
 // Use ::scraper to reference the external crate (not our local module)
 use ::scraper::{ElementRef, Html, Selector};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -12,9 +13,13 @@ const BASE_URL: &str = "https://getcomics.org";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A comic result from the search
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ComicResult {
     pub title: String,
+    /// As the listing gives them; not every post does
+    pub year: Option<String>,
+    pub size: Option<String>,
+    #[serde(rename = "url")]
     pub page_url: String,
     pub thumbnail_url: Option<String>,
 }
@@ -332,8 +337,12 @@ fn parse_search_page(body: &str) -> Option<Vec<ComicResult>> {
             let title_el = article.select(&post_title_sel).next().or_else(|| article.select(&h1_sel).next())?;
             let href = title_el.select(&a_sel).next()?.value().attr("href")?;
             any_post = true;
+            let text = article.text().collect::<Vec<_>>().join(" ");
+            let field = |regex: &Regex| regex.captures(&text).map(|c| c[1].to_string());
             is_comic(article, href).then(|| ComicResult {
                 title: title_el.text().collect::<String>().trim().to_string(),
+                year: field(&YEAR),
+                size: field(&SIZE),
                 page_url: href.to_string(),
                 thumbnail_url: find_thumbnail(article),
             })
@@ -553,7 +562,12 @@ mod tests {
 
     #[tokio::test]
     async fn gathers_pages_until_enough() {
-        let comic = |id: u32| ComicResult { title: id.to_string(), page_url: id.to_string(), thumbnail_url: None };
+        let comic = |id: u32| ComicResult {
+            title: id.to_string(),
+            page_url: id.to_string(),
+            thumbnail_url: None,
+            ..ComicResult::default()
+        };
         // Three pages of five, each repeating the last of the one before
         let fetch = |page: u32| async move { Ok((page <= 3).then(|| (page * 4 - 4..=page * 4).map(comic).collect())) };
         let batch = gather(1, 7, HashSet::new(), |_| true, fetch).await.unwrap();
@@ -617,6 +631,7 @@ mod tests {
             title: title.into(),
             page_url: url.into(),
             thumbnail_url: cover.map(String::from),
+            ..ComicResult::default()
         });
         assert_eq!(results.unwrap(), expected);
     }
@@ -632,6 +647,18 @@ mod tests {
 
     fn kept(page: &str) -> Vec<String> {
         parse_search_page(page).expect("a page with posts").into_iter().map(|c| c.title).collect()
+    }
+
+    #[test]
+    fn reads_the_year_and_size_of_a_card() {
+        let of = |excerpt: &str| {
+            let comic = parse_search_page(&card("", "/dc/x/", "X", excerpt)).unwrap().remove(0);
+            (comic.year, comic.size)
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(of("<strong>Year :</strong> 2026 | <strong>Size :</strong> 70 MB"), (some("2026"), some("70 MB")));
+        assert_eq!(of("Year : 1995-1996 | Size : - MB"), (some("1995-1996"), None));
+        assert_eq!(of("A story"), (None, None));
     }
 
     /// Markup copied from the site

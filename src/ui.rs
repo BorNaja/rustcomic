@@ -1674,8 +1674,14 @@ mod tests {
     fn help_hides_only_the_covers_under_it() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.view_choice = Some(ViewMode::Grid);
-        app.comics =
-            (0..30).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
+        app.comics = (0..30)
+            .map(|i| ComicResult {
+                title: format!("T{i}"),
+                page_url: String::new(),
+                thumbnail_url: None,
+                ..ComicResult::default()
+            })
+            .collect();
         let covers = |app: &mut App| screen_of(app, 200, 40).matches("[No Cover]").count();
         let all = covers(&mut app);
         app.active_modal = Some(Modal::Help { scroll: 0 });
@@ -1686,7 +1692,8 @@ mod tests {
     #[test]
     fn everything_fits_80x24() {
         let mut app = App::new(crate::Args::parse_from(["x", "-q", "saga"]), None).unwrap();
-        app.comics = vec![ComicResult { title: "Saga".into(), page_url: String::new(), thumbnail_url: None }];
+        app.comics =
+            vec![ComicResult { title: "Saga".into(), page_url: String::new(), thumbnail_url: None, ..ComicResult::default() }];
         // The overflow row and its covers stay above the footer
         app.comics = vec![app.comics[0].clone(); 30];
         let rows = |app: &mut App| {
@@ -1715,8 +1722,14 @@ mod tests {
     fn the_next_row_fills_the_room_left_over() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.view_choice = Some(ViewMode::Scroll);
-        app.comics =
-            (0..30).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
+        app.comics = (0..30)
+            .map(|i| ComicResult {
+                title: format!("T{i}"),
+                page_url: String::new(),
+                thumbnail_url: None,
+                ..ComicResult::default()
+            })
+            .collect();
         // At 80 columns a card is 26 by 22
         for (height, shown) in [(24, 3), (29, 6), (40, 6), (51, 9)] {
             screen_of(&mut app, 80, height);
@@ -1742,7 +1755,7 @@ mod tests {
     fn info_cover_keeps_clear_of_the_buttons() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.view_choice = Some(ViewMode::Grid);
-        let comic = ComicResult { title: "Saga".into(), page_url: "u".into(), thumbnail_url: None };
+        let comic = ComicResult { title: "Saga".into(), page_url: "u".into(), thumbnail_url: None, ..ComicResult::default() };
         app.comics = vec![comic.clone(); 12];
         let cover = Some("http://127.0.0.1:1/cover".to_string());
         app.details.insert("u".into(), ComicDetails { title: "Saga".into(), cover_url: cover, ..ComicDetails::default() });
@@ -1793,8 +1806,14 @@ mod tests {
     #[test]
     fn selected_results_stand_out_in_every_view() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
-        app.comics =
-            (0..3).map(|i| ComicResult { title: format!("T{i}"), page_url: String::new(), thumbnail_url: None }).collect();
+        app.comics = (0..3)
+            .map(|i| ComicResult {
+                title: format!("T{i}"),
+                page_url: String::new(),
+                thumbnail_url: None,
+                ..ComicResult::default()
+            })
+            .collect();
         // Cursor and selected, selected only, neither
         app.selected_indices = vec![0, 1];
         app.config.theme = "nord".into();
@@ -1850,7 +1869,7 @@ mod tests {
     #[test]
     fn no_theme_paints_the_background() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
-        let comic = ComicResult { title: "T".into(), page_url: "u".into(), thumbnail_url: None };
+        let comic = ComicResult { title: "T".into(), page_url: "u".into(), thumbnail_url: None, ..ComicResult::default() };
         app.comics = vec![comic.clone(); 3];
         app.selected_indices = vec![1];
         let mut task = DownloadTask::new(1, "T".into(), "u".into());
@@ -1896,7 +1915,10 @@ mod tests {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
         app.comics = (0..30)
             .map(|i| ComicResult {
-                title: format!("T{i} – Long – Title – Here"), page_url: String::new(), thumbnail_url: None
+                title: format!("T{i} – Long – Title – Here"),
+                page_url: String::new(),
+                thumbnail_url: None,
+                ..ComicResult::default()
             })
             .collect();
         for view in [ViewMode::List, ViewMode::Grid, ViewMode::Scroll] {

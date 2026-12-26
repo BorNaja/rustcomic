@@ -1943,7 +1943,10 @@ mod tests {
     }
 
     fn comics(titles: &[&str]) -> Vec<ComicResult> {
-        titles.iter().map(|t| ComicResult { title: t.to_string(), page_url: String::new(), thumbnail_url: None }).collect()
+        titles
+            .iter()
+            .map(|t| ComicResult { title: t.to_string(), page_url: String::new(), thumbnail_url: None, ..ComicResult::default() })
+            .collect()
     }
 
     /// Draw the app in a terminal of this size, as the event loop does before each event
@@ -2030,7 +2033,9 @@ mod tests {
 
     /// Comics named by their place in the feed
     fn numbered(count: usize) -> Vec<ComicResult> {
-        (0..count).map(|i| ComicResult { title: i.to_string(), page_url: i.to_string(), thumbnail_url: None }).collect()
+        (0..count)
+            .map(|i| ComicResult { title: i.to_string(), page_url: i.to_string(), thumbnail_url: None, ..ComicResult::default() })
+            .collect()
     }
 
     fn shown(a: &App) -> (&str, usize) {
@@ -3203,7 +3208,12 @@ mod tests {
         let mut app = App::new(Args::parse_from(["x"]), None).unwrap();
         app.config.komga_url = Some(url);
         app.config.komga_api_key = Some("secretkey1234".into());
-        let comic = |title: &str, url: &str| ComicResult { title: title.into(), page_url: url.into(), thumbnail_url: None };
+        let comic = |title: &str, url: &str| ComicResult {
+            title: title.into(),
+            page_url: url.into(),
+            thumbnail_url: None,
+            ..ComicResult::default()
+        };
         app.comics = vec![comic("Saga #60 (2022)", "a"), comic("Venom #1 (2018)", "b"), comic("Nova #1 (2020)", "c")];
         app.ledger = Ledger::new(&[crate::history::Entry {
             url: "b".into(),

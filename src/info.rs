@@ -324,7 +324,12 @@ mod tests {
         app.vine = vine;
         app.config.comicvine_enabled = true;
         app.config.comicvine_api_key = "secretkey1234".into();
-        let comic = ComicResult { title: "Saga #3 (2012)".into(), page_url: "http://127.0.0.1:1/".into(), thumbnail_url: None };
+        let comic = ComicResult {
+            title: "Saga #3 (2012)".into(),
+            page_url: "http://127.0.0.1:1/".into(),
+            thumbnail_url: None,
+            ..ComicResult::default()
+        };
         // Browsing asks ComicVine nothing
         app.show_page(fresh(), Ok(Batch { comics: vec![comic], next: 2, end: true }));
         screen(&mut app, 100, 30);
@@ -378,7 +383,12 @@ mod tests {
         app.config.comicvine_enabled = true;
         app.config.comicvine_api_key = "secretkey1234".into();
         app.config.output_dir = "~/C".into();
-        let comic = ComicResult { title: "Saga #3 (2012)".into(), page_url: String::new(), thumbnail_url: None };
+        let comic = ComicResult {
+            title: "Saga #3 (2012)".into(),
+            page_url: String::new(),
+            thumbnail_url: None,
+            ..ComicResult::default()
+        };
         app.open_folder(vec![comic], None);
         let answer = app.messages.recv().await.unwrap();
         app.handle_message(answer);
@@ -388,7 +398,12 @@ mod tests {
     #[tokio::test]
     async fn pane_loads_scrolls_and_closes() {
         let mut app = App::new(crate::Args::parse_from(["x"]), None).unwrap();
-        let comic = ComicResult { title: "Venom".into(), page_url: "http://127.0.0.1:1/".into(), thumbnail_url: None };
+        let comic = ComicResult {
+            title: "Venom".into(),
+            page_url: "http://127.0.0.1:1/".into(),
+            thumbnail_url: None,
+            ..ComicResult::default()
+        };
         app.show_page(fresh(), Ok(Batch { comics: vec![comic], next: 2, end: true }));
         app.handle_key(KeyEvent::from(KeyCode::Char('i')));
         assert!(screen(&mut app, 100, 30).contains("Loading details..."));
