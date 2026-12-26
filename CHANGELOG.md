@@ -14,6 +14,10 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 - Weekly releases, such as `2026.12.23 Weekly Pack` and `2020.03.25 DC Week+`, no longer show among the comics, in feeds and in searches. They are told by the date in their address, never by their title
 - Popups no longer have a black background, so a see-through terminal shows through them too
 
+### Fixed
+
+- A blank staging directory shows as `(default)` in Options, not as `(system temp)`, which it no longer is
+
 ## [0.5.2] - 2026-12-26
 
 ### Changed

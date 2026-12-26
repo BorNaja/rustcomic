@@ -198,10 +198,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_or_failing_notifier_is_only_reported() {
         assert!(!run(Command::new("/nonexistent/notify-send")).await);
-        #[cfg(unix)]
-        {
-            assert!(!run(Command::new("false")).await);
-            assert!(run(Command::new("true")).await);
-        }
+        assert!(!run(Command::new("false")).await);
+        assert!(run(Command::new("true")).await);
     }
 }

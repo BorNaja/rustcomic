@@ -94,7 +94,7 @@ impl App {
         tokio::spawn(async move {
             let result = scraper::get_details(&client, &url).await;
             // Fails only when the app is quitting
-            let _ = sender.send(crate::app::Message::Details { url, result });
+            let _ = sender.send(Message::Details { url, result });
         });
     }
 

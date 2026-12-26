@@ -582,7 +582,6 @@ impl Staging {
         std::fs::create_dir_all(root)?;
         let mut builder = std::fs::DirBuilder::new();
         // The temp directory is shared with other users
-        #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);

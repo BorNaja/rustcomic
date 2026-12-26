@@ -321,7 +321,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // The file may hold an API key, so only its owner may read it
     let mut options = File::options();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     // A leftover of a killed run would keep its own permissions
     let _ = fs::remove_file(&temp);

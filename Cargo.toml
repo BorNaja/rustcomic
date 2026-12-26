@@ -17,7 +17,6 @@ tokio = { version = "1", features = ["full"] }
 # HTTP client. rustls, so that static musl builds need no OpenSSL; the
 # certificates are still those the system trusts
 reqwest = { version = "0.12", default-features = false, features = [
-    "charset",
     "http2",
     "rustls-tls-native-roots",
     "stream",
@@ -25,7 +24,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 
 # HTML parsing (CSS selectors, like BeautifulSoup)
-scraper = "0.22"
+scraper = { version = "0.22", default-features = false }
 
 # CLI argument parsing
 clap = { version = "4", features = ["derive"] }
@@ -43,7 +42,7 @@ futures-util = "0.3"
 anyhow = "1"
 
 # Regex for filename sanitization
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 # Unpacking zip packs
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

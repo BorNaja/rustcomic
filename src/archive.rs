@@ -824,7 +824,6 @@ pub mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_packed() {
         use std::os::unix::fs::symlink;

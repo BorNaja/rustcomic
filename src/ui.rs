@@ -374,7 +374,7 @@ fn option_line(app: &mut App, item: OptionItem, cursor: bool) -> Line<'static> {
                 match item {
                     OptionItem::RsyncDestination => "(off)",
                     OptionItem::RsyncExtraArgs => "(none)",
-                    _ => "(system temp)",
+                    _ => "(default)",
                 },
                 dim,
             ),
