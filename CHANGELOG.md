@@ -2,6 +2,25 @@
 
 Notes for releases before 0.4.0 are on the [releases page](https://github.com/BorNaja/RustComic/releases).
 
+## [0.6.1] - 2026-12-27
+
+### Changed
+
+- The README is now a short front page. Its details moved to `USAGE.md`, `CONFIGURATION.md` and `ARCHITECTURE.md`, and the install steps to `INSTALL.md`
+- The release archives hold these guides and the changelog too, not only the README
+- `Cargo.toml` states that Rust 1.91 or newer is needed, so an older one says so instead of failing with a compile error
+
+### Fixed
+
+- A connection that breaks in the middle of a file no longer throws away what was downloaded: the next mirror goes on from there, if it supports that and its file has the same size
+- Quitting while a download shows as `Processing...` keeps the downloaded file, so the next start only has to process it again
+- A partial file that is already whole is no longer downloaded again when the server answers that nothing is left to send (HTTP 416)
+- An empty answer from ComicVine is no longer kept for 14 days, so a new series is found soon after it is added there
+- An rsync destination with an IPv6 address, such as `user@[fe80::1]:/comics`, is no longer taken for an rsync daemon, so SSH fails instead of asking for a password over the screen
+- The empty Browse screen names the keys `1-5` for the feeds, not `1-6`
+
+[Full diff](https://github.com/BorNaja/RustComic/compare/v0.6.0...v0.6.1)
+
 ## [0.6.0] - 2026-12-27
 
 ### Added
