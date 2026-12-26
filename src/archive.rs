@@ -1,7 +1,7 @@
 //! Puts a finished download in a folder of its own, unpacking zip packs, naming
 //! comics by what they hold and repacking `.cbr` files as asked.
 
-use crate::cbz::is_junk;
+use crate::cbz::{is_image, is_junk};
 use crate::config;
 use crate::container;
 use crate::naming::{self, has_extension};
@@ -18,7 +18,6 @@ use zip::{result::ZipError, write::SimpleFileOptions, CompressionMethod, ZipArch
 
 /// Most bytes a zip may unpack to
 const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
-const PAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 /// Files that comic books carry beside their pages
 const METADATA_EXTENSIONS: [&str; 4] = ["xml", "nfo", "txt", "sfv"];
 /// Files in a pack whose names get cleaned
@@ -381,8 +380,8 @@ fn unpack(
     }
 
     // Pages and no comics inside: this is a comic book under the wrong extension
-    if entries.iter().any(|(_, p)| has_extension(p, &PAGE_EXTENSIONS))
-        && entries.iter().all(|(_, p)| has_extension(p, &PAGE_EXTENSIONS) || has_extension(p, &METADATA_EXTENSIONS))
+    if entries.iter().any(|(_, p)| is_image(p))
+        && entries.iter().all(|(_, p)| is_image(p) || has_extension(p, &METADATA_EXTENSIONS))
     {
         drop(archive);
         return move_into(file, folder, format!("{stem}.cbz").as_ref());
@@ -712,6 +711,17 @@ pub mod tests {
         assert_eq!(put(&file, "Book", RULES, || false).unwrap().extracted, None);
         assert_eq!(files_in(&dir), [("Book/Book.cbz".to_string(), zip)]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn page_zip_may_hold_any_kind_of_image() {
+        for page in ["02.gif", "02.avif", "02.TIF", "02.jxl", "02.bmp"] {
+            let (root, dir) = folders();
+            let file = download(&dir, "Book.zip", &zip_of(&[("01.jpg", b"a"), (page, b"b")]));
+            put(&file, "Book", RULES, || false).unwrap();
+            assert_eq!(names(&dir), ["Book/Book.cbz"], "{page}");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

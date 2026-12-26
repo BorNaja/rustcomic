@@ -164,7 +164,7 @@ fn jpeg_is_complete(data: &[u8]) -> bool {
     }
 }
 
-pub fn is_image(name: &str) -> bool {
+pub fn is_image(name: impl AsRef<Path>) -> bool {
     has_extension(name, &IMAGE_EXTENSIONS)
 }
 
