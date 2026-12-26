@@ -16,6 +16,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Fixed
 
+- The ComicVine cache no longer grows without end: at startup, the oldest answers past 20 MiB are deleted
 - Changing a filter while a page loads no longer mislabels its results, or fetches the next pages by another filter
 - A sync to an rsync daemon that wants a password fails at once, instead of asking for it over the screen
 - A `.zip` of pages with a GIF, BMP, AVIF, JPEG XL or TIFF among them becomes a `.cbz`, not a folder of loose images

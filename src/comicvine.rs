@@ -12,6 +12,7 @@ use regex::Regex;
 use reqwest::{header::USER_AGENT, Client, Url};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -24,6 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an answer is reused without asking again
 const TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_MATCHES: usize = 5;
+/// Most bytes of answers kept on disk; a day of browsing is about 1 MB
+const MAX_CACHE: u64 = 20 * 1024 * 1024;
 
 /// What a GetComics title says
 #[derive(Debug, Clone, PartialEq)]
@@ -183,9 +186,15 @@ impl std::fmt::Debug for ComicVine {
     }
 }
 
-/// Where the answers are kept between sessions
+/// Where the answers are kept between sessions, first cut to its size cap
 pub fn cache() -> Option<DiskCache> {
-    config::cache_dir("comicvine").map(|dir| DiskCache { dir, extension: "json" })
+    config::cache_dir("comicvine").map(|dir| open_cache(dir, MAX_CACHE))
+}
+
+fn open_cache(dir: PathBuf, max: u64) -> DiskCache {
+    let cache = DiskCache { dir, extension: "json" };
+    cache.evict(max);
+    cache
 }
 
 impl ComicVine {
@@ -439,6 +448,19 @@ pub mod tests {
     #[test]
     fn strips_html() {
         assert_eq!(strip_html("<p>A &amp; <i>B</i></p><p>C &lt;3</p>"), "A & B\nC <3");
+    }
+
+    #[test]
+    fn opening_the_cache_cuts_it_to_its_cap() {
+        let dir = temp_dir();
+        for (name, age) in [("old", 60), ("new", 0)] {
+            let file = std::fs::File::create(dir.join(name).with_extension("json")).unwrap();
+            file.set_len(10).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        open_cache(dir.clone(), 15);
+        assert_eq!(["old.json", "new.json"].map(|f| dir.join(f).exists()), [false, true]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
