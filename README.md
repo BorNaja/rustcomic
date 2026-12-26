@@ -323,6 +323,7 @@ rsync_extra_args = '--bwlimit=2000'
 - The path under the download directory is kept, so `Void Rivals (2023)/issue.cbz` arrives under that folder. The command is `rsync -aR`, run in the download directory. A download saved outside it with `D` is sent by its path under the folder you typed.
 - One `rsync` runs at a time. Quitting stops it. On the next start an unfinished sync is queued again with **Sync after download**, and else shows as `Sync failed: Interrupted`, to retry with `s`.
 - SSH has to log in without asking: use a key, with the host in `~/.ssh/config` and already in `known_hosts` (connect once by hand). Unless your arguments set `-e` or `--rsh`, `-e "ssh -o BatchMode=yes -o ConnectTimeout=10"` is added, so a sync fails instead of waiting for a password. For a remote destination, `--timeout=300` is added too, so that a server gone silent does not hold up the other syncs; your own `--timeout` wins. With your own `-e`, add `-o BatchMode=yes` to it.
+- An rsync daemon (`rsync://user@host/module` or `host::module`) that wants a password gets it from `RSYNC_PASSWORD` in the environment, or a `--password-file` in the extra arguments. Without either the sync fails, and never asks.
 - With **Delete local after sync**, `rsync` removes each file it has sent, or finds already there with the same size and time.
 
 ### Notifications

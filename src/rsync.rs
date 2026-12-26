@@ -2,7 +2,7 @@
 
 use crate::config::{self, AppConfig};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -111,6 +111,14 @@ fn reason(stderr: &str) -> Option<&str> {
         .or_else(|| lines().next())
 }
 
+/// Make a daemon that wants a password refuse at once: without the variable, rsync
+/// asks on the terminal, whatever its stdin is. `current` is the user's own value.
+fn never_ask(command: &mut Command, current: Option<&OsStr>) {
+    if current.is_none() {
+        command.env("RSYNC_PASSWORD", "");
+    }
+}
+
 async fn run(mut command: Command) -> Result<(), String> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     let output = command.output().await.map_err(|e| match e.kind() {
@@ -162,6 +170,7 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
     }
     let mut command = Command::new("rsync");
     command.args(arguments(config, &relative)?).current_dir(root);
+    never_ask(&mut command, std::env::var_os("RSYNC_PASSWORD").as_deref());
     run(command).await?;
     if config.rsync_delete_local {
         prune(root, files);
@@ -301,6 +310,17 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[test]
+    fn a_missing_password_is_empty_and_a_set_one_is_kept() {
+        for (current, expected) in [(None, Some(OsStr::new(""))), (Some(OsStr::new("mine")), None)] {
+            let mut command = Command::new("rsync");
+            never_ask(&mut command, current);
+            // What is not changed here, rsync inherits
+            let changed = command.as_std().get_envs().find(|(name, _)| *name == "RSYNC_PASSWORD");
+            assert_eq!(changed.and_then(|(_, value)| value), expected);
+        }
     }
 
     #[tokio::test]

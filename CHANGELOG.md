@@ -16,6 +16,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Fixed
 
+- A sync to an rsync daemon that wants a password fails at once, instead of asking for it over the screen
 - A `.zip` of pages with a GIF, BMP, AVIF, JPEG XL or TIFF among them becomes a `.cbz`, not a folder of loose images
 - PDFs and `.zip` packs no longer fail as a corrupt archive when the server gives their name as `filename*=`, with a `;` in it, or not at all
 - A blank staging directory shows as `(default)` in Options, not as `(system temp)`, which it no longer is
