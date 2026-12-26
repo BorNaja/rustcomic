@@ -2,7 +2,7 @@
 
 Notes for releases before 0.4.0 are on the [releases page](https://github.com/BorNaja/RustComic/releases).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-27
 
 ### Added
 
@@ -15,16 +15,22 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 - Weekly releases, such as `2026.12.23 Weekly Pack` and `2020.03.25 DC Week+`, no longer show among the comics, in feeds and in searches. They are told by the date in their address, never by their title
 - Popups no longer have a black background, so a see-through terminal shows through them too
+- The default look follows the terminal more closely: text has its foreground color instead of white, and selected rows are reversed instead of tinted green
 
 ### Fixed
 
 - A page with several books no longer downloads just one of them, nor another one when a link is dead: mirrors are tried within a book only
+- One downloaded book no longer marks a page with several as `[Local]`
+- Archives are closed before they are replaced, which network mounts such as SMB and FUSE may otherwise refuse, and a copy is confirmed to be on disk before its original is deleted
+- The history is unlocked as soon as `rustcomic` is done with it, so the next start no longer finds it in use by chance, which left downloads unrecorded
 - The ComicVine cache no longer grows without end: at startup, the oldest answers past 20 MiB are deleted
 - Changing a filter while a page loads no longer mislabels its results, or fetches the next pages by another filter
 - A sync to an rsync daemon that wants a password fails at once, instead of asking for it over the screen
 - A `.zip` of pages with a GIF, BMP, AVIF, JPEG XL or TIFF among them becomes a `.cbz`, not a folder of loose images
 - PDFs and `.zip` packs no longer fail as a corrupt archive when the server gives their name as `filename*=`, with a `;` in it, or not at all
 - A blank staging directory shows as `(default)` in Options, not as `(system temp)`, which it no longer is
+
+[Full diff](https://github.com/BorNaja/rustcomic/compare/v0.5.2...v0.6.0)
 
 ## [0.5.2] - 2026-12-26
 
