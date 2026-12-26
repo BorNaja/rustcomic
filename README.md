@@ -8,6 +8,7 @@ A terminal UI for [getcomics.org](https://getcomics.org/): search, browse and do
 
 ### Download
 
+- **Scriptable:** `search`, `get` and `sync` work without the UI, as in `rustcomic search saga | fzf -m | rustcomic get` ([commands](#commands-for-scripts))
 - **Parallel downloads:** 1 to 5 at once (2 by default). Each has its own progress, cancel (`c`) and staging and unpack folder
 - **Resume after restart:** unfinished downloads start again on launch and resume with HTTP `Range` where the server allows it ([history and resume](#history-and-resume))
 - **Mirror fallback:** the next mirror is tried when one fails; links that need a browser are saved to a text file
@@ -175,6 +176,53 @@ rustcomic --query "xmen" --output ~/Comics
 | `--max` | | Only show issues with this number or lower |
 
 The filters read the year and issue number from the title, such as `Batman #16 (2026)`, and apply to each results page. A title without the number a filter needs is hidden. Changed filters apply the next time a feed or search is loaded.
+
+These open the terminal UI. The [commands](#commands-for-scripts) below have options of their own.
+
+### Commands for scripts
+
+`search`, `get` and `sync` work without the terminal UI, in pipes, scripts and timers. Results go to stdout; progress and errors go to stderr. The exit code is 0 only if everything worked. `rustcomic <command> --help` lists the options.
+
+```bash
+# Search, pick some, download them
+rustcomic search "saga" --limit 50 | fzf -m | rustcomic get
+
+# Download one comic elsewhere, then sync it
+rustcomic get --output ~/Inbox --sync https://getcomics.org/image/saga-60-2022/
+
+# Download a list of URLs, and print only errors
+rustcomic get --quiet < urls.txt
+
+# See what a sync would send, then send it
+rustcomic sync --dry-run
+rustcomic sync
+```
+
+**`rustcomic search <query>`** prints a line per comic: title, year, size and URL, separated by tabs. A year or size that the site does not give is empty. The saved filters do not apply. Finding nothing is no error.
+
+| Option | Description |
+|--------|-------------|
+| `--page <N>` | The results page to start from (default: 1) |
+| `--limit <N>` | Print at most this many results, from as many pages as that takes. Without it, the results of one page |
+| `--json` | Print a JSON array of objects with `title`, `year`, `size`, `url` and `thumbnail_url`; what is not known is `null` |
+| `--urls-only`, `-u` | Print only the URLs, one per line |
+
+**`rustcomic get [urls...]`** downloads comics as the terminal UI does, with the saved settings, but one after the other, and prints the path of each saved file. With `-`, or without URLs in a pipe, it reads stdin: a URL or a line of `rustcomic search` per line. A failed download does not stop the others. One that only saved browser links counts as failed. `Ctrl+C` stops it and removes the partial file.
+
+| Option | Description |
+|--------|-------------|
+| `--output <DIR>`, `-o` | Download directory for this run |
+| `--sync` | Then sync what was downloaded, as `rustcomic sync` does. **Sync after download** has no effect here |
+| `--quiet`, `-q` | Print only errors to stderr |
+
+**`rustcomic sync`** sends every finished download that is not synced yet with [rsync](#rsync), as `S` in Downloads does, and prints the path of each file sent. Then it lists the [Komga](#already-owned) library, which checks the server and the key; it does not make Komga scan for new files. What is not set up is left out; if nothing is, that is an error. A download whose files are gone fails each time, until it is cleared in Downloads with `d`.
+
+| Option | Description |
+|--------|-------------|
+| `--rsync-only`, `--komga-only` | Do only this one |
+| `--dry-run` | Let `rsync` say whether it could send the files, without sending or deleting any |
+
+Only one `rustcomic` at a time can use the download history, so `get` and `sync` refuse to run while the terminal UI is open. `sync --komga-only` does not need it.
 
 ### Options screen
 
@@ -462,6 +510,7 @@ The editing keys work alike in the search bar, the download-folder prompt and te
 ┌─────────────────────────────────────────┐
 │              main.rs                    │
 │     CLI args (clap) + Terminal setup    │
+│     (search, get and sync: cli.rs)      │
 └─────────────────┬───────────────────────┘
                   │
     ┌─────────────┴─────────────┐

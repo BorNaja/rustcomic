@@ -169,6 +169,16 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
     Ok(())
 }
 
+/// `config` for runs that check and connect, but change nothing
+pub fn dry_run(config: &AppConfig) -> AppConfig {
+    AppConfig {
+        // In front, where no "#" of the user's can make it a comment
+        rsync_extra_args: format!("--dry-run {}", config.rsync_extra_args),
+        rsync_delete_local: false,
+        ..config.clone()
+    }
+}
+
 /// Send the files of one download; `own` is the directory it was saved under
 pub async fn push(config: &AppConfig, own: PathBuf, files: &[PathBuf]) -> Result<(), String> {
     let root = root(config.output_path(), own, files);
@@ -202,6 +212,12 @@ mod tests {
         assert_eq!(relative(root, Path::new("/elsewhere/issue.cbz")), None);
         assert_eq!(relative(root, root), None);
         assert_eq!(relative(root, Path::new("/comics/../other/issue.cbz")), None);
+    }
+
+    #[test]
+    fn a_dry_run_never_deletes() {
+        let args = args(&dry_run(&config("/mnt/comics", "--bwlimit=9 # slow", true)));
+        assert_eq!(args[..4], ["-aR", "--dry-run", "--bwlimit=9", "--"]);
     }
 
     #[tokio::test]

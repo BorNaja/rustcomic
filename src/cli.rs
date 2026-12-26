@@ -37,6 +37,13 @@ pub enum Command {
     /// Works with the saved settings, one comic after the other, and prints the path
     /// of each saved file. Goes on after a failure; the exit code then is not zero.
     Get(GetArgs),
+
+    /// Send the finished downloads not synced yet with rsync, and list the Komga library
+    ///
+    /// Does what is set up in the Options screen or config.toml, and prints the path of
+    /// each file sent. Komga is only asked for its library, as the terminal UI does after
+    /// a sync: this checks the server and the key, but does not make it scan for new files.
+    Sync(SyncArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -80,6 +87,21 @@ pub struct GetArgs {
     pub quiet: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct SyncArgs {
+    /// Leave out Komga
+    #[arg(long, conflicts_with = "komga_only")]
+    pub rsync_only: bool,
+
+    /// Leave out rsync
+    #[arg(long)]
+    pub komga_only: bool,
+
+    /// Let rsync say whether it could send the files, without sending or deleting any
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 /// An error makes the exit code non-zero. A reader that has seen enough, such as
 /// `head`, is none.
 pub async fn run(command: Command) -> Result<()> {
@@ -90,6 +112,15 @@ pub async fn run(command: Command) -> Result<()> {
             search(&args, |page| scraper::fetch_feed(&client, &feed, page), &mut io::stdout()).await
         }
         Command::Get(args) => get(args).await,
+        Command::Sync(args) => {
+            let config = settings()?;
+            let to = Targets::new(&config, args.rsync_only, args.komga_only)?;
+            // Komga needs no history, which another instance may have locked
+            let mut history = if to.rsync { open_history()? } else { History::default() };
+            Sync { config: &config, to: &to, only: None, dry_run: args.dry_run, quiet: false }
+                .run(&mut history, &mut io::stdout())
+                .await
+        }
     };
     match result {
         Err(e) if is_broken_pipe(&e) => Ok(()),
@@ -193,7 +224,7 @@ async fn get(args: GetArgs) -> Result<()> {
         config.output_dir = config::absolute(output).to_string_lossy().into_owned();
     }
     // Known before anything is downloaded
-    let sync_to = args.sync.then(|| Targets::new(&config)).transpose()?;
+    let sync_to = args.sync.then(|| Targets::new(&config, false, false)).transpose()?;
     let client = download::http_client()?;
     let mut vine = ComicVine::new(client.clone());
     vine.cache = comicvine::cache();
@@ -293,12 +324,17 @@ impl Getter {
                 }
             }
         }
-        let synced = match sync_to {
-            Some(sync_to) if !done.is_empty() && !stop.told => tokio::select! {
-                synced = sync(&self.config, &sync_to, &mut self.history, Some(&done), self.quiet) => synced,
-                // Kills the rsync
-                _ = stop.wait() => Ok(()),
-            },
+        let synced = match &sync_to {
+            Some(to) if !done.is_empty() && !stop.told => {
+                let sync = Sync { config: &self.config, to, only: Some(&done), dry_run: false, quiet: self.quiet };
+                // The paths are printed already
+                let mut unprinted = io::sink();
+                tokio::select! {
+                    synced = sync.run(&mut self.history, &mut unprinted) => synced,
+                    // Kills the rsync
+                    _ = stop.wait() => Ok(()),
+                }
+            }
             _ => Ok(()),
         };
         if stop.told {
@@ -417,59 +453,89 @@ struct Targets {
 }
 
 impl Targets {
-    /// All that are set up; an error if none is
-    fn new(config: &AppConfig) -> Result<Self> {
-        let found = Self { rsync: !config.rsync_destination.trim().is_empty(), komga: config.komga() };
-        if !found.rsync && found.komga.is_none() {
-            anyhow::bail!(
-                "Nothing to sync to: set rsync_destination, or komga_url and komga_api_key, in the Options screen or config.toml"
-            );
+    /// All that are set up, or the one asked for; an error if there is none
+    fn new(config: &AppConfig, rsync_only: bool, komga_only: bool) -> Result<Self> {
+        let rsync = !komga_only && !config.rsync_destination.trim().is_empty();
+        let komga = config.komga().filter(|_| !rsync_only);
+        if !rsync && komga.is_none() {
+            let needed = match (rsync_only, komga_only) {
+                (true, _) => "rsync is not set up: set rsync_destination",
+                (_, true) => "Komga is not set up: set komga_url and komga_api_key",
+                _ => "Nothing to sync to: set rsync_destination, or komga_url and komga_api_key,",
+            };
+            anyhow::bail!("{needed} in the Options screen or in config.toml");
         }
-        Ok(found)
+        Ok(Self { rsync, komga })
     }
 }
 
-/// Send the finished downloads that are not synced yet, of those with an id in `only`
-/// if given, then list the Komga library. Goes on after a failure.
-async fn sync(config: &AppConfig, to: &Targets, history: &mut History, only: Option<&[u64]>, quiet: bool) -> Result<()> {
-    let mut failed = 0;
-    let waiting: Vec<DownloadTask> = history
-        .entries
-        .iter()
-        // As in the terminal UI, one cleared from the list is done with
-        .filter(|e| to.rsync && e.state == State::Finished && e.sync != SyncState::Synced && !e.cleared_from_ui)
-        .filter(|e| only.is_none_or(|ids| ids.contains(&e.id)))
-        .map(|e| e.task())
-        .collect();
-    for mut task in waiting {
-        let files = task.saved.as_ref().map(|s| s.paths.clone()).unwrap_or_default();
-        if !quiet {
-            say(&format!("Syncing {}", column(&task.title)));
-        }
-        task.sync = match rsync::push(config, task.options.config.output_path(), &files).await {
-            Ok(()) => SyncState::Synced,
-            Err(why) => {
-                failed += 1;
-                say(&format!("Error: {}: {why}", column(&task.title)));
-                SyncState::Failed(why)
+struct Sync<'a> {
+    config: &'a AppConfig,
+    to: &'a Targets,
+    /// The ids of the downloads to send, instead of all
+    only: Option<&'a [u64]>,
+    dry_run: bool,
+    quiet: bool,
+}
+
+impl Sync<'_> {
+    /// Send the finished downloads that are not synced yet and print their files, then
+    /// list the Komga library. Goes on after a failure.
+    async fn run(&self, history: &mut History, out: &mut impl Write) -> Result<()> {
+        let note = |message: &str| {
+            if !self.quiet {
+                say(message);
             }
         };
-        history.record(&[task], &[]).context("Cannot save the download history")?;
-    }
-    if let Some((url, key)) = &to.komga {
-        match komga::fetch(url, key).await {
-            Ok(_) if !quiet => say("Komga library listed"),
-            Ok(_) => {}
-            Err(why) => {
-                failed += 1;
-                say(&format!("Error: {why}"));
+        let mut failed = false;
+        if self.to.rsync {
+            let config = if self.dry_run { rsync::dry_run(self.config) } else { self.config.clone() };
+            let waiting: Vec<DownloadTask> = history
+                .entries
+                .iter()
+                // As in the terminal UI, one cleared from the list is done with
+                .filter(|e| e.state == State::Finished && e.sync != SyncState::Synced && !e.cleared_from_ui)
+                .filter(|e| self.only.is_none_or(|ids| ids.contains(&e.id)))
+                .map(|e| e.task())
+                .collect();
+            if waiting.is_empty() {
+                note("All downloads are synced");
+            }
+            for mut task in waiting {
+                let title = column(&task.title);
+                let files = task.saved.as_ref().map(|s| s.paths.clone()).unwrap_or_default();
+                note(&format!("{} {title}", if self.dry_run { "Checking" } else { "Syncing" }));
+                task.sync = match rsync::push(&config, task.options.config.output_path(), &files).await {
+                    Ok(()) => SyncState::Synced,
+                    Err(why) => {
+                        failed = true;
+                        say(&format!("Error: {title}: {why}"));
+                        SyncState::Failed(why)
+                    }
+                };
+                let sent = task.sync == SyncState::Synced;
+                if !self.dry_run {
+                    history.record(&[task], &[]).context("Cannot save the download history")?;
+                }
+                if sent {
+                    print_paths(&files, out)?;
+                }
             }
         }
+        if let Some((url, key)) = &self.to.komga {
+            match komga::fetch(url, key).await {
+                Ok(_) => note("Komga listed its library"),
+                Err(why) => {
+                    failed = true;
+                    say(&format!("Error: {why}"));
+                }
+            }
+        }
+        if failed {
+            anyhow::bail!("The sync is incomplete");
+        }
+        Ok(())
     }
-    if failed > 0 {
-        anyhow::bail!("The sync is incomplete");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -477,6 +543,7 @@ mod tests {
     use super::*;
     use crate::archive::tests::files_in;
     use crate::download::tests::{attachment, gated_server, into_dir, serve_routes, temp_dir, wait_for_parts};
+    use crate::history::Entry;
     use clap::Parser;
     use std::cell::Cell;
     use std::future::pending;
@@ -606,10 +673,10 @@ mod tests {
         let file = attachment("Saga 1.cbz", b"comic");
         let (base, _) = serve_routes(&[("/saga", PAGE.as_bytes()), ("/dls/x", &file)], None).await;
         let mut getter = getter(&dir);
-        assert!(Targets::new(&getter.config).is_err());
+        assert!(Targets::new(&getter.config, false, false).is_err());
         // Refused before rsync is run
         getter.config.rsync_destination = getter.config.output_dir.clone();
-        let to = Targets::new(&getter.config).unwrap();
+        let to = Targets::new(&getter.config, false, false).unwrap();
         let mut stop = Stop::new(pending());
         assert!(getter.run(&[Ok(format!("{base}/saga"))], Some(to), &mut stop, &mut Vec::new()).await.is_err());
         let entry = &getter.history.entries[0];
@@ -636,5 +703,90 @@ mod tests {
         assert_eq!(getter.history.entries.iter().map(|e| e.state).collect::<Vec<_>>(), [State::Cancelled]);
         assert!(out.is_empty() && files_in(&dir).iter().all(|(name, _)| name.starts_with("history")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_reaches_what_is_set_up_and_a_dry_run_records_nothing() {
+        let mut config = AppConfig::default();
+        let error = |config: &AppConfig, rsync, komga| Targets::new(config, rsync, komga).err().map(|e| e.to_string());
+        assert!(error(&config, false, false).unwrap().starts_with("Nothing to sync to"));
+        config.rsync_destination = "host:/c".into();
+        assert!(error(&config, false, true).unwrap().starts_with("Komga is not set up"));
+        assert_eq!(error(&config, true, false), None);
+        let (url, _) = crate::komga::tests::mock("200 OK").await;
+        (config.rsync_destination, config.komga_url, config.komga_api_key) = (String::new(), Some(url), Some("key".into()));
+        assert!(error(&config, true, false).unwrap().starts_with("rsync is not set up"));
+        fn sync<'a>(config: &'a AppConfig, to: &'a Targets, dry_run: bool) -> Sync<'a> {
+            Sync { config, to, only: None, dry_run, quiet: true }
+        }
+        let to = Targets::new(&config, false, false).unwrap();
+        sync(&config, &to, false).run(&mut History::default(), &mut Vec::new()).await.unwrap();
+        let (url, _) = crate::komga::tests::mock("401 Unauthorized").await;
+        let to = Targets { rsync: false, komga: Some((url, "key".into())) };
+        assert!(sync(&config, &to, false).run(&mut History::default(), &mut Vec::new()).await.is_err());
+
+        // Only the first is finished, shown and not synced. Its file is gone, so rsync is not run.
+        let dir = temp_dir();
+        let (mut history, _) = History::load(dir.join("history.json"));
+        for (id, state, sync, cleared_from_ui) in [
+            (1, State::Finished, SyncState::None, false),
+            (2, State::Finished, SyncState::Synced, false),
+            (3, State::Finished, SyncState::None, true),
+            (4, State::Failed, SyncState::None, false),
+        ] {
+            let folder = Some(PathBuf::from("/gone"));
+            history.entries.push(Entry { id, state, sync, cleared_from_ui, folder, ..Entry::default() });
+        }
+        config.rsync_destination = "host:/c".into();
+        let to = Targets::new(&config, true, false).unwrap();
+        let states = |history: &History| history.entries.iter().map(|e| e.sync.clone()).collect::<Vec<_>>();
+        let before = states(&history);
+        let mut out = Vec::new();
+        assert!(sync(&config, &to, true).run(&mut history, &mut out).await.is_err());
+        assert_eq!(states(&history), before);
+        assert!(sync(&config, &to, false).run(&mut history, &mut out).await.is_err());
+        let gone = SyncState::Failed("The local files are gone".into());
+        assert_eq!(states(&history), [gone, SyncState::Synced, SyncState::None, SyncState::None]);
+        assert!(out.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bare_flags_open_the_terminal_ui_and_subcommands_have_their_own() {
+        let parse = |args: &[&str]| crate::Args::try_parse_from([&["rustcomic"], args].concat());
+        assert!(parse(&[]).unwrap().command.is_none());
+        let all = ["-q", "batman", "-d", "2023", "-o", "/c", "--min", "5", "--max", "10"];
+        let bare = parse(&all).unwrap();
+        assert!(bare.command.is_none());
+        assert_eq!((bare.query.as_deref(), bare.output.as_deref()), (Some("batman"), Some("/c")));
+        assert_eq!((bare.date, bare.min, bare.max), (Some(2023), Some(5), Some(10)));
+        // Even a search for the name of a subcommand
+        assert!(parse(&["--query", "sync"]).unwrap().command.is_none());
+
+        let Some(Command::Search(search)) = parse(&["search", "saga"]).unwrap().command else { panic!() };
+        assert_eq!(
+            (search.query.as_str(), search.page, search.limit, search.json, search.urls_only),
+            ("saga", 1, None, false, false)
+        );
+        let Some(Command::Get(get)) = parse(&["get", "-q", "-o", "/c", "--sync", "-", "https://p/"]).unwrap().command else {
+            panic!()
+        };
+        assert_eq!((get.urls.len(), get.output.as_deref(), get.sync, get.quiet), (2, Some("/c"), true, true));
+        let Some(Command::Sync(sync)) = parse(&["sync", "--komga-only"]).unwrap().command else { panic!() };
+        assert_eq!((sync.rsync_only, sync.komga_only, sync.dry_run), (false, true, false));
+
+        for wrong in [
+            &["search"][..],
+            &["search", ""],
+            &["search", "x", "--page", "0"],
+            &["search", "x", "--limit", "0"],
+            &["search", "x", "--json", "-u"],
+            &["sync", "--rsync-only", "--komga-only"],
+            // Would be ignored
+            &["-o", "/c", "get", "https://p/"],
+            &["unknown"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
     }
 }

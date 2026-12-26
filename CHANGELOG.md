@@ -6,6 +6,7 @@ Notes for releases before 0.4.0 are on the [releases page](https://github.com/Bo
 
 ### Added
 
+- `rustcomic search`, `rustcomic get` and `rustcomic sync` for pipes, scripts and timers, such as `rustcomic search saga | fzf -m | rustcomic get`. They never touch the terminal; `rustcomic` alone still opens the UI
 - **Theme** in Options (`theme` in `config.toml`): ten color presets, changed with `←` and `→` and shown at once. The default uses the terminal's own colors
 
 ### Changed
