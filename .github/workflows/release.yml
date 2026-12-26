@@ -37,8 +37,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET"
       # The Intel binary would need Rosetta on this runner
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --locked --target "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
       - if: matrix.target != 'x86_64-apple-darwin'
         run: target/"$TARGET"/release/rustcomic --version
       - name: Package
