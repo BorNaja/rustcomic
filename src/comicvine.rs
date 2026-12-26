@@ -3,6 +3,7 @@
 //!
 //! The API key is part of every request URL, so no error may carry a URL.
 
+use crate::config::{self, AppConfig};
 use crate::diskcache::DiskCache;
 use crate::naming;
 use crate::overrides::Overrides;
@@ -182,6 +183,11 @@ impl std::fmt::Debug for ComicVine {
     }
 }
 
+/// Where the answers are kept between sessions
+pub fn cache() -> Option<DiskCache> {
+    config::cache_dir("comicvine").map(|dir| DiskCache { dir, extension: "json" })
+}
+
 impl ComicVine {
     pub fn new(client: Client) -> Self {
         Self {
@@ -214,6 +220,12 @@ impl ComicVine {
             matches.truncate(MAX_MATCHES);
         }
         Ok(matches)
+    }
+
+    /// A client with the current key, if ComicVine is enabled and there is a key
+    pub fn enabled(&self, config: &AppConfig) -> Option<Self> {
+        let key = config.comicvine_key();
+        (config.comicvine_enabled && !key.is_empty()).then(|| self.with_key(key))
     }
 
     pub fn with_key(&self, key: String) -> Self {

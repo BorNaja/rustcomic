@@ -142,8 +142,8 @@ impl Entry {
         }
     }
 
-    /// The task as it was. What was under way is queued again; the caller sets
-    /// the options and decides about syncs.
+    /// The task as it was. What was under way is queued again; the caller decides
+    /// about syncs. Of the options, only where it goes is known.
     pub fn task(&self) -> DownloadTask {
         let mut task = DownloadTask::new(self.id, self.title.clone(), self.url.clone());
         task.status = match self.state {
@@ -153,6 +153,8 @@ impl Entry {
             State::Failed => DownloadStatus::Failed,
             State::Cancelled => DownloadStatus::Cancelled,
         };
+        task.options.config.output_dir.clone_from(&self.destination);
+        task.options.folder.clone_from(&self.subfolder);
         task.meta = self.meta.clone();
         task.links_file.clone_from(&self.links_file);
         task.saved = self.folder.clone().map(|folder| Saved {
@@ -228,6 +230,16 @@ impl History {
             Ok((entries, warning)) => (Self { path: Some(path), entries, unwritten: false, _lock: Some(held) }, warning),
             Err(why) => unrecorded(why),
         }
+    }
+
+    /// Whether `record` has a file to write to
+    pub fn is_recorded(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// The highest id given so far
+    pub fn last_id(&self) -> u64 {
+        self.entries.iter().map(|e| e.id).max().unwrap_or(0)
     }
 
     /// Record the tasks as they are now, and write the file if that changed it

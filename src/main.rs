@@ -74,8 +74,10 @@ async fn main() -> Result<()> {
     }
 
     let mut app = App::new(args, config::path())?;
+    if let Some(path) = overrides::path() {
+        app.load_overrides(path);
+    }
     if let Some(path) = history::path() {
-        app.load_overrides(path.with_file_name("comicvine_overrides.json"));
         app.load_history(path);
     }
 
@@ -84,7 +86,7 @@ async fn main() -> Result<()> {
         app.covers.use_disk(diskcache::DiskCache { dir, extension: "img" }, max);
     }
 
-    app.vine.cache = config::cache_dir("comicvine").map(|dir| diskcache::DiskCache { dir, extension: "json" });
+    app.vine.cache = comicvine::cache();
 
     // Also shown in the app; this copy stays in the terminal after it quits
     if let Some(warning) = &app.error_message {

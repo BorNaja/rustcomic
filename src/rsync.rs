@@ -169,6 +169,12 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
     Ok(())
 }
 
+/// Send the files of one download; `own` is the directory it was saved under
+pub async fn push(config: &AppConfig, own: PathBuf, files: &[PathBuf]) -> Result<(), String> {
+    let root = root(config.output_path(), own, files);
+    sync(config, &root, files).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

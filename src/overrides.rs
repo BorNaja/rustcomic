@@ -2,6 +2,7 @@
 
 use crate::comicvine::{ComicVineMatch, ParsedTitle};
 use crate::config;
+use crate::history;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
@@ -24,6 +25,11 @@ struct Override {
 pub struct Overrides {
     path: Option<PathBuf>,
     items: Vec<Override>,
+}
+
+/// Beside `history.json`
+pub fn path() -> Option<PathBuf> {
+    Some(history::path()?.with_file_name("comicvine_overrides.json"))
 }
 
 /// Lower case words, so that punctuation and spacing do not matter

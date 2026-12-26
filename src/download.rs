@@ -77,6 +77,27 @@ pub struct DownloadOptions {
     pub keep_partial: Arc<AtomicBool>,
 }
 
+impl DownloadOptions {
+    /// For the comic at `url`, to be saved under `output_dir`; a given `folder` is
+    /// used instead of looking one up
+    pub fn new(
+        settings: &AppConfig,
+        vine: Option<ComicVine>,
+        extractor: Option<Extractor>,
+        url: &str,
+        output_dir: String,
+        folder: Option<String>,
+    ) -> Self {
+        let config = AppConfig { output_dir, ..settings.clone() };
+        let lookup = vine.map(|vine| Lookup::new(vine, url));
+        let tag = lookup.clone().filter(|_| config.embed_comicinfo_xml);
+        // Only under the download root: a folder typed by the user is left as it is
+        let at_root = folder.is_none() && config.output_path() == settings.output_path();
+        let series = lookup.filter(|_| at_root && config.organize_series_folders);
+        Self { config, extractor, tag, series, folder, ..Self::default() }
+    }
+}
+
 /// A partial file and where its bytes came from
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resume {
@@ -127,6 +148,10 @@ pub struct Lookup {
 const FOLDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Lookup {
+    pub fn new(vine: ComicVine, url: &str) -> Self {
+        Self { vine, hint: comicvine::publisher_hint(url), picked: None }
+    }
+
     /// The user's choice, or else the best match, unless that one is doubtful
     async fn find(&self, parsed: &ParsedTitle) -> Result<Option<ComicVineMatch>> {
         if let Some(found) = self.vine.chosen(parsed).or_else(|| self.picked.clone()) {
@@ -210,6 +235,119 @@ impl DownloadTask {
             sync: SyncState::None,
             options: DownloadOptions::default(),
             meta: Metadata::default(),
+        }
+    }
+
+    /// A new download, with what the title and the user's own match say about it
+    pub fn queued(id: u64, title: String, page_url: String, options: DownloadOptions, vine: Option<&ComicVine>) -> Self {
+        let mut task = Self { options, ..Self::new(id, title, page_url) };
+        task.meta = Metadata::from_title(&task.title);
+        let chosen = vine.and_then(|v| v.chosen(&comicvine::parse_title(&task.title)));
+        if let Some(found) = chosen.filter(|_| !naming::is_weekly_pack(&task.title)) {
+            task.meta.matched(&found);
+            task.meta.picked = true;
+        }
+        task
+    }
+
+    /// Take in what the running download reports. Returns whether it went well, once
+    /// it ended by itself.
+    pub fn apply(&mut self, event: DownloadEvent) -> Option<bool> {
+        let mut ended = None;
+        match event {
+            DownloadEvent::Mirrors(mirrors) => {
+                self.mirrors = mirrors
+                    .into_iter()
+                    .map(|mirror| {
+                        let state = match mirror.source_type {
+                            SourceType::Direct => MirrorState::Untried,
+                            SourceType::External => MirrorState::External,
+                        };
+                        (mirror, state)
+                    })
+                    .collect();
+            }
+            DownloadEvent::Mirror { index, state } => {
+                if state == MirrorState::Trying {
+                    // The zip of the mirror before could not be unpacked
+                    if self.status == DownloadStatus::Extracting {
+                        self.status = DownloadStatus::Downloading;
+                    }
+                    self.bytes_downloaded = 0;
+                    self.total_bytes = 0;
+                }
+                if let MirrorState::Failed(reason) = &state {
+                    let next = self.mirrors.iter().skip(index + 1).find(|(_, s)| *s == MirrorState::Untried);
+                    if let (Some((failed, _)), Some((next, _))) = (self.mirrors.get(index), next) {
+                        self.error = Some(format!("{} failed ({reason}), trying {}...", failed.label, next.label));
+                    }
+                }
+                if let Some(mirror) = self.mirrors.get_mut(index) {
+                    mirror.1 = state;
+                }
+            }
+            DownloadEvent::Progress { downloaded, total } => {
+                self.bytes_downloaded = downloaded;
+                self.total_bytes = total;
+            }
+            DownloadEvent::Started { resume, offset } => {
+                self.bytes_downloaded = offset;
+                self.total_bytes = resume.total;
+                self.options.resume = Some(resume);
+            }
+            DownloadEvent::Matched(found) => {
+                let picked = self.meta.picked;
+                self.meta = Metadata { picked, issue_id: found.issue_id.or(self.meta.issue_id), ..found };
+            }
+            DownloadEvent::Extracting { size } => {
+                // It may have been cancelled while this was on its way
+                if self.status == DownloadStatus::Downloading {
+                    self.status = DownloadStatus::Extracting;
+                }
+                self.bytes_downloaded = size;
+                self.total_bytes = size;
+            }
+            // Also when cancelled too late: the file is there, so say so
+            DownloadEvent::Finished(Ok(Outcome::Saved(saved))) => {
+                ended = Some(true);
+                self.status = DownloadStatus::Completed;
+                self.bytes_downloaded = saved.size;
+                self.total_bytes = saved.size;
+                self.error = saved.note.clone();
+                self.saved = Some(saved);
+                self.options.resume = None;
+            }
+            DownloadEvent::Finished(Ok(Outcome::LinksSaved(path))) => {
+                // Nothing was downloaded
+                ended = Some(false);
+                self.status = DownloadStatus::LinksSaved;
+                self.bytes_downloaded = 0;
+                self.total_bytes = 0;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.error = Some(format!("open the links in {name}"));
+                self.links_file = Some(path);
+                self.options.resume = None;
+            }
+            DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
+                self.status = DownloadStatus::Cancelled;
+                self.error = None;
+                self.discard_partial();
+            }
+            DownloadEvent::Finished(Err(e)) => {
+                if self.status != DownloadStatus::Cancelled {
+                    ended = Some(false);
+                    self.status = DownloadStatus::Failed;
+                    self.error = Some(format!("{:#}", e));
+                }
+            }
+        }
+        ended
+    }
+
+    /// Remove the partial file of a download that will not go on
+    pub fn discard_partial(&mut self) {
+        if let Some(resume) = self.options.resume.take() {
+            resume.discard(&self.options.config);
         }
     }
 
@@ -936,7 +1074,7 @@ pub mod tests {
 
     /// Serves each response at its path, with `{base}` replaced by the server's
     /// address, and records the requests. The connection for `stall` stays open.
-    async fn serve_routes<R: AsRef<[u8]>>(routes: &[(&str, R)], stall: Option<&str>) -> (String, Requests) {
+    pub async fn serve_routes<R: AsRef<[u8]>>(routes: &[(&str, R)], stall: Option<&str>) -> (String, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let routes: Vec<(String, Vec<u8>)> = routes
@@ -1395,7 +1533,7 @@ pub mod tests {
     }
 
     /// A response whose body is a file called `name`
-    fn attachment(name: &str, body: &[u8]) -> Vec<u8> {
+    pub fn attachment(name: &str, body: &[u8]) -> Vec<u8> {
         let head = format!(
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Length: {}\r\n\r\n",
             body.len()

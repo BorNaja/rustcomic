@@ -1,21 +1,20 @@
 use crate::archive::Extractor;
-use crate::comicvine::{self, ComicVine};
+use crate::comicvine::ComicVine;
 use crate::config::{self, AppConfig, NotifyMode, PageFormat};
 use crate::covers::{Covers, Placement};
-use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Lookup, MirrorState, Outcome};
+use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Lookup, Outcome};
 use crate::filter;
 use crate::grid::{self, Step};
-use crate::history::{History, Metadata};
+use crate::history::History;
 use crate::info::{FolderPrompt, InfoPane, MatchPicker, VineAnswer, VineState};
 use crate::input::edit_text;
 use crate::komga;
-use crate::naming;
 use crate::notify::{self, Notice};
 use crate::overrides::Overrides;
 use crate::ownership::{Ledger, Library, Owned};
 use crate::peek::{self, Peek};
 use crate::rsync::{self, SyncState};
-use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource, SourceType};
+use crate::scraper::{self, Batch, ComicDetails, ComicResult, FeedSource};
 use crate::theme::Theme;
 use crate::ui;
 use crate::Args;
@@ -618,8 +617,8 @@ impl App {
         self.error_message = warning.or(self.error_message.take());
         let auto_sync = self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty();
         let mut tasks = Vec::new();
+        self.last_id = self.last_id.max(self.history.last_id());
         for entry in &self.history.entries {
-            self.last_id = self.last_id.max(entry.id);
             if entry.cleared_from_ui {
                 continue;
             }
@@ -1295,35 +1294,22 @@ impl App {
     /// Add a download. Later changes of the settings leave it alone.
     pub(crate) fn queue(&mut self, title: String, page_url: String, output_dir: String, folder: Option<String>) {
         self.last_id += 1;
-        let mut task = DownloadTask::new(self.last_id, title, page_url);
-        task.meta = Metadata::from_title(&task.title);
-        let chosen = self.vine_client().and_then(|v| v.chosen(&comicvine::parse_title(&task.title)));
-        if let Some(found) = chosen.filter(|_| !naming::is_weekly_pack(&task.title)) {
-            task.meta.matched(&found);
-            task.meta.picked = true;
-        }
-        task.options = self.options_for(&task.url, output_dir, folder);
-        self.downloads.push(task);
+        let options = self.options_for(&page_url, output_dir, folder);
+        self.downloads.push(DownloadTask::queued(self.last_id, title, page_url, options, self.vine_client().as_ref()));
     }
 
     fn options_for(&self, url: &str, output_dir: String, folder: Option<String>) -> DownloadOptions {
-        let config = AppConfig { output_dir, ..self.config.clone() };
-        let tag = self.lookup(url).filter(|_| config.embed_comicinfo_xml);
-        // Only under the download root: a folder typed by the user is left as it is
-        let at_root = folder.is_none() && config.output_path() == self.config.output_path();
-        let series = self.lookup(url).filter(|_| at_root && config.organize_series_folders);
-        DownloadOptions { config, extractor: self.extractor, tag, series, folder, ..DownloadOptions::default() }
+        DownloadOptions::new(&self.config, self.vine_client(), self.extractor, url, output_dir, folder)
     }
 
     /// How to look up the comic of a page, if ComicVine can be asked
     pub(crate) fn lookup(&self, url: &str) -> Option<Lookup> {
-        self.vine_client().map(|vine| Lookup { vine, hint: comicvine::publisher_hint(url), picked: None })
+        self.vine_client().map(|vine| Lookup::new(vine, url))
     }
 
     /// A client with the current key, if ComicVine is enabled and there is a key
     pub(crate) fn vine_client(&self) -> Option<ComicVine> {
-        let key = self.config.comicvine_key();
-        (self.config.comicvine_enabled && !key.is_empty()).then(|| self.vine.with_key(key))
+        self.vine.enabled(&self.config)
     }
 
     fn step_results(&mut self, step: Step) {
@@ -1355,7 +1341,7 @@ impl App {
                     match task.status {
                         DownloadStatus::Pending => {
                             task.status = DownloadStatus::Cancelled;
-                            discard_partial(task);
+                            task.discard_partial();
                         }
                         DownloadStatus::Downloading | DownloadStatus::Extracting => {
                             task.status = DownloadStatus::Cancelled;
@@ -1382,7 +1368,7 @@ impl App {
                         || matches!(t.sync, SyncState::Queued | SyncState::Syncing);
                     if !keep {
                         cleared.push(t.id);
-                        discard_partial(t);
+                        t.discard_partial();
                     }
                     keep
                 });
@@ -1632,98 +1618,14 @@ impl App {
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else {
             return;
         };
+        let progress = matches!(event, DownloadEvent::Progress { .. });
         // Whether this event ends the download, and well
-        let mut ended = None;
-        match event {
-            DownloadEvent::Mirrors(mirrors) => {
-                task.mirrors = mirrors
-                    .into_iter()
-                    .map(|mirror| {
-                        let state = match mirror.source_type {
-                            SourceType::Direct => MirrorState::Untried,
-                            SourceType::External => MirrorState::External,
-                        };
-                        (mirror, state)
-                    })
-                    .collect();
-            }
-            DownloadEvent::Mirror { index, state } => {
-                if state == MirrorState::Trying {
-                    // The zip of the mirror before could not be unpacked
-                    if task.status == DownloadStatus::Extracting {
-                        task.status = DownloadStatus::Downloading;
-                    }
-                    task.bytes_downloaded = 0;
-                    task.total_bytes = 0;
-                }
-                if let MirrorState::Failed(reason) = &state {
-                    let next = task.mirrors.iter().skip(index + 1).find(|(_, s)| *s == MirrorState::Untried);
-                    if let (Some((failed, _)), Some((next, _))) = (task.mirrors.get(index), next) {
-                        task.error = Some(format!("{} failed ({reason}), trying {}...", failed.label, next.label));
-                    }
-                }
-                if let Some(mirror) = task.mirrors.get_mut(index) {
-                    mirror.1 = state;
-                }
-            }
-            DownloadEvent::Progress { downloaded, total } => {
-                task.bytes_downloaded = downloaded;
-                task.total_bytes = total;
-                return;
-            }
-            DownloadEvent::Started { resume, offset } => {
-                task.bytes_downloaded = offset;
-                task.total_bytes = resume.total;
-                task.options.resume = Some(resume);
-            }
-            DownloadEvent::Matched(found) => {
-                let picked = task.meta.picked;
-                task.meta = Metadata { picked, issue_id: found.issue_id.or(task.meta.issue_id), ..found };
-            }
-            DownloadEvent::Extracting { size } => {
-                // It may have been cancelled while this was on its way
-                if task.status == DownloadStatus::Downloading {
-                    task.status = DownloadStatus::Extracting;
-                }
-                task.bytes_downloaded = size;
-                task.total_bytes = size;
-            }
-            // Also when cancelled too late: the file is there, so say so
-            DownloadEvent::Finished(Ok(Outcome::Saved(saved))) => {
-                ended = Some(true);
-                task.status = DownloadStatus::Completed;
-                task.bytes_downloaded = saved.size;
-                task.total_bytes = saved.size;
-                task.error = saved.note.clone();
-                task.saved = Some(saved);
-                task.options.resume = None;
-                if self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty() {
-                    task.sync = SyncState::Queued;
-                }
-            }
-            DownloadEvent::Finished(Ok(Outcome::LinksSaved(path))) => {
-                // Nothing was downloaded
-                ended = Some(false);
-                task.status = DownloadStatus::LinksSaved;
-                task.bytes_downloaded = 0;
-                task.total_bytes = 0;
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                task.error = Some(format!("open the links in {name}"));
-                task.links_file = Some(path);
-                task.options.resume = None;
-            }
-            DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
-                task.status = DownloadStatus::Cancelled;
-                task.error = None;
-                discard_partial(task);
-            }
-            DownloadEvent::Finished(Err(e)) => {
-                if task.status != DownloadStatus::Cancelled {
-                    ended = Some(false);
-                    task.status = DownloadStatus::Failed;
-                    task.error = Some(format!("{:#}", e));
-                }
-            }
+        let ended = task.apply(event);
+        if progress {
+            return;
+        }
+        if ended == Some(true) && self.config.rsync_auto_sync && !self.config.rsync_destination.trim().is_empty() {
+            task.sync = SyncState::Queued;
         }
         if let Some(ok) = ended {
             let will_sync = ok && task.sync == SyncState::Queued;
@@ -1814,9 +1716,9 @@ impl App {
         task.sync = SyncState::Syncing;
         let (id, files, sender) = (task.id, saved.paths.clone(), self.sender.clone());
         let config = self.config.clone();
-        let root = rsync::root(config.output_path(), task.options.config.output_path(), &files);
+        let own = task.options.config.output_path();
         self.active_sync = Some(tokio::spawn(async move {
-            let result = rsync::sync(&config, &root, &files).await;
+            let result = rsync::push(&config, own, &files).await;
             // Fails only when the app is quitting
             let _ = sender.send(Message::Synced { id, result });
         }));
@@ -1880,13 +1782,6 @@ impl App {
     }
 }
 
-/// Remove the partial file of a download that will not go on
-fn discard_partial(task: &mut DownloadTask) {
-    if let Some(resume) = task.options.resume.take() {
-        resume.discard(&task.options.config);
-    }
-}
-
 /// The full path of a typed directory, or why it cannot be one
 pub(crate) fn directory(text: &str, may_be_empty: bool) -> Result<String, String> {
     let text = text.trim();
@@ -1930,8 +1825,10 @@ fn move_down(state: &mut ListState, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::MirrorState;
     use crate::download::Saved;
     use crate::scraper::DownloadMirror;
+    use crate::scraper::SourceType;
     use clap::Parser;
 
     fn q() -> FeedSource {
