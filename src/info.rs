@@ -308,7 +308,7 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
 
     fn fresh() -> Load {
-        Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false }
+        Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false, filters: Default::default() }
     }
 
     fn screen(app: &mut App, width: u16, height: u16) -> String {

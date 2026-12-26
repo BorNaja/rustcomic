@@ -99,6 +99,8 @@ pub struct Load {
     pub fresh: bool,
     /// Cursor and selection stay on their comics
     pub keep: bool,
+    /// What the results must pass, as set when they were asked for
+    pub filters: Filters,
 }
 
 /// Year, lowest and highest issue
@@ -1421,7 +1423,7 @@ impl App {
             self.display(page, keep);
         }
         if !complete {
-            self.fetch(Load { feed: self.active_feed.clone(), page, fresh: false, keep });
+            self.fetch(Load { feed: self.active_feed.clone(), page, fresh: false, keep, filters: self.filters });
         }
     }
 
@@ -1483,7 +1485,8 @@ impl App {
 
     /// Fetch a feed from its start. The shown results stay until it succeeds.
     fn load_feed(&mut self, feed: FeedSource) {
-        self.fetch(Load { feed, page: 1, fresh: true, keep: false });
+        let filters = (self.config.date, self.config.min, self.config.max);
+        self.fetch(Load { feed, page: 1, fresh: true, keep: false, filters });
     }
 
     /// Fetch in the background what `load` needs
@@ -1498,15 +1501,15 @@ impl App {
         self.remember(&load.feed);
 
         let size = load.page as usize * self.page_layout().0;
-        let (from, need, seen, filters) = if load.fresh {
-            (1, size, HashSet::new(), (self.config.date, self.config.min, self.config.max))
+        let (from, need, seen) = if load.fresh {
+            (1, size, HashSet::new())
         } else {
             let seen = self.buffer.iter().map(|c| c.page_url.clone()).collect();
-            (self.next_upstream, size.saturating_sub(self.buffer.len()), seen, self.filters)
+            (self.next_upstream, size.saturating_sub(self.buffer.len()), seen)
         };
         let (id, client, sender) = (self.search_id, self.client.clone(), self.sender.clone());
         self.search = Some(tokio::spawn(async move {
-            let (date, min, max) = filters;
+            let (date, min, max) = load.filters;
             let keep = |c: &ComicResult| filter::matches(&c.title, date, min, max);
             let (client, feed) = (&client, &load.feed);
             let result = scraper::gather(from, need, seen, keep, |page| scraper::fetch_feed(client, feed, page)).await;
@@ -1570,7 +1573,7 @@ impl App {
             }
             self.remember(&load.feed);
             self.active_feed = load.feed;
-            self.filters = (self.config.date, self.config.min, self.config.max);
+            self.filters = load.filters;
             self.buffer = batch.comics;
         } else {
             self.buffer.extend(batch.comics);
@@ -1859,7 +1862,7 @@ mod tests {
         let before = (page as usize - 1) * a.page_layout().0;
         let mut all = vec![comics(&["x"]).remove(0); before];
         all.extend(found);
-        let load = Load { feed, page, fresh: true, keep: false };
+        let load = Load { feed, page, fresh: true, keep: false, filters: Filters::default() };
         a.show_page(load, Ok(Batch { comics: all, next: page + 1, end: false }));
     }
 
@@ -1943,7 +1946,7 @@ mod tests {
     fn each_view_pages_by_its_own_count() {
         let mut a = app(&[]);
         a.view_choice = Some(ViewMode::Grid);
-        let load = Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false };
+        let load = Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false, filters: Filters::default() };
         a.show_page(load, Ok(Batch { comics: numbered(50), next: 5, end: true }));
         assert_eq!(shown(&a), ("0", 12));
         keys(&mut a, &[KeyCode::Char('n'), KeyCode::Char('n'), KeyCode::Right, KeyCode::Char(' ')]);
@@ -1974,7 +1977,7 @@ mod tests {
     #[tokio::test]
     async fn a_short_page_is_filled_before_the_next() {
         let mut a = app(&[]);
-        let load = Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false };
+        let load = Load { feed: FeedSource::Latest, page: 1, fresh: true, keep: false, filters: Filters::default() };
         a.show_page(load.clone(), Ok(Batch { comics: numbered(20), next: 3, end: false }));
         keys(&mut a, &[KeyCode::Down, KeyCode::Char('n')]);
         assert!(a.is_loading && a.status_message.contains("page 1") && cursor(&a) == 1);
@@ -2004,7 +2007,7 @@ mod tests {
         // The page arrives while another tab is up
         a.active_tab = ActiveTab::Downloads;
         a.cancel_search();
-        let load = Load { feed: q(), page: 2, fresh: false, keep: true };
+        let load = Load { feed: q(), page: 2, fresh: false, keep: true, filters: Filters::default() };
         a.show_page(load.clone(), Ok(Batch { comics: comics(&["U"; 3]), next: 3, end: true }));
         assert_eq!((a.comics.len(), a.first_page, a.current_page), (15, 1, 2));
         assert_eq!((cursor(&a), a.selected_indices.clone()), (7, vec![1]));
@@ -2366,7 +2369,7 @@ mod tests {
         show(&mut a, q(), 3, comics(&["A #2"]));
         assert_eq!((a.comics.len(), a.current_page), (1, 3));
 
-        let load = |page, fresh| Load { feed: q(), page, fresh, keep: false };
+        let load = |page, fresh| Load { feed: q(), page, fresh, keep: false, filters: Filters::default() };
         a.show_page(load(4, false), Ok(Batch { next: 4, end: true, ..Batch::default() }));
         assert_eq!((a.comics.len(), a.current_page), (1, 3));
         assert_eq!(a.status_message, "No more results.");
@@ -2380,13 +2383,23 @@ mod tests {
         assert!(a.error_message.unwrap().contains("offline"));
     }
 
+    #[test]
+    fn results_keep_the_filters_they_were_asked_for_with() {
+        let mut a = app(&[]);
+        let load = Load { feed: q(), page: 1, fresh: true, keep: false, filters: (Some(2020), None, None) };
+        // Changed in Options while the page loads
+        a.config.date = Some(2024);
+        a.show_page(load, Ok(Batch { comics: comics(&["Old (2020)"]), next: 2, end: false }));
+        assert_eq!(a.filters, (Some(2020), None, None));
+    }
+
     #[tokio::test]
     async fn stale_search_result_is_ignored() {
         let mut a = app(&[]);
         a.load_feed(q());
         let id = a.search_id;
         a.cancel_search();
-        let load = Load { feed: q(), page: 1, fresh: true, keep: false };
+        let load = Load { feed: q(), page: 1, fresh: true, keep: false, filters: Filters::default() };
         a.handle_message(Message::Search { id, load, result: Ok(Batch { comics: comics(&["A"]), next: 2, end: true }) });
         assert!(a.comics.is_empty() && !a.is_loading);
     }
