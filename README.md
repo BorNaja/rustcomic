@@ -94,7 +94,7 @@ The header holds three tabs, **Browse**, **Downloads** and **Options**, and `[?]
 
 ### Feeds and search
 
-A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image** and **Indie**: click a tab, press `1`-`5`, or cycle with `[` and `]`. Beside it (below it under 100 columns) is the search bar: press `/` or click it, type, and press `Enter`. The feeds stay usable while results show; `[×]`, `Esc` or any feed leaves the search. While typing, every key goes into the bar. The saved filters apply to feeds as they do to searches, and the results title names those that are set.
+A strip above the results switches between **Latest**, **Marvel**, **DC**, **Image** and **Indie**: click a tab, press `1`-`5`, or cycle with `[` and `]`. Beside it (below it under 100 columns) is the search bar: press `/` or click it, type, and press `Enter`. The feeds stay usable while results show; `[×]`, `Esc` or any feed leaves the search. While typing, every key goes into the bar. The saved filters apply to feeds as they do to searches, and the results title names those that are set. Site news and weekly releases (`2026.12.23 Weekly Pack`, `2020.03.25 DC Week+`) are left out everywhere.
 
 ### Info pane
 
@@ -187,7 +187,7 @@ The filters read the year and issue number from the title, such as `Batman #16 (
 | Unpack .zip packs | on | Unpack `.zip` packs; a `.zip` of page images is renamed to `.cbz`. Off keeps the `.zip` |
 | Convert .cbr → .cbz | off | Repack `.cbr` files, using `unrar`, `7z` or `bsdtar` (the first found at startup) |
 | Group by series | off | Save to `<output>/<series>/`, the series taken from the title, instead of `<output>/<file name>/` |
-| Organize into series folders | on | Needs ComicVine. Save to `<output>/<Title (Year)>/`, the volume's name and start year, over Group by series. Without a match, and for weekly packs, the folder is as without this |
+| Organize into series folders | on | Needs ComicVine. Save to `<output>/<Title (Year)>/`, the volume's name and start year, over Group by series. Without a match, the folder is as without this |
 | Local staging | on | Download, unpack and convert in the staging directory, then move to the output directory. Off works in the output directory, each download in a `rustcomic-*` folder of its own |
 | Staging directory | empty | Blank uses `$XDG_CACHE_HOME/rustcomic/staging`, or `~/.cache/rustcomic/staging` |
 | Parallel downloads | 2 | How many comics download at once (1 to 5, `+`/`-`), `max_concurrent_downloads` in `config.toml`. The rest wait as `Pending`. Raising it starts them at once; lowering it leaves running downloads alone |
@@ -241,7 +241,7 @@ A broken file is reported and ignored. Saving over it keeps a copy as `config.to
 
 ### Series folders
 
-With **Organize into series folders** (on by default) and ComicVine on, a download goes to `<output>/<Title (Year)>/`, such as `Void Rivals (2023)/`, and a `.zip` pack is unpacked right into it. It replaces **Group by series**, never nests with it. Without a High or Medium match (or a volume chosen with `m`), after 5 seconds, or for a weekly pack, **Group by series** or the file name decides as usual.
+With **Organize into series folders** (on by default) and ComicVine on, a download goes to `<output>/<Title (Year)>/`, such as `Void Rivals (2023)/`, and a `.zip` pack is unpacked right into it. It replaces **Group by series**, never nests with it. Without a High or Medium match (or a volume chosen with `m`), or after 5 seconds, **Group by series** or the file name decides as usual.
 
 `D` fills the series folder into the prompt when all chosen comics share one and you have not typed yet. The files then go directly into the folder shown, even if you edit it. A folder you type yourself gets no series folder.
 

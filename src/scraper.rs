@@ -351,16 +351,28 @@ const OTHER_SECTIONS: [&str; 7] = ["news", "blog", "info", "uncategorized", "ann
 /// Static pages, which searches find too
 const STATIC_PAGES: [&str; 7] = ["support", "how-to-download", "contact", "faq", "dmca", "privacy-policy", "about"];
 
-/// The line under each comic: "Year : 2026 | Size : 70 MB", or "Size : - MB" for a weekly pack
+/// The line under each comic: "Year : 2026 | Size : 70 MB", or "Size : - MB" if the size is not given
 static METADATA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bYear\s*:\s*\d{4}|\bSize\s*:[^|:]*\b[KMGT]B\b").unwrap());
 
-/// Whether a post of a listing is a comic. Never judged by its title, and in doubt it is one.
+/// The last part of a weekly release's path: "2026-12-23-weekly-pack", "2020-03-25-dc-week", and
+/// "dc-week-2017-06-14". Not told by `tag-image-week` and the like, which single issues have too
+static WEEKLY_SLUG: LazyLock<Regex> = LazyLock::new(|| {
+    let date = r"\d{4}-\d{2}-\d{2}";
+    let week = "(dc|marvel|image|indie)-week";
+    Regex::new(&format!("^({date}-(weekly-pack|{week})|{week}-{date})(-|$)")).unwrap()
+});
+
+/// Whether a post of a listing is a comic, and not a week's releases in one. Never judged by its title, and in doubt it is one.
 fn is_comic(article: ElementRef, href: &str) -> bool {
     let has_class = |name: &str| article.value().classes().any(|c| c == name);
     let url = Url::parse(BASE_URL).and_then(|base| base.join(href)).ok();
     let path: Vec<&str> =
         url.as_ref().and_then(Url::path_segments).into_iter().flatten().filter(|part| !part.is_empty()).collect();
     if has_class("type-page") || matches!(path[..], [page] if STATIC_PAGES.contains(&page)) {
+        return false;
+    }
+    // Before the metadata, which these have as well
+    if path.last().is_some_and(|slug| WEEKLY_SLUG.is_match(slug)) {
         return false;
     }
     // Before the sections: a few real comics are filed under /blog/ only
@@ -626,7 +638,6 @@ mod tests {
     #[test]
     fn keeps_only_comics_of_a_listing() {
         let titles = [
-            "2026.12.23 Weekly Pack",
             "FCBD 2026 – Comics Giveaway Day 2026",
             "ODB – Oddities, Discord, and B-Sides – Lyrical Ruckus in the City (2024)",
             "A Mischief of Magpies #1 – 2 (2026)",
@@ -656,6 +667,53 @@ mod tests {
             ("type-post category-news category-other-comics", "/news/our-donation-money-is-gone/", ""),
         ] {
             assert_eq!(kept(&card(classes, path, "T", excerpt)), [""; 0], "{classes} {path} {excerpt}");
+        }
+    }
+
+    /// Classes, paths and titles copied from the site
+    #[test]
+    fn drops_weekly_releases() {
+        let all = "category-dc category-marvel category-other-comics tag-dc-week tag-image-week tag-indie-week tag-marvel-week";
+        for (classes, path) in [
+            (all, "/other-comics/2026-12-09-weekly-pack/"),
+            (all, "/dc/2026-12-09-weekly-pack/"),
+            (all, "/marvel/2026-12-09-weekly-pack"),
+            ("category-dc tag-dc-week", "/dc/2020-03-25-dc-week/"),
+            ("category-marvel tag-marvel-week", "/marvel/2020-03-25-marvel-week/"),
+            ("category-other-comics tag-image-week", "/other-comics/2020-03-25-image-week/"),
+            ("category-other-comics tag-indie-week", "/other-comics/2020-03-25-indie-week/"),
+            // Odd ones
+            ("category-dc tag-dc-week", "/dc/dc-week-2017-06-14/"),
+            ("category-dc tag-dc-week", "/dc/2015-01-14-dc-week-free-download/"),
+            ("category-other-comics tag-indie-week", "/other-comics/2018-08-01-indie-week-2/"),
+        ] {
+            for excerpt in ["", "<strong>Year : </strong>2026 | <strong>Size :</strong> - MB"] {
+                assert_eq!(kept(&card(&format!("type-post {classes}"), path, "T", excerpt)), [""; 0], "{path} {excerpt}");
+            }
+        }
+        for (classes, path, title) in [
+            (
+                "category-other-comics tag-weekly-world-news",
+                "/other-comics/weekly-world-news-1-2026/",
+                "Weekly World News #1 (2026)",
+            ),
+            ("category-dc", "/dc/52-week-1-52-2006-2007/", "52 Week #1 – 52 (2006-2007)"),
+            (
+                "category-marvel",
+                "/marvel/star-wars-weekly-collection-1-171-1978-1983-marvel-uk/",
+                "Star Wars Weekly (Collection) #1 – 171 (1978-1983) (Marvel UK)",
+            ),
+            // A single issue with the tag of a week
+            (
+                "category-other-comics tag-image-week",
+                "/other-comics/bitch-planet-triple-feature-4-2017/",
+                "Bitch Planet – Triple Feature #4 (2017)",
+            ),
+            // Made up: a book, and a title like that of a weekly release
+            ("category-dc", "/dc/the-long-week-tpb-2020/", "The Long Week (TPB) (2020)"),
+            ("category-dc", "/dc/a/", "2026.12.09 Weekly Pack"),
+        ] {
+            assert_eq!(kept(&card(&format!("type-post {classes}"), path, title, "")), [title]);
         }
     }
 
@@ -710,6 +768,9 @@ mod tests {
         };
         let batch = gather(1, 9, HashSet::new(), |_| true, only_news).await.unwrap();
         assert_eq!((batch.comics.len(), batch.next, batch.end), (0, 2, true));
+        // Nor is a page of weekly releases only, as in a search for "weekly pack"
+        let weekly = card("type-post category-dc", "/dc/2026-12-09-weekly-pack/", "2026.12.09 Weekly Pack", "Year : 2026");
+        assert_eq!(parse_search_page(&weekly), Some(Vec::new()));
     }
 
     #[test]
