@@ -7,7 +7,7 @@ use crate::history::Metadata;
 use crate::naming::{self, has_extension, safe_filename};
 use crate::postprocess;
 use crate::rsync::SyncState;
-use crate::scraper::{self, DownloadMirror, SourceType};
+use crate::scraper::{self, DownloadGroup, DownloadMirror, SourceType};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::{
@@ -35,6 +35,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadStatus {
     Pending,
+    /// The page has several books, and none was chosen yet
+    Choosing,
     Downloading,
     /// Unpacking, verifying or optimizing
     Extracting,
@@ -49,6 +51,7 @@ impl std::fmt::Display for DownloadStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DownloadStatus::Pending => write!(f, "Pending"),
+            DownloadStatus::Choosing => write!(f, "Choose Books"),
             DownloadStatus::Downloading => write!(f, "Downloading"),
             DownloadStatus::Extracting => write!(f, "Processing..."),
             DownloadStatus::Completed => write!(f, "Completed"),
@@ -71,6 +74,8 @@ pub struct DownloadOptions {
     /// The folder under the output directory, over the default; empty is that
     /// directory itself
     pub folder: Option<String>,
+    /// The title of the [`DownloadGroup`] to download, on a page with several
+    pub book: Option<String>,
     /// The partial file of the download, to go on with
     pub resume: Option<Resume>,
     /// Set when the app quits: a cancelled download then leaves its partial file
@@ -204,7 +209,9 @@ pub struct DownloadTask {
     pub title: String,
     /// The comic's page
     pub url: String,
-    /// The mirrors found on the page, and what became of each
+    /// What there is to choose from while `Choosing`
+    pub groups: Vec<DownloadGroup>,
+    /// The mirrors of the book, and what became of each
     pub mirrors: Vec<(DownloadMirror, MirrorState)>,
     /// The text file with links to open in a browser
     pub links_file: Option<PathBuf>,
@@ -225,6 +232,7 @@ impl DownloadTask {
             id,
             title,
             url: page_url,
+            groups: Vec::new(),
             mirrors: Vec::new(),
             links_file: None,
             saved: None,
@@ -328,6 +336,15 @@ impl DownloadTask {
                 self.links_file = Some(path);
                 self.options.resume = None;
             }
+            DownloadEvent::Finished(Ok(Outcome::Choose(groups))) => {
+                // A partial file is of a book nobody chose
+                self.discard_partial();
+                if self.status != DownloadStatus::Cancelled {
+                    self.status = DownloadStatus::Choosing;
+                    self.error = Some(format!("{} books on this page", groups.len()));
+                    self.groups = groups;
+                }
+            }
             DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
                 self.status = DownloadStatus::Cancelled;
                 self.error = None;
@@ -382,7 +399,7 @@ pub enum MirrorState {
 
 /// What a running download reports back to the app
 pub enum DownloadEvent {
-    /// The mirrors found on the comic's page
+    /// The mirrors of the book on the comic's page
     Mirrors(Vec<DownloadMirror>),
     /// What happened to the mirror at this index
     Mirror {
@@ -412,6 +429,8 @@ pub enum Outcome {
     Saved(Saved),
     /// Only links for a browser could be saved, to this file
     LinksSaved(PathBuf),
+    /// Nothing was downloaded: the page has these books, and none was asked for
+    Choose(Vec<DownloadGroup>),
     Cancelled,
 }
 
@@ -455,7 +474,8 @@ pub fn http_client() -> Result<Client> {
         .build()?)
 }
 
-/// Download a comic from its page into the output directory, trying each mirror in turn.
+/// Download a comic from its page into the output directory, trying each mirror of
+/// it in turn, and never those of another book there.
 /// Stops and removes the partial file when `cancel` is sent to or dropped.
 pub async fn download_comic(
     client: &Client,
@@ -468,11 +488,17 @@ pub async fn download_comic(
     // Fail before downloading what could not be stored
     let dir = options.config.output_path();
     tokio::fs::create_dir_all(&dir).await.context("Failed to create download directory")?;
-    let mirrors = tokio::select! {
+    let groups = tokio::select! {
         biased;
         _ = &mut cancel => return Ok(Outcome::Cancelled),
-        mirrors = scraper::get_download_mirrors(client, page_url) => mirrors?,
+        groups = scraper::get_download_groups(client, page_url) => groups?,
     };
+    let found = match &options.book {
+        None if groups.len() > 1 => return Ok(Outcome::Choose(groups)),
+        None => groups.into_iter().next(),
+        Some(book) => groups.into_iter().find(|g| g.title == *book),
+    };
+    let mirrors = found.context("The page no longer lists this book")?.mirrors;
     report(DownloadEvent::Mirrors(mirrors.clone()));
     let mut options = options.clone();
     if let Some(series) = &options.series {
@@ -1111,6 +1137,47 @@ pub mod tests {
         ] {
             assert_eq!(comic_filename(&url, Some(header)).as_deref(), expected, "{header}");
         }
+    }
+
+    /// Two books that the server gives the same file name, the first with a dead mirror
+    /// if `broken`
+    pub async fn two_books(broken: bool) -> String {
+        let page = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<h1>Saga</h1><ul>\
+            <li>Saga Book 1 (2014) (841 MB) : <a href='{base}/getcomics.org/dls/1'>Mirror</a></li>\
+            <li>Saga Book 3 (2019) (761 MB) : <a href='{base}/getcomics.org/dls/3'>Main Server</a></li></ul>";
+        let first = if broken { response("404 Not Found", "", "").into_bytes() } else { attachment("Saga.cbz", b"one") };
+        let third = attachment("Saga.cbz", b"three");
+        let routes = [("/", page.as_bytes()), ("/getcomics.org/dls/1", &first), ("/getcomics.org/dls/3", &third)];
+        serve_routes(&routes, None).await.0
+    }
+
+    #[tokio::test]
+    async fn only_the_chosen_book_is_downloaded() {
+        let get = async |base: &str, dir: &Path, book: Option<&str>| {
+            let options = DownloadOptions { book: book.map(String::from), ..into_dir(dir) };
+            let (_cancel, cancelled) = oneshot::channel();
+            download_comic(&http_client().unwrap(), base, "Saga", &options, cancelled, &|_| {}).await
+        };
+        let dir = temp_dir();
+        let base = two_books(false).await;
+        let Outcome::Choose(groups) = get(&base, &dir, None).await.unwrap() else { panic!("took one") };
+        assert_eq!(groups.len(), 2);
+        assert_eq!(files_in(&dir), []);
+        for group in &groups {
+            assert!(matches!(get(&base, &dir, Some(&group.title)).await, Ok(Outcome::Saved(_))));
+        }
+        // Neither replaced the other
+        let mut contents: Vec<_> = files_in(&dir).into_iter().map(|(_, content)| content).collect();
+        contents.sort();
+        assert_eq!(contents, [b"one".to_vec(), b"three".to_vec()]);
+        assert!(get(&base, &dir, Some("Saga Book 2")).await.unwrap_err().to_string().contains("no longer lists"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The mirror of another book is no way out
+        let failed = get(&two_books(true).await, &dir, Some(&groups[0].title)).await;
+        assert!(failed.unwrap_err().to_string().contains("HTTP 404"));
+        assert_eq!(files_in(&dir), []);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

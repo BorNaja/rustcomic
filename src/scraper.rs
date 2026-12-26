@@ -4,7 +4,7 @@ use reqwest::{Client, StatusCode, Url};
 // Use ::scraper to reference the external crate (not our local module)
 use ::scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 use urlencoding::encode;
@@ -178,24 +178,43 @@ where
     Ok(batch)
 }
 
-/// Get all download mirrors from a comic's detail page, best first
-pub async fn get_download_mirrors(client: &Client, url: &str) -> Result<Vec<DownloadMirror>> {
+/// Get what a comic's detail page offers: one group for most, several for a run
+/// in parts or a set of volumes
+pub async fn get_download_groups(client: &Client, url: &str) -> Result<Vec<DownloadGroup>> {
     let (status, body) = fetch_page(client, url).await?;
     if !status.is_success() {
         anyhow::bail!("HTTP {} for {}", status, url);
     }
-    let mirrors = parse_mirrors(&body);
-    if mirrors.is_empty() {
+    let groups = parse_groups(&Html::parse_document(&body));
+    if groups.is_empty() {
         anyhow::bail!("No download mirrors found on page: {}", url);
     }
-    Ok(mirrors)
+    Ok(groups)
 }
 
-/// The download buttons under one heading of a detail page
+/// One book of a detail page, or one part of a run, with the links that all lead
+/// to the same file
 #[derive(Debug, Clone, PartialEq)]
-pub struct DownloadSection {
+pub struct DownloadGroup {
+    /// The heading it is listed under, such as "TPBs", or empty
+    pub heading: String,
+    /// No other group of the page has the same
     pub title: String,
+    pub size: Option<String>,
+    /// Best first
     pub mirrors: Vec<DownloadMirror>,
+}
+
+impl DownloadGroup {
+    /// `Title (size)`, and whether only links for a browser can be saved
+    pub fn name(&self) -> String {
+        let direct = self.mirrors.iter().any(|m| m.source_type == SourceType::Direct);
+        let facts: Vec<&str> = self.size.as_deref().into_iter().chain((!direct).then_some("browser only")).collect();
+        match facts.is_empty() {
+            true => self.title.clone(),
+            false => format!("{} ({})", self.title, facts.join(", ")),
+        }
+    }
 }
 
 /// What a detail page says about a comic
@@ -210,11 +229,15 @@ pub struct ComicDetails {
     /// What a collection or pack holds
     pub contained_issues: Vec<String>,
     pub cover_url: Option<String>,
-    pub sections: Vec<DownloadSection>,
+    pub groups: Vec<DownloadGroup>,
 }
 
 static SIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)Size\s*:\s*(\d[\d.,]*\s*[KMGT]B)").unwrap());
 static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Year\s*:\s*(\d{4}(?:\s*[-–]\s*\d{4})?)").unwrap());
+/// "(841 MB)" in the title of a list item
+static SIZE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*\(\s*(\d[\d.,]*\s*[KMGT]B)\s*\)").unwrap());
+/// Where the facts of a "Language : ... | Year : ... | Size : ..." paragraph begin, after its title
+static FACTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(Language|(Image )?Format|Year|Size)\s*:").unwrap());
 static LANGUAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Language\s*:\s*([^|:]+?)\s*\|").unwrap());
 static FORMAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Format\s*:\s*([A-Za-z0-9]+)").unwrap());
 static COLLECTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bcollect(?:s|ing)\b\s*:?\s+(.+)$").unwrap());
@@ -242,31 +265,25 @@ fn parse_details(body: &str) -> ComicDetails {
     let mut details = ComicDetails {
         title: select("h1.post-title").or_else(|| select("h1")).map(plain).unwrap_or_default(),
         cover_url: select("meta[property='og:image']").and_then(|m| m.value().attr("content")).map(String::from),
+        groups: parse_groups(&document),
         ..ComicDetails::default()
     };
     let Some(content) = select(".post-contents") else { return details };
 
     let strong = Selector::parse("strong").unwrap();
+    let link = Selector::parse("a[href]").unwrap();
     let mut synopsis = Vec::new();
-    let mut heading = String::new();
     // The story comes first, then the downloads
     let mut past_story = false;
-    let mut seen = HashSet::new();
     for element in content.descendants().filter_map(ElementRef::wrap) {
         match element.value().name() {
-            "h2" | "h3" | "h4" => {
-                heading = plain(element);
-                if heading.contains("Download") {
-                    past_story = true;
-                    heading.clear();
-                }
-            }
+            "h2" | "h3" | "h4" => past_story |= plain(element).contains("Download"),
             "p" => {
                 let mut text = plain(element);
                 if text.starts_with("Notes") {
                     break;
                 }
-                if text.contains("Size :") || text.contains("Language :") {
+                if is_facts(&text) {
                     past_story = true;
                     let field = |regex: &Regex| regex.captures(&text).map(|c| c[1].to_string());
                     details.file_size = details.file_size.or_else(|| field(&SIZE));
@@ -284,22 +301,13 @@ fn parse_details(body: &str) -> ComicDetails {
                     }
                 }
             }
-            "li" => {
+            // One with links is among the groups
+            "li" if !element.select(&link).any(|a| classify_link(a).is_some()) => {
                 let text = plain(element);
                 let name = text.split(" : Download").next().unwrap_or_default();
                 let name = name.split(" | ").next().unwrap_or_default().trim();
                 if !name.is_empty() {
                     details.contained_issues.push(name.to_string());
-                }
-            }
-            "a" => {
-                let Some(mirror) = classify_link(element) else { continue };
-                if !seen.insert(mirror.url.clone()) {
-                    continue;
-                }
-                match details.sections.last_mut().filter(|s| s.title == heading) {
-                    Some(section) => section.mirrors.push(mirror),
-                    None => details.sections.push(DownloadSection { title: heading.clone(), mirrors: vec![mirror] }),
                 }
             }
             _ => {}
@@ -423,27 +431,93 @@ fn find_thumbnail(article: ElementRef) -> Option<String> {
     })
 }
 
-/// Find the download links of a detail page: the main server first, then other
-/// direct mirrors, then external hosts
-fn parse_mirrors(body: &str) -> Vec<DownloadMirror> {
-    let document = Html::parse_document(body);
-    let a_sel = Selector::parse("a[href]").unwrap();
+/// Whether a paragraph lists the size and such of a download
+fn is_facts(text: &str) -> bool {
+    text.contains("Size :") || text.contains("Language :")
+}
 
-    let mut mirrors: Vec<DownloadMirror> = document
-        .select(&a_sel)
-        // Anyone can post a link in the comments
-        .filter(|a| !in_comments(*a))
-        .filter_map(classify_link)
-        .collect();
-    // Stable, so the page order is kept within a tier
-    mirrors.sort_by_key(|m| match m.source_type {
-        SourceType::Direct if m.label == "Main Server" => 0,
-        SourceType::Direct => 1,
-        SourceType::External => 2,
-    });
+/// Find what a detail page offers. A list item with a title of its own, a
+/// paragraph with the size, and a heading each start a group.
+fn parse_groups(document: &Html) -> Vec<DownloadGroup> {
+    let find = |selector: &str| document.select(&Selector::parse(selector).unwrap()).next();
+    let mut groups = find(".post-contents").map(groups_in).unwrap_or_default();
+    if groups.is_empty() {
+        groups = groups_in(document.root_element());
+    }
+    let page = find("h1.post-title").or_else(|| find("h1")).map(plain).filter(|t| !t.is_empty());
+    for index in 0..groups.len() {
+        let group = &groups[index];
+        let title = [&group.title, &group.heading].into_iter().find(|t| !t.is_empty());
+        let title = title.or(page.as_ref()).cloned().unwrap_or_else(|| "Download".into());
+        // A choice is remembered by its title
+        let numbered = (2..).map(|n| format!("{title} ({n})"));
+        let mut names = std::iter::once(title.clone()).chain(numbered);
+        groups[index].title = names.find(|t| groups[..index].iter().all(|g| g.title != *t)).unwrap_or(title);
+    }
+    groups
+}
+
+fn groups_in(content: ElementRef) -> Vec<DownloadGroup> {
+    let group = |heading: &str, title: String, size| DownloadGroup { heading: heading.into(), title, size, mirrors: Vec::new() };
+    let mut groups = vec![group("", String::new(), None)];
+    // The group of the links outside of titled list items, and those of such items
+    let mut block = 0;
+    let mut items = HashMap::new();
+    let mut heading = String::new();
     let mut seen = HashSet::new();
-    mirrors.retain(|m| seen.insert(m.url.clone()));
-    mirrors
+    for element in content.descendants().filter_map(ElementRef::wrap) {
+        match element.value().name() {
+            "h2" | "h3" | "h4" => {
+                heading = plain(element);
+                // These two are on every page
+                if heading.contains("Download") || heading.starts_with("The Story") {
+                    heading.clear();
+                }
+                block = groups.len();
+                groups.push(group(&heading, String::new(), None));
+            }
+            "p" => {
+                let text = plain(element);
+                if is_facts(&text) {
+                    let mut title = text[..FACTS.find(&text).map_or(0, |m| m.start())].trim().to_string();
+                    let year = YEAR.captures(&text).map(|c| c[1].to_string());
+                    if let Some(year) = year.filter(|y| !title.is_empty() && !title.contains(&y[..4])) {
+                        title += &format!(" ({year})");
+                    }
+                    block = groups.len();
+                    groups.push(group(&heading, title, SIZE.captures(&text).map(|c| c[1].to_string())));
+                }
+            }
+            "li" => {
+                let before = element.descendants().take_while(|n| n.value().as_element().is_none_or(|e| e.name() != "a"));
+                let label: String = before.filter_map(|n| n.value().as_text()).map(|t| &**t).collect();
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                let title = SIZE_LABEL.replace(&label, "");
+                let title = title.trim().trim_end_matches([':', '|', '-', '–', ' ']);
+                if title.contains(char::is_alphanumeric) {
+                    items.insert(element.id(), groups.len());
+                    groups.push(group(&heading, title.into(), SIZE_LABEL.captures(&label).map(|c| c[1].to_string())));
+                }
+            }
+            // Anyone can post a link in the comments
+            "a" if !in_comments(element) => {
+                let Some(mirror) = classify_link(element).filter(|m| seen.insert(m.url.clone())) else { continue };
+                let index = element.ancestors().find_map(|n| items.get(&n.id())).copied().unwrap_or(block);
+                groups[index].mirrors.push(mirror);
+            }
+            _ => {}
+        }
+    }
+    groups.retain(|g| !g.mirrors.is_empty());
+    for group in &mut groups {
+        // Stable, so the page order is kept within a tier
+        group.mirrors.sort_by_key(|m| match m.source_type {
+            SourceType::Direct if m.label == "Main Server" => 0,
+            SourceType::Direct => 1,
+            SourceType::External => 2,
+        });
+    }
+    groups
 }
 
 fn in_comments(element: ElementRef) -> bool {
@@ -609,8 +683,8 @@ mod tests {
         assert!(!details.synopsis.contains("Notes"));
         assert_eq!(details.contained_issues, ["Superman #45", "Zatanna #9"]);
         assert!(details.cover_url.unwrap().ends_with("Venom.jpg"));
-        let sections: Vec<_> = details.sections.iter().map(|s| (s.title.as_str(), s.mirrors.len())).collect();
-        assert_eq!(sections, [("DC COMICS", 1), ("Second Pack", 1)]);
+        let groups: Vec<_> = details.groups.iter().map(|g| (g.title.as_str(), g.mirrors.len())).collect();
+        assert_eq!(groups, [("DC COMICS", 1), ("Second Pack", 1)]);
         // Without a list, what it collects stands in
         let tpb = "<h1>T</h1><div class='post-contents'><p>Story. Collects A #1-5, B #2</p></div>";
         assert_eq!(parse_details(tpb).contained_issues, ["A #1-5", "B #2"]);
@@ -817,7 +891,9 @@ mod tests {
     }
 
     fn summary(page: &str) -> Vec<(String, String, SourceType)> {
-        parse_mirrors(page).into_iter().map(|m| (m.label, m.url, m.source_type)).collect()
+        let mut groups = parse_groups(&Html::parse_document(page));
+        assert!(groups.len() < 2, "{groups:?}");
+        groups.pop().into_iter().flat_map(|g| g.mirrors).map(|m| (m.label, m.url, m.source_type)).collect()
     }
 
     #[test]
@@ -836,6 +912,110 @@ mod tests {
         .map(|(label, url, kind)| (label.to_string(), url.to_string(), kind));
         assert_eq!(summary(include_str!("../tests/fixtures/detail.html")), expected);
         assert_eq!(summary("<a href='/x'>Other</a><a href='/about'>Download now</a>"), []);
+    }
+
+    /// Links as (text, URL), with the site's own redirects as `/dls/...`
+    fn links(links: &[(&str, &str)]) -> String {
+        links.iter().map(|(text, url)| format!("<a href='{url}'><span>{text}</span></a>")).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn page(title: &str, contents: &str) -> String {
+        format!("<h1 class='post-title'>{title}</h1><section class='post-contents'><h2>The Story – {title}</h2><p>Story.</p>{contents}</section>")
+    }
+
+    /// Heading, name and the paths of the direct mirrors, in the order they are tried
+    fn groups(page: &str) -> Vec<(String, String, String)> {
+        let found = parse_groups(&Html::parse_document(page));
+        // The Info pane shows the same as is downloaded
+        assert_eq!(parse_details(page).groups, found);
+        let direct = |g: &DownloadGroup| {
+            let direct = g.mirrors.iter().filter(|m| m.source_type == SourceType::Direct);
+            direct.map(|m| m.url.trim_start_matches("https://getcomics.org/dls/").to_string()).collect::<Vec<_>>().join(" ")
+        };
+        found.iter().map(|g| (g.heading.clone(), g.name(), direct(g))).collect()
+    }
+
+    fn group(heading: &str, name: &str, direct: &str) -> (String, String, String) {
+        (heading.into(), name.into(), direct.into())
+    }
+
+    #[test]
+    fn each_part_of_a_run_is_a_group() {
+        let batman = page(
+            "Batman Vol. 3 #1 – 42 (2016-2018)",
+            &format!(
+                "<h2>Free DC Comics Download</h2><p><strong>Batman Vol. 3</strong><br><strong>Language :</strong> English | \
+                 <strong>Year :</strong> 2016-2018 | <strong>Size :</strong> 1.4 GB</p><a href='https://read.example/x' class='aio-red'>Read Online</a>\
+                 <ul><li>Batman #1 – 20 (2016-2017) (810 MB)<strong> :</strong><br>{}</li><li>Batman #21 – 42 (2017-2018) (644 MB) : {}</li></ul>\
+                 <p>Notes :</p><ul><li>See the <a href='https://getcomics.info/how-to'>how-to download page</a></li></ul>",
+                links(&[("TERABOX", "https://1024terabox.com/a"), ("Mirror Server", "/dls/a2"), ("Main Server", "/dls/a1")]),
+                links(&[("Main Server", "/dls/b1"), ("ROOTZ", "https://rootz.so/b")]),
+            ),
+        );
+        let expected =
+            [group("", "Batman #1 – 20 (2016-2017) (810 MB)", "a1 a2"), group("", "Batman #21 – 42 (2017-2018) (644 MB)", "b1")];
+        assert_eq!(groups(&batman), expected);
+        // They are downloads, not what a book contains
+        assert_eq!(parse_details(&batman).contained_issues, [""; 0]);
+    }
+
+    #[test]
+    fn formats_of_one_story_stay_apart() {
+        // Saga: the first books have no "Main Server"
+        let saga = format!(
+            "<ul><li>Saga Book 1 (2014) (841 MB) : {}</li><li>Saga Book 3 (2019) (761 MB) : {}</li></ul>",
+            links(&[("Link 1", "/dls/s1"), ("Link 2", "/dls/s2")]),
+            links(&[("Main Server", "/dls/s3")]),
+        );
+        let expected = [group("", "Saga Book 1 (2014) (841 MB)", "s1 s2"), group("", "Saga Book 3 (2019) (761 MB)", "s3")];
+        assert_eq!(groups(&page("Saga", &saga)), expected);
+
+        // Birthright: a torrent, the pack, and volumes that are listed twice under a heading
+        let birthright = format!(
+            "<p>Birthright #1 – 50 + TPBs<br>Language : English | Year : 2014-2021 | Size : 5.2 GB</p>\
+             <div><a class='aio-blue' href='https://torrent.example/1'>TORRENT Link</a></div>\
+             <ul><li>Birthright #1 – 50 (2014-2021) (2.3 GB) : {}</li></ul>\
+             <h3>TPBs</h3><ul><li>Birthright Vol. 9 (2020) (234 MB) : {}</li><li>Birthright Vol. 9 (2020) (629 MB) : {}</li></ul>",
+            links(&[("PIXELDRAIN", "/dls/pack"), ("MEGA", "/dls/mega")]),
+            links(&[("Main Server", "/dls/v9")]),
+            links(&[("PIXELDRAIN", "/dls/v9-hd")]),
+        );
+        let expected = [
+            group("", "Birthright #1 – 50 + TPBs (2014-2021) (5.2 GB, browser only)", ""),
+            group("", "Birthright #1 – 50 (2014-2021) (2.3 GB)", "pack"),
+            group("TPBs", "Birthright Vol. 9 (2020) (234 MB)", "v9"),
+            group("TPBs", "Birthright Vol. 9 (2020) (2) (629 MB)", "v9-hd"),
+        ];
+        assert_eq!(groups(&page("Birthright", &birthright)), expected);
+    }
+
+    #[test]
+    fn a_patch_does_not_hide_the_full_pack() {
+        let darkness = format!(
+            "<p>UPDATE MISSING FILE:</p><ul><li>The Darkness #106 (2012) (66 MB) : {}</li></ul><h2>Free Comics Download</h2>\
+             <p>The Darkness #1 – 116<br>Language : English | Year : 2007-2013 | Size : 1.6 GB</p>\
+             <div class='aio-button-center'><a class='aio-red' href='/dls/full'>PIXELDRAIN</a></div>\
+             <div class='aio-button-center'><a class='aio-blue' href='/dls/mega'>MEGA</a></div>",
+            links(&[("Main Server", "/dls/patch")]),
+        );
+        let expected = [
+            group("", "The Darkness #106 (2012) (66 MB)", "patch"),
+            group("", "The Darkness #1 – 116 (2007-2013) (1.6 GB)", "full"),
+        ];
+        assert_eq!(groups(&page("The Darkness", &darkness)), expected);
+    }
+
+    #[test]
+    fn a_page_of_one_book_is_one_group() {
+        let one = "<h2>Free Comics Download</h2><p>Venom War<br>Language : English | Year : 2026 | Size : 1.8 GB</p>\
+             <a class='aio-red' href='/dls/a'>DOWNLOAD NOW</a><a class='aio-blue' href='/dls/b'>Mirror</a>\
+             <ul><li><a href='/dls/c'>Main Server</a></li></ul>";
+        assert_eq!(groups(&page("Venom War (2026)", one)), [group("", "Venom War (2026) (1.8 GB)", "a c b")]);
+        // Without any facts, the page gives the name
+        assert_eq!(groups(&page("X", "<a class='aio-red' href='/dls/a'>Main Server</a>")), [group("", "X", "a")]);
+        // The same link again is no second book
+        let twice = "<a href='/dls/a'>Main Server</a><ul><li>Again : <a href='/dls/a'>Main Server</a></li></ul>";
+        assert_eq!(groups(&page("X", twice)).len(), 1);
     }
 
     #[test]

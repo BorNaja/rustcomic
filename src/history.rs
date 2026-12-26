@@ -82,6 +82,8 @@ pub struct Entry {
     pub destination: String,
     /// The folder typed for it, under `destination`
     pub subfolder: Option<String>,
+    /// Which book of the page it is, if there are several
+    pub book: Option<String>,
     /// Where it ended up, and the files there
     pub folder: Option<PathBuf>,
     pub files: Vec<PathBuf>,
@@ -105,7 +107,8 @@ impl Entry {
     fn update(&mut self, task: &DownloadTask, now: u64) {
         let partial = task.options.resume.as_ref();
         self.state = match task.status {
-            DownloadStatus::Pending => State::Queued,
+            // The page is read again next time, and asks again
+            DownloadStatus::Pending | DownloadStatus::Choosing => State::Queued,
             DownloadStatus::Downloading | DownloadStatus::Extracting => State::Downloading,
             DownloadStatus::Completed => State::Finished,
             // Such as with no network: what is left is resumed next time
@@ -119,6 +122,7 @@ impl Entry {
         self.meta.clone_from(&task.meta);
         self.destination.clone_from(&task.options.config.output_dir);
         self.subfolder.clone_from(&task.options.folder);
+        self.book.clone_from(&task.options.book);
         if let Some(saved) = &task.saved {
             self.folder = Some(saved.folder.clone());
             self.files.clone_from(&saved.paths);
@@ -155,6 +159,7 @@ impl Entry {
         };
         task.options.config.output_dir.clone_from(&self.destination);
         task.options.folder.clone_from(&self.subfolder);
+        task.options.book.clone_from(&self.book);
         task.meta = self.meta.clone();
         task.links_file.clone_from(&self.links_file);
         task.saved = self.folder.clone().map(|folder| Saved {
@@ -276,6 +281,41 @@ mod tests {
     use super::*;
     use crate::download::tests::temp_dir;
     use std::fs;
+
+    #[test]
+    fn books_of_one_page_are_apart() {
+        let dir = temp_dir();
+        let path = dir.join("history.json");
+        let (mut history, _) = History::load(path.clone());
+        let books = [(1, "Saga Book 1", DownloadStatus::Completed), (2, "Saga Book 3", DownloadStatus::Pending)];
+        let mut tasks: Vec<DownloadTask> = books
+            .into_iter()
+            .map(|(id, book, status)| {
+                let mut task = DownloadTask::new(id, book.into(), "https://page/".into());
+                task.options.book = Some(book.into());
+                task.status = status;
+                task
+            })
+            .collect();
+        history.record(&tasks, &[]).unwrap();
+        tasks[1].status = DownloadStatus::Failed;
+        history.record(&tasks, &[]).unwrap();
+        // Not chosen yet is asked again next time
+        let mut asking = task(3, DownloadStatus::Choosing);
+        asking.error = Some("2 books on this page".into());
+        history.record(&[asking], &[]).unwrap();
+        drop(history);
+
+        let (history, _) = History::load(path);
+        let found: Vec<_> = history.entries.iter().map(|e| (e.id, e.task().options.book, e.task().status)).collect();
+        let expected = [
+            (1, Some("Saga Book 1".into()), DownloadStatus::Completed),
+            (2, Some("Saga Book 3".into()), DownloadStatus::Failed),
+            (3, None, DownloadStatus::Pending),
+        ];
+        assert_eq!(found, expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn task(id: u64, status: DownloadStatus) -> DownloadTask {
         let mut task = DownloadTask::new(id, format!("Saga #{id} (2012)"), "https://page/".into());

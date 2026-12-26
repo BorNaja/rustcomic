@@ -111,7 +111,10 @@ fn draw_header(f: &mut Frame, app: &mut App, mut area: Rect) {
     let waiting = app
         .downloads
         .iter()
-        .filter(|t| matches!(t.status, DownloadStatus::Pending | DownloadStatus::Downloading | DownloadStatus::Extracting))
+        .filter(|t| {
+            use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
+            matches!(t.status, Pending | Choosing | Downloading | Extracting)
+        })
         .count();
     for tab in ActiveTab::ALL {
         let label = match tab {
@@ -720,6 +723,7 @@ fn draw_downloads(f: &mut Frame, app: &mut App, area: Rect) {
                 DownloadStatus::Pending => Style::default().fg(theme.fg_muted),
                 DownloadStatus::Downloading | DownloadStatus::Extracting => Style::default().fg(theme.accent),
                 DownloadStatus::Completed => Style::default().fg(theme.success),
+                DownloadStatus::Choosing => Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
                 DownloadStatus::LinksSaved => Style::default().fg(theme.accent_alt).add_modifier(Modifier::BOLD),
                 DownloadStatus::Failed => Style::default().fg(theme.error),
                 DownloadStatus::Cancelled => Style::default().fg(theme.warning),
@@ -1060,11 +1064,12 @@ fn info_lines(
     }
     push("", plain);
     push("Downloads", head);
-    if details.sections.is_empty() {
+    if details.groups.is_empty() {
         push("No download links found", dim);
     }
-    for section in &details.sections {
-        let mirrors: Vec<String> = section
+    let mut heading = "";
+    for group in &details.groups {
+        let mirrors: Vec<String> = group
             .mirrors
             .iter()
             .map(|m| match m.source_type {
@@ -1072,8 +1077,16 @@ fn info_lines(
                 SourceType::External => format!("{} (browser)", m.label),
             })
             .collect();
-        let name = if section.title.is_empty() { String::new() } else { format!("{}: ", section.title) };
-        push(&format!("{name}{}", mirrors.join(", ")), plain);
+        let mirrors = mirrors.join(", ");
+        if details.groups.len() == 1 {
+            push(&mirrors, plain);
+            break;
+        }
+        if group.heading != heading {
+            heading = &group.heading;
+            push(heading, dim);
+        }
+        push(&format!("• {}: {mirrors}", group.name()), plain);
     }
     lines
 }
@@ -1252,6 +1265,14 @@ fn mirror_lines(theme: Theme, task: &DownloadTask, width: usize) -> Vec<Line<'st
     }
     if let (DownloadStatus::Failed, Some(error)) = (&task.status, &task.error) {
         push(error, theme.error);
+    }
+    // Which of them it will be is not chosen yet
+    for group in task.groups.iter().filter(|_| task.status == DownloadStatus::Choosing) {
+        push(&group.name(), theme.heading);
+        for mirror in &group.mirrors {
+            push(&mirror.label, theme.fg_muted);
+            push(&mirror.url, theme.fg);
+        }
     }
     for (mirror, state) in &task.mirrors {
         let (outcome, color) = match state {

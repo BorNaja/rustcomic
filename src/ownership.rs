@@ -224,6 +224,8 @@ impl Library {
 
 /// One finished download
 struct Download {
+    /// The page, if this is only one of the books there
+    part_of: Option<String>,
     comic: Comic,
     /// Of the series, if known
     start: Option<u32>,
@@ -243,10 +245,14 @@ impl Ledger {
         for entry in entries.iter().filter(|e| e.state == State::Finished) {
             let when = entry.completed_at.map(|at| format!(" on {}", date(at))).unwrap_or_default();
             let reason = format!("Downloaded{when}: {}", entry.title);
-            ledger.urls.insert(entry.url.clone(), reason.clone());
+            // One book of a page does not make the page owned
+            let part_of = entry.book.as_ref().map(|_| entry.url.clone());
+            if part_of.is_none() {
+                ledger.urls.insert(entry.url.clone(), reason.clone());
+            }
             if let Some(comic) = parse(&entry.title) {
                 let start = entry.meta.volume_year;
-                ledger.series.entry(comic.series.clone()).or_default().push(Download { comic, start, reason });
+                ledger.series.entry(comic.series.clone()).or_default().push(Download { part_of, comic, start, reason });
             }
         }
         ledger
@@ -259,7 +265,8 @@ impl Ledger {
         }
         let wanted = parse(title)?;
         let same = |d: &&Download| {
-            d.comic.item == wanted.item
+            d.part_of.as_deref() != Some(url)
+                && d.comic.item == wanted.item
                 && match (wanted.year, d.comic.year) {
                     (Some(a), Some(b)) => a == b,
                     (None, None) => true,
@@ -322,6 +329,23 @@ mod tests {
         );
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1_798_243_200), "2026-12-26");
+    }
+
+    #[test]
+    fn one_book_does_not_make_its_page_owned() {
+        let entry = |title: &str, book: Option<&str>| Entry {
+            title: title.into(),
+            url: "page".into(),
+            book: book.map(String::from),
+            state: State::Finished,
+            ..Entry::default()
+        };
+        let part = "Batman Vol. 3 #1 + 1 – 20 (2016)";
+        let ledger = Ledger::new(&[entry(part, Some(part))]);
+        assert_eq!(ledger.find("Batman Vol. 3 #1 + 1 – 126 (2016)", "page"), None);
+        // A post of just that book is
+        assert!(ledger.find(part, "other").is_some());
+        assert!(Ledger::new(&[entry(part, None)]).find("Batman", "page").is_some());
     }
 
     #[test]

@@ -626,6 +626,7 @@ impl App {
             }
             let mut task = entry.task();
             let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
+            options.book.clone_from(&entry.book);
             if let Some(lookup) = [&mut options.tag, &mut options.series].into_iter().flatten().next() {
                 lookup.picked = task.meta.choice();
             }
@@ -1341,7 +1342,8 @@ impl App {
                 // Cancel selected download
                 if let Some(task) = self.downloads.get_mut(selected(&self.downloads_state)) {
                     match task.status {
-                        DownloadStatus::Pending => {
+                        DownloadStatus::Pending | DownloadStatus::Choosing => {
+                            task.error = None;
                             task.status = DownloadStatus::Cancelled;
                             task.discard_partial();
                         }
@@ -1358,7 +1360,7 @@ impl App {
             }
             KeyCode::Char('d') => {
                 // Remove completed/failed downloads
-                use DownloadStatus::{Downloading, Extracting, Pending};
+                use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
                 // As they are now, before they leave the list
                 self.record_history(&[]);
                 // A cancelled one may still save its file, or leave a partial one to remove
@@ -1366,7 +1368,7 @@ impl App {
                 let mut cleared = Vec::new();
                 self.downloads.retain_mut(|t| {
                     let keep = running.contains(&t.id)
-                        || matches!(t.status, Pending | Downloading | Extracting)
+                        || matches!(t.status, Pending | Choosing | Downloading | Extracting)
                         || matches!(t.sync, SyncState::Queued | SyncState::Syncing);
                     if !keep {
                         cleared.push(t.id);
